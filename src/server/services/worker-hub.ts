@@ -1,0 +1,546 @@
+import type { WebSocket } from 'ws';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import { getAgent, getSettings, listAgents, nowIso, updateAgent } from '../db/index.js';
+import { eventBus } from './event-bus.js';
+import type { ItemOptionInput, StageArtifact } from '../../shared/types.js';
+
+export interface WorkerDispatchPayload {
+  taskId: string;
+  kind: 'stage' | 'chat';
+  agentId: string;
+  projectId?: string | null;
+  stageId?: string | null;
+  prompt: string;
+  context: Record<string, unknown>;
+  modelHint?: string | null;
+}
+
+export interface WorkerUploadedFile {
+  file_id: string;
+  name: string;
+  size: number;
+  sha256: string;
+  mime_type?: string;
+}
+
+export interface TaskCallbacks {
+  onProgress: (chunk: string) => void;
+  onComplete: (result: {
+    summary: string;
+    artifacts: StageArtifact[];
+    rawOutput?: string;
+    files?: WorkerUploadedFile[];
+  }) => void;
+  onError: (error: string) => void;
+  onAsk?: (ask: {
+    kind?: 'question' | 'secret' | 'account';
+    title: string;
+    body: string;
+    steps?: string[];
+    options?: Array<{
+      id: string;
+      label: string;
+      style?: 'primary' | 'default' | 'destructive';
+      input?: ItemOptionInput;
+    }>;
+  }) => void;
+}
+
+interface ActiveTask {
+  taskId: string;
+  agentId: string;
+  callbacks: TaskCallbacks;
+  cancelLocal?: () => void;
+}
+
+class WorkerHub {
+  private sockets = new Map<string, WebSocket>();
+  private activeTasks = new Map<string, ActiveTask>();
+  private simulatedAgents = new Set<string>();
+
+  isConnected(agentId: string): boolean {
+    const ws = this.sockets.get(agentId);
+    return Boolean(ws && ws.readyState === 1);
+  }
+
+  isSimulated(agentId: string): boolean {
+    return this.simulatedAgents.has(agentId);
+  }
+
+  getSimulatedAgentIds(): string[] {
+    return Array.from(this.simulatedAgents);
+  }
+
+  setSimulated(agentId: string, enabled: boolean): void {
+    const agent = getAgent(agentId);
+    if (!agent) return;
+    if (enabled) {
+      this.simulatedAgents.add(agentId);
+      if (!this.isConnected(agentId)) {
+        // Item #13: Keep friendly Mac name; do not overwrite with raw hostname + (sim)
+        updateAgent(agentId, {
+          status: 'online',
+          last_seen_at: nowIso(),
+        });
+        eventBus.publish({ type: 'agent.updated', agentId });
+      }
+    } else {
+      this.simulatedAgents.delete(agentId);
+      if (!this.isConnected(agentId)) {
+        updateAgent(agentId, { status: 'offline', active_task_id: null });
+        eventBus.publish({ type: 'agent.updated', agentId });
+      }
+    }
+  }
+
+  enforceHeartbeatTimeouts(): void {
+    const cutoff = Date.now() - 90_000;
+    for (const a of listAgents()) {
+      if (a.status === 'offline') continue;
+      if (a.run_on_hub && a.machine_name === 'This Mac') continue;
+      if (this.isSimulated(a.id) || this.isConnected(a.id)) continue;
+      const last = a.last_seen_at ? new Date(a.last_seen_at).getTime() : 0;
+      if (!last || last < cutoff) {
+        updateAgent(a.id, { status: 'offline', active_task_id: null });
+        eventBus.publish({ type: 'agent.updated', agentId: a.id });
+      }
+    }
+  }
+
+  setAllSimulated(enabled: boolean): void {
+    for (const a of listAgents()) {
+      this.setSimulated(a.id, enabled);
+    }
+  }
+
+  handleSocket(ws: WebSocket): void {
+    let boundAgentId: string | null = null;
+
+    ws.on('message', (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+
+      const type = String(msg.type || '');
+
+      if (type === 'register') {
+        const settings = getSettings();
+        const expected = settings.worker_token || '';
+        const provided = typeof msg.token === 'string' ? msg.token : '';
+        const tokenValid =
+          Boolean(expected) &&
+          provided.length === expected.length &&
+          crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+        if (!tokenValid) {
+          ws.send(JSON.stringify({ type: 'error', error: 'Invalid worker token' }));
+          ws.close();
+          return;
+        }
+        const agentId = String(msg.agentId || '').toLowerCase();
+        const agent = getAgent(agentId);
+        if (!agent) {
+          ws.send(JSON.stringify({ type: 'error', error: `Unknown agent '${agentId}'` }));
+          ws.close();
+          return;
+        }
+        boundAgentId = agentId;
+        this.sockets.set(agentId, ws);
+
+        const patch: Partial<typeof agent> = {
+          status: 'online',
+          last_seen_at: nowIso(),
+          active_task_id: null,
+        };
+        if (!agent.machine_name && typeof msg.machineName === 'string' && msg.machineName) {
+          patch.machine_name = msg.machineName;
+        }
+        if (typeof msg.workingDir === 'string' && msg.workingDir) {
+          patch.working_dir = msg.workingDir;
+        }
+        if (typeof msg.sharedRepoDir === 'string' && msg.sharedRepoDir) {
+          patch.shared_repo_dir = msg.sharedRepoDir;
+        }
+        if (typeof msg.skillsDir === 'string' && msg.skillsDir) {
+          patch.skills_dir = msg.skillsDir;
+        }
+        if (typeof msg.cliCommand === 'string' && msg.cliCommand) {
+          patch.cli_command = msg.cliCommand;
+        }
+        if (msg.runnerMode === 'cli' || msg.runnerMode === 'api' || msg.runnerMode === 'simulated') {
+          patch.runner_mode = msg.runnerMode;
+        }
+
+        const updated = updateAgent(agentId, patch);
+        ws.send(JSON.stringify({ type: 'registered', agent: updated }));
+        eventBus.publish({ type: 'agent.updated', agentId });
+        return;
+      }
+
+      if (type === 'heartbeat' && boundAgentId) {
+        updateAgent(boundAgentId, { last_seen_at: nowIso() });
+        return;
+      }
+
+      if (type === 'task.progress') {
+        const task = this.activeTasks.get(String(msg.taskId || ''));
+        if (task) {
+          task.callbacks.onProgress(String(msg.chunk || ''));
+        }
+        return;
+      }
+
+      if (type === 'task.ask') {
+        const task = this.activeTasks.get(String(msg.taskId || ''));
+        if (task?.callbacks.onAsk) {
+          const rawKind = String(msg.kind || '').toLowerCase();
+          const kind =
+            rawKind === 'secret' || rawKind === 'account' ? rawKind : 'question';
+          task.callbacks.onAsk({
+            kind,
+            title: String(msg.title || 'Agent question'),
+            body: String(msg.body || ''),
+            steps: Array.isArray(msg.steps) ? msg.steps.map(String).filter(Boolean) : undefined,
+            options: Array.isArray(msg.options)
+              ? (msg.options as Array<{
+                  id: string;
+                  label: string;
+                  style?: 'primary' | 'default' | 'destructive';
+                  input?: ItemOptionInput;
+                }>)
+              : undefined,
+          });
+        }
+        return;
+      }
+
+      if (type === 'task.result') {
+        const taskId = String(msg.taskId || '');
+        const task = this.activeTasks.get(taskId);
+        if (task) {
+          this.activeTasks.delete(taskId);
+          updateAgent(task.agentId, {
+            status: 'online',
+            active_task_id: null,
+            last_seen_at: nowIso(),
+          });
+          eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
+          task.callbacks.onComplete({
+            summary: String(msg.summary || ''),
+            artifacts: Array.isArray(msg.artifacts) ? (msg.artifacts as StageArtifact[]) : [],
+            rawOutput: typeof msg.rawOutput === 'string' ? msg.rawOutput : undefined,
+            files: Array.isArray(msg.files) ? (msg.files as WorkerUploadedFile[]) : [],
+          });
+        }
+        return;
+      }
+
+      if (type === 'task.error') {
+        const taskId = String(msg.taskId || '');
+        const task = this.activeTasks.get(taskId);
+        if (task) {
+          this.activeTasks.delete(taskId);
+          updateAgent(task.agentId, {
+            status: 'online',
+            active_task_id: null,
+            last_seen_at: nowIso(),
+          });
+          eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
+          task.callbacks.onError(String(msg.error || 'Worker task failed'));
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (boundAgentId && this.sockets.get(boundAgentId) === ws) {
+        this.sockets.delete(boundAgentId);
+        const sim = this.simulatedAgents.has(boundAgentId);
+        updateAgent(boundAgentId, {
+          status: sim ? 'online' : 'offline',
+          active_task_id: null,
+        });
+        eventBus.publish({ type: 'agent.updated', agentId: boundAgentId });
+
+        // Fail any active tasks on the disconnected worker cleanly
+        for (const [taskId, task] of this.activeTasks.entries()) {
+          if (task.agentId === boundAgentId) {
+            this.activeTasks.delete(taskId);
+            task.callbacks.onError(`Agent '${boundAgentId}' disconnected while running task.`);
+          }
+        }
+      }
+    });
+  }
+
+  dispatch(payload: WorkerDispatchPayload, callbacks: TaskCallbacks): boolean {
+    const agent = getAgent(payload.agentId);
+    if (!agent) {
+      callbacks.onError(`Unknown agent '${payload.agentId}'`);
+      return false;
+    }
+
+    const ws = this.sockets.get(payload.agentId);
+    if (ws && ws.readyState === 1) {
+      this.activeTasks.set(payload.taskId, {
+        taskId: payload.taskId,
+        agentId: payload.agentId,
+        callbacks,
+      });
+      updateAgent(payload.agentId, {
+        status: 'busy',
+        active_task_id: payload.taskId,
+        last_seen_at: nowIso(),
+      });
+      eventBus.publish({ type: 'agent.updated', agentId: payload.agentId });
+
+      ws.send(
+        JSON.stringify({
+          type: 'task.dispatch',
+          taskId: payload.taskId,
+          kind: payload.kind,
+          projectId: payload.projectId,
+          stageId: payload.stageId,
+          prompt: payload.prompt,
+          context: payload.context,
+          modelHint: payload.modelHint || agent.model,
+          workingDir: agent.working_dir,
+          sharedRepoDir: agent.shared_repo_dir,
+          skillsDir: agent.skills_dir,
+          cliCommand: agent.cli_command,
+          runnerMode: agent.runner_mode,
+        })
+      );
+      return true;
+    }
+
+    if (this.simulatedAgents.has(payload.agentId) || agent.runner_mode === 'simulated') {
+      this.runSimulatedTask(payload, callbacks);
+      return true;
+    }
+
+    return false;
+  }
+
+  disconnect(agentId: string): void {
+    const ws = this.sockets.get(agentId);
+    if (ws) {
+      ws.close();
+      this.sockets.delete(agentId);
+    }
+    this.simulatedAgents.delete(agentId);
+    updateAgent(agentId, { status: 'offline', active_task_id: null });
+    eventBus.publish({ type: 'agent.updated', agentId });
+  }
+
+  cancelByStage(stageId: string): boolean {
+    for (const [taskId, task] of this.activeTasks.entries()) {
+      const agent = getAgent(task.agentId);
+      if (agent?.active_task_id === taskId) {
+        // Check if this active task belongs to the stage
+        this.cancel(taskId);
+        return true;
+      }
+    }
+    void stageId;
+    return false;
+  }
+
+  cancel(taskId: string): boolean {
+    const task = this.activeTasks.get(taskId);
+    if (!task) return false;
+    this.activeTasks.delete(taskId);
+
+    if (task.cancelLocal) {
+      task.cancelLocal();
+    } else {
+      const ws = this.sockets.get(task.agentId);
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'task.cancel', taskId }));
+      }
+    }
+
+    updateAgent(task.agentId, {
+      status: this.isConnected(task.agentId) || this.isSimulated(task.agentId) ? 'online' : 'offline',
+      active_task_id: null,
+    });
+    eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
+    return true;
+  }
+
+  private runSimulatedTask(payload: WorkerDispatchPayload, callbacks: TaskCallbacks): void {
+    const agent = getAgent(payload.agentId)!;
+    let cancelled = false;
+    const timers: NodeJS.Timeout[] = [];
+
+    this.activeTasks.set(payload.taskId, {
+      taskId: payload.taskId,
+      agentId: payload.agentId,
+      callbacks,
+      cancelLocal: () => {
+        cancelled = true;
+        timers.forEach((t) => clearTimeout(t));
+      },
+    });
+
+    updateAgent(payload.agentId, {
+      status: 'busy',
+      active_task_id: payload.taskId,
+      last_seen_at: nowIso(),
+    });
+    eventBus.publish({ type: 'agent.updated', agentId: payload.agentId });
+
+    const stageTitle = String(payload.context.stageTitle || payload.prompt.slice(0, 60));
+    const projectTitle = String(payload.context.projectTitle || 'Studio Project');
+    const client = String(payload.context.client || 'Internal');
+
+    const stepsByAgent: Record<string, string[]> = {
+      adam: [
+        `[adam] Loaded local workspace (${agent.working_dir}) and shared client repo (${agent.shared_repo_dir})\n`,
+        `[adam] Reviewing brief & creative direction for "${projectTitle}" (${client})...\n`,
+        `[adam] Producing visual system, layout specs, and design assets for "${stageTitle}"...\n`,
+        `[adam] Exported deliverables and handoff notes into client workspace.\n`,
+      ],
+      bob: [
+        `[bob] Loaded local dev workspace (${agent.working_dir}) and skills (${agent.skills_dir})\n`,
+        `[bob] Inspecting brief requirements and upstream design handoff for "${projectTitle}"...\n`,
+        `[bob] Implementing code, running build & QA verification for "${stageTitle}"...\n`,
+        `[bob] All checks passed. Staging notes and technical summary ready.\n`,
+      ],
+      cami: [
+        `[cami] Loaded local GTM workspace (${agent.working_dir}) and positioning skills (${agent.skills_dir})\n`,
+        `[cami] Aligning messaging & go-to-market plan for "${projectTitle}" (${client})...\n`,
+        `[cami] Drafting launch copy, social rollout, and sales outreach kit for "${stageTitle}"...\n`,
+        `[cami] Finalized campaign assets and launch checklist.\n`,
+      ],
+      zach: [
+        `[zach] Loaded local generalist workspace (${agent.working_dir}) and shared client repo (${agent.shared_repo_dir})\n`,
+        `[zach] Reviewing brief and scope for "${projectTitle}" (${client})...\n`,
+        `[zach] Designing, building, and verifying "${stageTitle}" end-to-end...\n`,
+        `[zach] Saved deliverables and verification notes into client folder.\n`,
+      ],
+    };
+
+    const steps = stepsByAgent[payload.agentId] || [
+      `[${payload.agentId}] Starting "${stageTitle}"...\n`,
+      `[${payload.agentId}] Executing task inside ${agent.working_dir}...\n`,
+      `[${payload.agentId}] Completed deliverables.\n`,
+    ];
+
+    steps.forEach((line, idx) => {
+      const t = setTimeout(() => {
+        if (cancelled) return;
+        callbacks.onProgress(line);
+      }, 450 * (idx + 1));
+      timers.push(t);
+    });
+
+    const finishTimer = setTimeout(() => {
+      if (cancelled) return;
+      this.activeTasks.delete(payload.taskId);
+      updateAgent(payload.agentId, {
+        status: 'online',
+        active_task_id: null,
+        last_seen_at: nowIso(),
+      });
+      eventBus.publish({ type: 'agent.updated', agentId: payload.agentId });
+
+      if (payload.kind === 'chat') {
+        callbacks.onComplete({
+          summary: `${agent.name} (simulated local worker in ${agent.working_dir}): Received "${payload.prompt}". When connected to ${agent.name}'s Mac, this runs directly through \`${agent.cli_command}\` with all local skills and repos intact.`,
+          artifacts: [],
+        });
+        return;
+      }
+
+      const artifactMap: Record<string, StageArtifact[]> = {
+        adam: [
+          {
+            name: 'brand-and-ui-spec.md',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/design/spec.md`,
+            kind: 'file',
+            summary: 'Visual direction, typography, layout structure, and responsive frames.',
+          },
+          {
+            name: 'design-assets-handoff',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/design/assets/`,
+            kind: 'file',
+            summary: 'Exported SVGs, tokens, and motion timing notes for Bob.',
+          },
+        ],
+        bob: [
+          {
+            name: 'implementation-report.md',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/engineering/report.md`,
+            kind: 'file',
+            summary: 'Implemented features, architecture notes, and deployment verification.',
+          },
+          {
+            name: 'qa-test-results.log',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/engineering/qa.log`,
+            kind: 'file',
+            summary: 'End-to-end tests and responsive checks passing.',
+          },
+        ],
+        cami: [
+          {
+            name: 'Launch plan',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/marketing/gtm-plan.md`,
+            kind: 'file',
+            summary: 'Positioning, messaging hierarchy, launch sequence, and channel schedule.',
+          },
+          {
+            name: 'Copy and outreach kit',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/marketing/launch-kit.md`,
+            kind: 'file',
+            summary: 'Ready-to-publish social posts, email announcement, and outbound angles.',
+          },
+        ],
+        zach: [
+          {
+            name: 'Deliverable summary',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/delivery/summary.md`,
+            kind: 'file',
+            summary: 'End-to-end deliverables and verification checklist.',
+          },
+          {
+            name: 'Client folder',
+            path: `${agent.shared_repo_dir}/${slugify(projectTitle)}/`,
+            kind: 'file',
+            summary: 'Shared client project directory.',
+          },
+        ],
+      };
+
+      const summaryMap: Record<string, string> = {
+        adam: `Completed ${stageTitle} for ${projectTitle}. Created the visual direction, layouts, and hand-off assets in the shared client folder.`,
+        bob: `Completed ${stageTitle} for ${projectTitle}. Built and tested the implementation against the brief; all checks passed.`,
+        cami: `Completed ${stageTitle} for ${projectTitle}. Finalized messaging, launch plan, and outreach assets in the client folder.`,
+        zach: `Completed ${stageTitle} for ${projectTitle} end-to-end and verified the deliverables in the client folder.`,
+      };
+
+      callbacks.onComplete({
+        summary: summaryMap[payload.agentId] || `Completed ${stageTitle}.`,
+        artifacts: artifactMap[payload.agentId] || [],
+      });
+    }, 450 * (steps.length + 1) + 250);
+    timers.push(finishTimer);
+  }
+}
+
+function slugify(s: string): string {
+  return (
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'project'
+  );
+}
+
+export const workerHub = new WorkerHub();
+
+setInterval(() => {
+  workerHub.enforceHeartbeatTimeouts();
+}, 30_000).unref();

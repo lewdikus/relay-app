@@ -1,0 +1,1703 @@
+import express, { Router } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  getNeedsYouItem,
+  getSettings,
+  makeId,
+  recordUploadedFile,
+  UPLOADS_DIR,
+} from '../db/index.js';
+import { getMimeType } from '../services/dropbox-preview.js';
+import { createStandaloneAgentAsk } from '../services/orchestrator.js';
+import type { ItemOptionInput } from '../../shared/types.js';
+
+export const workerInstallRouter = Router();
+
+const MAX_WORKER_FILE_BYTES = 25 * 1024 * 1024;
+
+function isValidWorkerBearer(authHeader: string | undefined): boolean {
+  const token = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
+  const expected = String(getSettings().worker_token || '').trim();
+  if (!token || !expected) return false;
+  const a = Buffer.from(token);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const WORKER_MJS = `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import tls from 'node:tls';
+
+const CONFIG_PATH = path.join(os.homedir(), '.relay-worker', 'config.json');
+
+if (!fs.existsSync(CONFIG_PATH)) {
+  console.error('[relay-worker] Missing config at', CONFIG_PATH);
+  process.exit(1);
+}
+
+const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+
+// Minimal RFC 6455 WebSocket client fallback for Node 18/20 where global WebSocket is absent
+class SimpleWebSocket {
+  static OPEN = 1;
+  constructor(urlStr) {
+    this.readyState = 0;
+    this.listeners = { open: [], message: [], close: [], error: [] };
+    this._buffer = Buffer.alloc(0);
+    this._handshakeDone = false;
+    this._closed = false;
+
+    const u = new URL(urlStr);
+    const secure = u.protocol === 'wss:';
+    const port = Number(u.port || (secure ? 443 : 80));
+    const host = u.hostname;
+    const reqPath = (u.pathname || '/') + (u.search || '');
+    const key = crypto.randomBytes(16).toString('base64');
+
+    const sock = secure
+      ? tls.connect({ host, port, servername: host })
+      : net.connect({ host, port });
+    this._sock = sock;
+
+    sock.on('connect', () => {
+      const req =
+        \`GET \${reqPath} HTTP/1.1\\r\\n\` +
+        \`Host: \${u.host}\\r\\n\` +
+        \`Upgrade: websocket\\r\\n\` +
+        \`Connection: Upgrade\\r\\n\` +
+        \`Sec-WebSocket-Key: \${key}\\r\\n\` +
+        \`Sec-WebSocket-Version: 13\\r\\n\\r\\n\`;
+      sock.write(req);
+    });
+
+    sock.on('data', (chunk) => {
+      this._buffer = Buffer.concat([this._buffer, chunk]);
+      if (!this._handshakeDone) {
+        const end = this._buffer.indexOf('\\r\\n\\r\\n');
+        if (end === -1) return;
+        const header = this._buffer.subarray(0, end).toString('utf8');
+        this._buffer = this._buffer.subarray(end + 4);
+        if (!/^HTTP\\/1\\.1 101\\b/i.test(header)) {
+          this._emit('error', new Error('WebSocket upgrade failed: ' + header.split('\\r\\n')[0]));
+          sock.destroy();
+          return;
+        }
+        this._handshakeDone = true;
+        this.readyState = 1;
+        this._emit('open', {});
+      }
+      this._drainFrames();
+    });
+
+    sock.on('error', (err) => this._emit('error', err));
+    sock.on('close', () => {
+      if (!this._closed) {
+        this._closed = true;
+        this.readyState = 3;
+        this._emit('close', {});
+      }
+    });
+  }
+
+  addEventListener(type, fn) {
+    if (this.listeners[type]) this.listeners[type].push(fn);
+  }
+
+  _emit(type, payload) {
+    for (const fn of this.listeners[type] || []) {
+      try { fn(payload); } catch {}
+    }
+  }
+
+  _sendFrame(opcode, payloadBuf) {
+    if (this.readyState !== 1) return;
+    const len = payloadBuf.length;
+    const mask = crypto.randomBytes(4);
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(6);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | len;
+      mask.copy(header, 2);
+    } else if (len < 65536) {
+      header = Buffer.alloc(8);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(len, 2);
+      mask.copy(header, 4);
+    } else {
+      header = Buffer.alloc(14);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+      mask.copy(header, 10);
+    }
+    const masked = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i++) masked[i] = payloadBuf[i] ^ mask[i & 3];
+    this._sock.write(Buffer.concat([header, masked]));
+  }
+
+  send(text) {
+    this._sendFrame(0x1, Buffer.from(String(text), 'utf8'));
+  }
+
+  _drainFrames() {
+    while (this._buffer.length >= 2) {
+      const b0 = this._buffer[0];
+      const b1 = this._buffer[1];
+      const opcode = b0 & 0x0f;
+      const isMasked = Boolean(b1 & 0x80);
+      let len = b1 & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (this._buffer.length < 4) return;
+        len = this._buffer.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (this._buffer.length < 10) return;
+        len = Number(this._buffer.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const total = offset + (isMasked ? 4 : 0) + len;
+      if (this._buffer.length < total) return;
+      let payload = this._buffer.subarray(offset + (isMasked ? 4 : 0), total);
+      if (isMasked) {
+        const mask = this._buffer.subarray(offset, offset + 4);
+        payload = Buffer.from(payload);
+        for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      }
+      this._buffer = this._buffer.subarray(total);
+      if (opcode === 0x1) {
+        this._emit('message', { data: payload.toString('utf8') });
+      } else if (opcode === 0x9) {
+        this._sendFrame(0xa, payload); // pong
+      } else if (opcode === 0x8) {
+        this._sock.end();
+      }
+    }
+  }
+}
+
+const WSImpl = typeof globalThis.WebSocket === 'function' ? globalThis.WebSocket : SimpleWebSocket;
+
+function expandHome(p) {
+  if (!p) return os.homedir();
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function buildEnv(extra = {}) {
+  const extraDirs = [
+    path.join(os.homedir(), '.local/bin'),
+    path.join(os.homedir(), '.bun/bin'),
+    path.join(os.homedir(), '.npm-global/bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+  ];
+  const nvmDir = path.join(os.homedir(), '.nvm/versions/node');
+  try {
+    if (fs.existsSync(nvmDir)) {
+      const versions = fs.readdirSync(nvmDir).sort().reverse();
+      for (const v of versions) {
+        extraDirs.unshift(path.join(nvmDir, v, 'bin'));
+      }
+    }
+  } catch {}
+  const existing = (process.env.PATH || '').split(':').filter(Boolean);
+  return {
+    ...process.env,
+    PATH: Array.from(new Set([...extraDirs, ...existing])).join(':'),
+    ...extra,
+  };
+}
+
+function resolveBin(name, env) {
+  for (const dir of (env.PATH || '').split(':').filter(Boolean)) {
+    const candidate = path.join(dir, name);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return name;
+}
+
+function normalizeClaudeModel(model) {
+  const m = (model || '').toLowerCase();
+  if (!m || m === 'default') return null;
+  if (m.includes('opus')) return 'opus';
+  if (m.includes('haiku')) return 'haiku';
+  if (m.includes('sonnet')) return 'sonnet';
+  return model;
+}
+
+function normalizeEffort(effort) {
+  if (effort === 'xhigh') return 'max';
+  if (effort === 'high' || effort === 'medium' || effort === 'low') return effort;
+  return 'medium';
+}
+
+function toWsUrl(httpUrl) {
+  const base = String(httpUrl || '').replace(/\\/$/, '');
+  if (base.startsWith('ws://') || base.startsWith('wss://')) return base + '/ws/worker';
+  const proto = base.startsWith('https://') ? 'wss://' : 'ws://';
+  return proto + base.replace(/^https?:\\/\\//, '') + '/ws/worker';
+}
+
+const activeProcs = new Map();
+let ws = null;
+let retryDelay = 1500;
+let heartbeatTimer = null;
+
+function safeSend(payload) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function collectFilesInDir(dir, out = []) {
+  if (!dir || !fs.existsSync(dir)) return out;
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) collectFilesInDir(full, out);
+      else if (entry.isFile()) out.push(full);
+    }
+  } catch {}
+  return out;
+}
+
+function extractMentionedLocalFiles(text, startedAtMs) {
+  const found = [];
+  const seen = new Set();
+  const regex = /(?:\\/(?:tmp|var\\/folders|Users|private\\/tmp)\\/[^\\s\`'"<>()\\]]+|~\\/[^\\s\`'"<>()\\]]+)/g;
+  let m;
+  while ((m = regex.exec(text || '')) !== null) {
+    let raw = m[0].replace(/[.,;:!?)\`'"\\]]+$/, '');
+    if (raw.startsWith('~/')) raw = path.join(os.homedir(), raw.slice(2));
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    try {
+      const st = fs.statSync(raw);
+      if (st.isFile() && st.size > 0 && st.size <= 25 * 1024 * 1024 && st.mtimeMs >= startedAtMs - 10000) {
+        found.push(raw);
+      }
+    } catch {}
+  }
+  return found;
+}
+
+function uploadFileToHub(filePath) {
+  return new Promise((resolve) => {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size <= 0 || st.size > 25 * 1024 * 1024) return resolve(null);
+      const data = fs.readFileSync(filePath);
+      const u = new URL(String(config.hubUrl || '').replace(/\\/+$/, '') + '/worker/files');
+      const client = u.protocol === 'https:' ? https : http;
+      const req = client.request(
+        {
+          hostname: u.hostname,
+          port: u.port || (u.protocol === 'https:' ? 443 : 80),
+          path: u.pathname + u.search,
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + String(config.token || config.workerToken || ''),
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(data.length),
+            'X-File-Name': encodeURIComponent(path.basename(filePath)),
+          },
+          timeout: 30000,
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (c) => (body += c.toString()));
+          res.on('end', () => {
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+              try {
+                const j = JSON.parse(body);
+                if (j && j.file_id && j.sha256) return resolve(j);
+              } catch {}
+            }
+            resolve(null);
+          });
+        }
+      );
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.write(data);
+      req.end();
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function runTask(msg) {
+  const taskId = String(msg.taskId || '');
+  const prompt = String(msg.prompt || '');
+  const ctx = msg.context || {};
+  const workingDir = expandHome(msg.workingDir || config.workingDir || os.homedir());
+  const cwd = fs.existsSync(workingDir) ? workingDir : os.homedir();
+  const safeId = taskId.replace(/[^a-zA-Z0-9._-]/g, '_') || String(Date.now());
+  const outDir = path.join(os.tmpdir(), 'relay-out', safeId);
+  try { fs.mkdirSync(outDir, { recursive: true }); } catch {}
+  const startedAtMs = Date.now();
+
+  const env = buildEnv({
+    RELAY_AGENT_ID: config.agentId,
+    RELAY_TASK_ID: taskId,
+    RELAY_OUT_DIR: outDir,
+    RELAY_PROJECT_ID: String(ctx.projectId || ''),
+    RELAY_STAGE_ID: String(ctx.stageId || ''),
+    RELAY_CLIENT: String(ctx.client || ''),
+    RELAY_RISK_TIER: String(ctx.riskTier ?? '1'),
+    RELAY_EFFORT: String(ctx.effort || config.effort || 'medium'),
+    RELAY_ROLE: String(ctx.role || ''),
+    RELAY_WRITE_SCOPE: String(ctx.writeScope || ''),
+    RELAY_CLIENTS_DIR: expandHome(msg.sharedRepoDir || config.sharedRepoDir || ''),
+    RELAY_SKILLS_DIR: expandHome(msg.skillsDir || config.skillsDir || ''),
+    RELAY_MEMORY_DIR: expandHome(String(ctx.memoryDir || config.memoryDir || '')),
+    RELAY_HANDOFFS_DIR: expandHome(String(ctx.handoffsDir || config.handoffsDir || '')),
+    RELAY_ACCOUNT_NAME: String(ctx.accountName || config.agentId || ''),
+  });
+
+  const provider = String(config.provider || 'anthropic').toLowerCase();
+  const model = String(msg.modelHint || config.model || 'sonnet');
+  const effort = String(ctx.effort || config.effort || 'medium');
+
+  let bin = '';
+  let args = [];
+  let tmpCodexOut = '';
+
+  if (provider === 'openai') {
+    bin = resolveBin('codex', env);
+    tmpCodexOut = path.join(os.tmpdir(), \`relay-worker-codex-\${Date.now()}.txt\`);
+    args = ['exec', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-o', tmpCodexOut];
+    if (model && model !== 'default' && model !== 'codex-default') {
+      args.push('-m', model);
+    }
+    args.push('-c', \`model_reasoning_effort="\${normalizeEffort(effort)}"\`, '-');
+  } else if (provider === 'gemini') {
+    bin = resolveBin('gemini', env);
+    args = [];
+    if (model && model !== 'default') {
+      args.push('-m', model);
+    }
+    args.push('-p', '');
+  } else {
+    bin = resolveBin('claude', env);
+    args = ['--print', '--no-session-persistence', '--permission-mode', 'bypassPermissions'];
+    const mArg = normalizeClaudeModel(model);
+    if (mArg) args.push('--model', mArg);
+    args.push('--effort', normalizeEffort(effort));
+    const clientsDir = expandHome(msg.sharedRepoDir || config.sharedRepoDir || '');
+    const skillsDir = expandHome(msg.skillsDir || config.skillsDir || '');
+    if (clientsDir && fs.existsSync(clientsDir)) args.push('--add-dir', clientsDir);
+    if (skillsDir && fs.existsSync(skillsDir)) args.push('--add-dir', skillsDir);
+    if (fs.existsSync(outDir)) args.push('--add-dir', outDir);
+  }
+
+  console.log(\`[worker:\${config.agentId}] Running task \${taskId} via \${path.basename(bin)} in \${cwd}\`);
+  if (msg.kind === 'stage') {
+    safeSend({ type: 'task.progress', taskId, chunk: \`Started in workspace\\n\` });
+  }
+
+  const child = spawn(bin, args, {
+    cwd,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  activeProcs.set(taskId, child);
+
+  let stdout = '';
+  let stderr = '';
+  const artifacts = [];
+  const explicitFiles = [];
+
+  child.stdout.on('data', (buf) => {
+    const chunk = buf.toString();
+    stdout += chunk;
+    for (const line of chunk.split(/\\r?\\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('RELAY_ARTIFACTS_JSON:')) {
+        try {
+          const parsed = JSON.parse(trimmed.slice('RELAY_ARTIFACTS_JSON:'.length).trim());
+          if (Array.isArray(parsed)) artifacts.push(...parsed);
+        } catch {}
+      } else if (trimmed.startsWith('RELAY_FILES_JSON:')) {
+        try {
+          const parsed = JSON.parse(trimmed.slice('RELAY_FILES_JSON:'.length).trim());
+          if (Array.isArray(parsed)) explicitFiles.push(...parsed.map(String));
+        } catch {}
+      } else if (trimmed.startsWith('RELAY_ASK_JSON:')) {
+        try {
+          const ask = JSON.parse(trimmed.slice('RELAY_ASK_JSON:'.length).trim());
+          safeSend({ type: 'task.ask', taskId, ...ask });
+        } catch {}
+      }
+    }
+    if (msg.kind === 'stage') {
+      safeSend({ type: 'task.progress', taskId, chunk });
+    }
+  });
+
+  child.stderr.on('data', (buf) => {
+    const chunk = buf.toString();
+    stderr += chunk;
+    if (msg.kind === 'stage') {
+      safeSend({ type: 'task.progress', taskId, chunk });
+    }
+  });
+
+  child.on('error', (err) => {
+    activeProcs.delete(taskId);
+    try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
+    safeSend({ type: 'task.error', taskId, error: \`Failed to launch \${bin}: \${err.message}\` });
+  });
+
+  child.on('close', async (code) => {
+    activeProcs.delete(taskId);
+    let finalOut = stdout.trim();
+    if (tmpCodexOut) {
+      try {
+        if (fs.existsSync(tmpCodexOut)) {
+          const codexMsg = fs.readFileSync(tmpCodexOut, 'utf8').trim();
+          fs.unlinkSync(tmpCodexOut);
+          if (codexMsg) finalOut = codexMsg;
+        }
+      } catch {}
+    }
+    if (code === 0) {
+      for (const line of finalOut.split(/\\r?\\n/)) {
+        const trimmed = line.trim().replace(/^\`+|\`+$/g, '').trim();
+        if (trimmed.startsWith('RELAY_FILES_JSON:')) {
+          try {
+            const parsed = JSON.parse(trimmed.slice('RELAY_FILES_JSON:'.length).trim());
+            if (Array.isArray(parsed)) explicitFiles.push(...parsed.map(String));
+          } catch {}
+        }
+      }
+
+      const candidatePaths = [];
+      const seenPaths = new Set();
+      const addCandidate = (p) => {
+        if (!p) return;
+        const resolved = expandHome(String(p).trim());
+        if (!resolved || seenPaths.has(resolved)) return;
+        try {
+          const st = fs.statSync(resolved);
+          if (st.isFile() && st.size > 0 && st.size <= 25 * 1024 * 1024) {
+            seenPaths.add(resolved);
+            candidatePaths.push(resolved);
+          }
+        } catch {}
+      };
+
+      for (const p of collectFilesInDir(outDir)) addCandidate(p);
+      for (const p of explicitFiles) addCandidate(p);
+      if (msg.kind === 'chat') {
+        for (const p of extractMentionedLocalFiles(finalOut, startedAtMs)) addCandidate(p);
+      }
+
+      const uploadedFiles = [];
+      for (const p of candidatePaths.slice(0, 10)) {
+        const uploaded = await uploadFileToHub(p);
+        if (uploaded) {
+          uploadedFiles.push({
+            file_id: uploaded.file_id,
+            name: uploaded.name,
+            size: uploaded.size,
+            sha256: uploaded.sha256,
+          });
+        }
+      }
+      try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
+
+      const cleaned = finalOut
+        .split(/\\r?\\n/)
+        .filter((l) => {
+          const t = l.trim().replace(/^\`+|\`+$/g, '').trim();
+          return (
+            !t.startsWith('RELAY_ARTIFACTS_JSON:') &&
+            !t.startsWith('RELAY_ASK_JSON:') &&
+            !t.startsWith('RELAY_FILES_JSON:')
+          );
+        })
+        .join('\\n')
+        .trim();
+      safeSend({
+        type: 'task.result',
+        taskId,
+        summary: cleaned || 'Completed task.',
+        artifacts,
+        files: uploadedFiles,
+        rawOutput: finalOut,
+      });
+    } else {
+      try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
+      safeSend({
+        type: 'task.error',
+        taskId,
+        error: stderr.trim() || finalOut || \`Process exited with code \${code}\`,
+      });
+    }
+  });
+
+  child.stdin.write(prompt);
+  child.stdin.end();
+}
+
+function connect() {
+  const wsUrl = toWsUrl(config.hubUrl);
+  console.log(\`[worker:\${config.agentId}] Connecting to \${wsUrl}...\`);
+  ws = new WSImpl(wsUrl);
+
+  ws.addEventListener('open', () => {
+    retryDelay = 1500;
+    console.log(\`[worker:\${config.agentId}] Connected to Relay hub.\`);
+    safeSend({
+      type: 'register',
+      agentId: config.agentId,
+      token: config.token,
+      machineName: config.machineName || os.hostname().replace(/\\.local$/, ''),
+      workingDir: config.workingDir || '',
+      sharedRepoDir: config.sharedRepoDir || '',
+      skillsDir: config.skillsDir || '',
+      runnerMode: 'cli',
+    });
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => {
+      safeSend({ type: 'heartbeat', agentId: config.agentId });
+    }, 10_000);
+  });
+
+  ws.addEventListener('message', (event) => {
+    let msg;
+    try {
+      msg = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    if (msg.type === 'registered') {
+      console.log(\`[worker:\${config.agentId}] Registered as \${msg.agent?.name || config.agentId}.\`);
+    } else if (msg.type === 'error') {
+      console.error(\`[worker:\${config.agentId}] Hub rejected registration: \${msg.error}\`);
+    } else if (msg.type === 'task.dispatch') {
+      runTask(msg);
+    } else if (msg.type === 'task.cancel') {
+      const child = activeProcs.get(String(msg.taskId || ''));
+      if (child) {
+        child.kill('SIGTERM');
+        setTimeout(() => child.kill('SIGKILL'), 3000);
+      }
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    console.log(\`[worker:\${config.agentId}] Disconnected. Reconnecting in \${retryDelay}ms...\`);
+    setTimeout(connect, retryDelay);
+    retryDelay = Math.min(retryDelay * 1.5, 15_000);
+  });
+
+  ws.addEventListener('error', (err) => {
+    console.error(\`[worker:\${config.agentId}] WebSocket error:\`, err.message || err);
+  });
+}
+
+connect();
+`;
+
+workerInstallRouter.get('/worker.mjs', (_req, res) => {
+  res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+  res.send(WORKER_MJS);
+});
+
+const WORKER_PY = `#!/usr/bin/env python3
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import quote, urlparse
+import urllib.request
+
+CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "config.json")
+
+if not os.path.exists(CONFIG_PATH):
+    print("[relay-worker] Missing config at", CONFIG_PATH, file=sys.stderr, flush=True)
+    sys.exit(1)
+
+with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+    CONFIG = json.load(f)
+
+
+def expand_home(p):
+    if not p:
+        return os.path.expanduser("~")
+    return os.path.expanduser(p)
+
+
+def build_env(extra=None):
+    home = os.path.expanduser("~")
+    dirs = [
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".bun", "bin"),
+        os.path.join(home, ".npm-global", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    nvm_dir = os.path.join(home, ".nvm", "versions", "node")
+    if os.path.isdir(nvm_dir):
+        for v in sorted(os.listdir(nvm_dir), reverse=True):
+            dirs.insert(0, os.path.join(nvm_dir, v, "bin"))
+    existing = [d for d in os.environ.get("PATH", "").split(":") if d]
+    seen = set()
+    merged = []
+    for d in dirs + existing:
+        if d not in seen:
+            seen.add(d)
+            merged.append(d)
+    env = dict(os.environ)
+    env["PATH"] = ":".join(merged)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def resolve_bin(name, env):
+    for d in env.get("PATH", "").split(":"):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return name
+
+
+def normalize_claude_model(model):
+    m = (model or "").lower()
+    if not m or m == "default":
+        return None
+    if "opus" in m:
+        return "opus"
+    if "haiku" in m:
+        return "haiku"
+    if "sonnet" in m:
+        return "sonnet"
+    return model
+
+
+def normalize_effort(effort):
+    if effort == "xhigh":
+        return "max"
+    if effort in ("high", "medium", "low"):
+        return effort
+    return "medium"
+
+
+def to_ws_url(http_url):
+    base = str(http_url or "").rstrip("/")
+    if base.startswith("ws://") or base.startswith("wss://"):
+        return base + "/ws/worker"
+    proto = "wss://" if base.startswith("https://") else "ws://"
+    rest = base.split("://", 1)[1] if "://" in base else base
+    return proto + rest + "/ws/worker"
+
+
+class SimpleWS:
+    def __init__(self, url):
+        u = urlparse(url)
+        secure = u.scheme == "wss"
+        host = u.hostname
+        port = u.port or (443 if secure else 80)
+        path = (u.path or "/") + (("?" + u.query) if u.query else "")
+        raw = socket.create_connection((host, port), timeout=15)
+        if secure:
+            ctx = ssl.create_default_context()
+            raw = ctx.wrap_socket(raw, server_hostname=host)
+        raw.settimeout(None)
+        self.sock = raw
+        self.lock = threading.Lock()
+        self.closed = False
+        self.buf = bytearray()
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\\r\\n"
+            f"Host: {u.netloc}\\r\\n"
+            f"Upgrade: websocket\\r\\n"
+            f"Connection: Upgrade\\r\\n"
+            f"Sec-WebSocket-Key: {key}\\r\\n"
+            f"Sec-WebSocket-Version: 13\\r\\n\\r\\n"
+        )
+        self.sock.sendall(req.encode("utf-8"))
+
+        while b"\\r\\n\\r\\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("Closed during WebSocket handshake")
+            self.buf.extend(chunk)
+        idx = self.buf.index(b"\\r\\n\\r\\n")
+        header = bytes(self.buf[:idx]).decode("utf-8", errors="replace")
+        del self.buf[: idx + 4]
+        if " 101 " not in header.splitlines()[0]:
+            raise ConnectionError("Handshake failed: " + header.splitlines()[0])
+
+    def _read_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                return None
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def send_frame(self, opcode, payload):
+        with self.lock:
+            if self.closed:
+                return
+            length = len(payload)
+            mask = os.urandom(4)
+            if length < 126:
+                hdr = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+            elif length < 65536:
+                hdr = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+            else:
+                hdr = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            self.sock.sendall(hdr + mask + masked)
+
+    def send_json(self, obj):
+        self.send_frame(0x1, json.dumps(obj).encode("utf-8"))
+
+    def recv_text(self):
+        while True:
+            hdr = self._read_exact(2)
+            if not hdr:
+                return None
+            b0, b1 = hdr[0], hdr[1]
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                ext = self._read_exact(2)
+                if not ext:
+                    return None
+                length = struct.unpack("!H", ext)[0]
+            elif length == 127:
+                ext = self._read_exact(8)
+                if not ext:
+                    return None
+                length = struct.unpack("!Q", ext)[0]
+            mask = self._read_exact(4) if masked else None
+            payload = self._read_exact(length) if length > 0 else b""
+            if payload is None:
+                return None
+            if mask:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x1:
+                return payload.decode("utf-8", errors="replace")
+            elif opcode == 0x9:
+                self.send_frame(0xA, payload)
+            elif opcode == 0x8:
+                self.close()
+                return None
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+
+
+ACTIVE_PROCS = {}
+ACTIVE_LOCK = threading.Lock()
+
+
+def collect_files_in_dir(root_dir):
+    out = []
+    if not root_dir or not os.path.isdir(root_dir):
+        return out
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if fn.startswith("."):
+                continue
+            out.append(os.path.join(dirpath, fn))
+    return out
+
+
+def extract_mentioned_local_files(text, started_at):
+    found = []
+    seen = set()
+    pattern = re.compile(r'(?:/(?:tmp|var/folders|Users|private/tmp)/[^\\s\`"<>()\\]]+|~/[^\\s\`"<>()\\]]+)')
+    for m in pattern.finditer(text or ""):
+        raw = m.group(0).rstrip('.,;:!?)\`"\\]')
+        p = os.path.expanduser(raw)
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            st = os.stat(p)
+            if os.path.isfile(p) and 0 < st.st_size <= 25 * 1024 * 1024 and st.st_mtime >= started_at - 10:
+                found.append(p)
+        except Exception:
+            pass
+    return found
+
+
+def upload_file_to_hub(file_path):
+    try:
+        st = os.stat(file_path)
+        if not os.path.isfile(file_path) or st.st_size <= 0 or st.st_size > 25 * 1024 * 1024:
+            return None
+        with open(file_path, "rb") as fh:
+            data = fh.read()
+        hub_url = str(CONFIG.get("hubUrl") or "").rstrip("/")
+        url = hub_url + "/worker/files"
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Authorization": "Bearer " + str(CONFIG.get("token") or CONFIG.get("workerToken") or ""),
+                "Content-Type": "application/octet-stream",
+                "X-File-Name": quote(os.path.basename(file_path)),
+            },
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if 200 <= resp.status < 300:
+                j = json.loads(resp.read().decode("utf-8"))
+                if isinstance(j, dict) and j.get("file_id") and j.get("sha256"):
+                    return j
+    except Exception:
+        pass
+    return None
+
+
+def run_task(ws, msg):
+    task_id = str(msg.get("taskId") or "")
+    prompt = str(msg.get("prompt") or "")
+    ctx = msg.get("context") or {}
+    working_dir = expand_home(msg.get("workingDir") or CONFIG.get("workingDir") or "")
+    cwd = working_dir if os.path.isdir(working_dir) else os.path.expanduser("~")
+    safe_id = re.sub(r"[^a-zA-Z0-9._-]", "_", task_id) or str(int(time.time()))
+    out_dir = os.path.join(tempfile.gettempdir(), "relay-out", safe_id)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception:
+        pass
+    started_at = time.time()
+
+    env = build_env({
+        "RELAY_AGENT_ID": str(CONFIG.get("agentId") or ""),
+        "RELAY_TASK_ID": task_id,
+        "RELAY_OUT_DIR": out_dir,
+        "RELAY_PROJECT_ID": str(ctx.get("projectId") or ""),
+        "RELAY_STAGE_ID": str(ctx.get("stageId") or ""),
+        "RELAY_CLIENT": str(ctx.get("client") or ""),
+        "RELAY_RISK_TIER": str(ctx.get("riskTier", "1")),
+        "RELAY_EFFORT": str(ctx.get("effort") or CONFIG.get("effort") or "medium"),
+        "RELAY_ROLE": str(ctx.get("role") or ""),
+        "RELAY_WRITE_SCOPE": str(ctx.get("writeScope") or ""),
+        "RELAY_CLIENTS_DIR": expand_home(msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or ""),
+        "RELAY_SKILLS_DIR": expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or ""),
+        "RELAY_MEMORY_DIR": expand_home(str(ctx.get("memoryDir") or CONFIG.get("memoryDir") or "")),
+        "RELAY_HANDOFFS_DIR": expand_home(str(ctx.get("handoffsDir") or CONFIG.get("handoffsDir") or "")),
+        "RELAY_ACCOUNT_NAME": str(ctx.get("accountName") or CONFIG.get("agentId") or ""),
+    })
+
+    provider = str(CONFIG.get("provider") or "anthropic").lower()
+    model = str(msg.get("modelHint") or CONFIG.get("model") or "sonnet")
+    effort = str(ctx.get("effort") or CONFIG.get("effort") or "medium")
+    tmp_codex_out = None
+
+    if provider == "openai":
+        bin_path = resolve_bin("codex", env)
+        fd, tmp_codex_out = tempfile.mkstemp(prefix="relay-worker-codex-", suffix=".txt")
+        os.close(fd)
+        args = [bin_path, "exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
+        if model and model not in ("default", "codex-default"):
+            args += ["-m", model]
+        args += ["-c", f'model_reasoning_effort="{normalize_effort(effort)}"', "-"]
+    elif provider == "gemini":
+        bin_path = resolve_bin("gemini", env)
+        args = [bin_path]
+        if model and model != "default":
+            args += ["-m", model]
+        args += ["-p", ""]
+    else:
+        bin_path = resolve_bin("claude", env)
+        args = [bin_path, "--print", "--no-session-persistence", "--permission-mode", "bypassPermissions"]
+        m_arg = normalize_claude_model(model)
+        if m_arg:
+            args += ["--model", m_arg]
+        args += ["--effort", normalize_effort(effort)]
+        clients_dir = expand_home(msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or "")
+        skills_dir = expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or "")
+        if clients_dir and os.path.isdir(clients_dir):
+            args += ["--add-dir", clients_dir]
+        if skills_dir and os.path.isdir(skills_dir):
+            args += ["--add-dir", skills_dir]
+        if os.path.isdir(out_dir):
+            args += ["--add-dir", out_dir]
+
+    agent_id = CONFIG.get("agentId", "agent")
+    print(f"[worker:{agent_id}] Running task {task_id} via {os.path.basename(bin_path)} in {cwd}", flush=True)
+    if msg.get("kind") == "stage":
+        ws.send_json({"type": "task.progress", "taskId": task_id, "chunk": "Started in workspace\\n"})
+
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+    except Exception as exc:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        ws.send_json({"type": "task.error", "taskId": task_id, "error": f"Failed to launch {bin_path}: {exc}"})
+        return
+
+    with ACTIVE_LOCK:
+        ACTIVE_PROCS[task_id] = proc
+
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+    except Exception:
+        pass
+
+    output_lines = []
+    artifacts = []
+    explicit_files = []
+    for line in proc.stdout:
+        output_lines.append(line)
+        stripped = line.strip().strip("\`").strip()
+        if stripped.startswith("RELAY_ARTIFACTS_JSON:"):
+            try:
+                parsed = json.loads(stripped[len("RELAY_ARTIFACTS_JSON:"):].strip())
+                if isinstance(parsed, list):
+                    artifacts.extend(parsed)
+            except Exception:
+                pass
+        elif stripped.startswith("RELAY_FILES_JSON:"):
+            try:
+                parsed = json.loads(stripped[len("RELAY_FILES_JSON:"):].strip())
+                if isinstance(parsed, list):
+                    explicit_files.extend([str(x) for x in parsed])
+            except Exception:
+                pass
+        elif stripped.startswith("RELAY_ASK_JSON:"):
+            try:
+                ask = json.loads(stripped[len("RELAY_ASK_JSON:"):].strip())
+                if isinstance(ask, dict):
+                    ask.update({"type": "task.ask", "taskId": task_id})
+                    ws.send_json(ask)
+            except Exception:
+                pass
+        if msg.get("kind") == "stage":
+            try:
+                ws.send_json({"type": "task.progress", "taskId": task_id, "chunk": line})
+            except Exception:
+                pass
+
+    code = proc.wait()
+    with ACTIVE_LOCK:
+        ACTIVE_PROCS.pop(task_id, None)
+
+    final_out = "".join(output_lines).strip()
+    if tmp_codex_out and os.path.exists(tmp_codex_out):
+        try:
+            with open(tmp_codex_out, "r", encoding="utf-8") as cf:
+                cmsg = cf.read().strip()
+                if cmsg:
+                    final_out = cmsg
+            os.unlink(tmp_codex_out)
+        except Exception:
+            pass
+
+    if code == 0:
+        for l in final_out.splitlines():
+            t = l.strip().strip("\`").strip()
+            if t.startswith("RELAY_FILES_JSON:"):
+                try:
+                    parsed = json.loads(t[len("RELAY_FILES_JSON:"):].strip())
+                    if isinstance(parsed, list):
+                        explicit_files.extend([str(x) for x in parsed])
+                except Exception:
+                    pass
+
+        candidates = []
+        seen = set()
+        def add_candidate(p):
+            if not p:
+                return
+            rp = os.path.expanduser(str(p).strip())
+            if not rp or rp in seen:
+                return
+            try:
+                st = os.stat(rp)
+                if os.path.isfile(rp) and 0 < st.st_size <= 25 * 1024 * 1024:
+                    seen.add(rp)
+                    candidates.append(rp)
+            except Exception:
+                pass
+
+        for p in collect_files_in_dir(out_dir):
+            add_candidate(p)
+        for p in explicit_files:
+            add_candidate(p)
+        if msg.get("kind") == "chat":
+            for p in extract_mentioned_local_files(final_out, started_at):
+                add_candidate(p)
+
+        uploaded_files = []
+        for p in candidates[:10]:
+            up = upload_file_to_hub(p)
+            if up:
+                uploaded_files.append({
+                    "file_id": up["file_id"],
+                    "name": up["name"],
+                    "size": up["size"],
+                    "sha256": up["sha256"],
+                })
+
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+        cleaned = "\\n".join(
+            l for l in final_out.splitlines()
+            if not l.strip().strip("\`").strip().startswith(("RELAY_ARTIFACTS_JSON:", "RELAY_ASK_JSON:", "RELAY_FILES_JSON:"))
+        ).strip()
+        ws.send_json({
+            "type": "task.result",
+            "taskId": task_id,
+            "summary": cleaned or "Completed task.",
+            "artifacts": artifacts,
+            "files": uploaded_files,
+            "rawOutput": final_out,
+        })
+    else:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        ws.send_json({
+            "type": "task.error",
+            "taskId": task_id,
+            "error": final_out or f"Process exited with code {code}",
+        })
+
+
+def main():
+    agent_id = CONFIG.get("agentId", "agent")
+    ws_url = to_ws_url(CONFIG.get("hubUrl", ""))
+    retry = 1.5
+
+    while True:
+        ws = None
+        stop_hb = threading.Event()
+        try:
+            print(f"[worker:{agent_id}] Connecting to {ws_url}...", flush=True)
+            ws = SimpleWS(ws_url)
+            retry = 1.5
+            print(f"[worker:{agent_id}] Connected to Relay hub.", flush=True)
+            ws.send_json({
+                "type": "register",
+                "agentId": agent_id,
+                "token": CONFIG.get("token", ""),
+                "machineName": CONFIG.get("machineName") or socket.gethostname().removesuffix(".local"),
+                "workingDir": CONFIG.get("workingDir", ""),
+                "sharedRepoDir": CONFIG.get("sharedRepoDir", ""),
+                "skillsDir": CONFIG.get("skillsDir", ""),
+                "runnerMode": "cli",
+            })
+
+            def heartbeat():
+                while not stop_hb.wait(10.0):
+                    try:
+                        ws.send_json({"type": "heartbeat", "agentId": agent_id})
+                    except Exception:
+                        break
+
+            threading.Thread(target=heartbeat, daemon=True).start()
+
+            while True:
+                raw = ws.recv_text()
+                if raw is None:
+                    break
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                mtype = msg.get("type")
+                if mtype == "registered":
+                    name = (msg.get("agent") or {}).get("name") or agent_id
+                    print(f"[worker:{agent_id}] Registered as {name}.", flush=True)
+                elif mtype == "error":
+                    print(f"[worker:{agent_id}] Hub rejected registration: {msg.get('error')}", file=sys.stderr, flush=True)
+                elif mtype == "task.dispatch":
+                    threading.Thread(target=run_task, args=(ws, msg), daemon=True).start()
+                elif mtype == "task.cancel":
+                    tid = str(msg.get("taskId") or "")
+                    with ACTIVE_LOCK:
+                        proc = ACTIVE_PROCS.get(tid)
+                    if proc:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+        except Exception as exc:
+            print(f"[worker:{agent_id}] Connection error: {exc}", file=sys.stderr, flush=True)
+        finally:
+            stop_hb.set()
+            if ws:
+                ws.close()
+        print(f"[worker:{agent_id}] Reconnecting in {retry:.1f}s...", flush=True)
+        time.sleep(retry)
+        retry = min(retry * 1.5, 15.0)
+
+
+if __name__ == "__main__":
+    main()
+`;
+
+workerInstallRouter.get('/worker.py', (_req, res) => {
+  res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+  res.send(WORKER_PY);
+});
+
+workerInstallRouter.get('/connect.sh', (req, res) => {
+  const host = req.headers.host || '127.0.0.1:4181';
+  const proto = req.protocol || 'http';
+  const hubUrl = `${proto}://${host}`;
+
+  const script = `#!/usr/bin/env bash
+set -euo pipefail
+
+CODE="\${1:-}"
+HUB_URL="${hubUrl}"
+
+if [ -z "$CODE" ]; then
+  echo "Usage: curl -fsSL $HUB_URL/worker/connect.sh | bash -s -- <CODE>"
+  exit 1
+fi
+
+# Find Node 18+ across PATH, Homebrew, nvm, fnm, volta, asdf, nodenv (picking highest version)
+find_node() {
+  local best=""
+  local best_major=0
+  local cands=(
+    "\$(command -v node 2>/dev/null || true)"
+    "/opt/homebrew/bin/node"
+    "/usr/local/bin/node"
+    "\$HOME/.volta/bin/node"
+    "\$HOME/.asdf/shims/node"
+    "\$HOME/.nodenv/shims/node"
+    "\$HOME/.local/bin/node"
+  )
+  for p in "\$HOME/.nvm/versions/node"/*/bin/node "\$HOME/.fnm/node-versions"/*/installation/bin/node /opt/homebrew/opt/node*/bin/node; do
+    if [ -x "$p" ]; then
+      cands+=("$p")
+    fi
+  done
+  for cand in "\${cands[@]}"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      local major
+      major=\$("$cand" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+      if [ "$major" -ge 18 ] 2>/dev/null && [ "$major" -gt "$best_major" ]; then
+        best="$cand"
+        best_major="$major"
+      fi
+    fi
+  done
+  if [ -n "$best" ]; then
+    echo "$best"
+    return 0
+  fi
+  return 1
+}
+
+NODE_BIN="\$(find_node || true)"
+PYTHON_BIN=""
+if [ -z "$NODE_BIN" ]; then
+  for pcand in "\$(command -v python3 2>/dev/null || true)" "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "/usr/bin/python3"; do
+    if [ -n "$pcand" ] && [ -x "$pcand" ]; then
+      PYTHON_BIN="$pcand"
+      break
+    fi
+  done
+fi
+
+if [ -z "$NODE_BIN" ] && [ -z "$PYTHON_BIN" ]; then
+  echo "Relay worker needs Node 18+ or Python 3 (neither found on this Mac)."
+  echo "Install Node with: brew install node"
+  exit 1
+fi
+
+echo "Connecting this Mac to Relay at $HUB_URL..."
+REDEEM_JSON="\$(curl -fsS -X POST "$HUB_URL/api/workers/redeem-code" \\
+  -H 'content-type: application/json' \\
+  -d "{\\"code\\":\\"$CODE\\"}")"
+
+INSTALL_DIR="\$HOME/.relay-worker"
+mkdir -p "$INSTALL_DIR"
+
+if [ -n "$NODE_BIN" ]; then
+  echo "Using Node \$("$NODE_BIN" -v) at $NODE_BIN"
+  RUNTIME_BIN="$NODE_BIN"
+  WORKER_SCRIPT="$INSTALL_DIR/worker.mjs"
+  curl -fsSL "$HUB_URL/worker/worker.mjs" -o "$WORKER_SCRIPT"
+  chmod +x "$WORKER_SCRIPT"
+
+  AGENT_ID="\$("$NODE_BIN" -e '
+    const fs = require("fs");
+    const os = require("os");
+    const data = JSON.parse(process.argv[1]);
+    const hubUrl = process.argv[2];
+    const cfgPath = process.argv[3];
+    if (!data.ok || !data.agentId || !data.workerToken) {
+      console.error("Failed to redeem code:", data.error || "Unknown error");
+      process.exit(1);
+    }
+    const ag = data.agent || {};
+    const cfg = {
+      hubUrl,
+      agentId: data.agentId,
+      token: data.workerToken,
+      machineName: ag.machine_name || os.hostname().replace(/\\.local$/, ""),
+      workingDir: ag.working_dir || "",
+      sharedRepoDir: ag.shared_repo_dir || "",
+      skillsDir: ag.skills_dir || "",
+      memoryDir: ag.memory_dir || "",
+      handoffsDir: ag.handoffs_dir || "",
+      provider: ag.provider || "anthropic",
+      model: ag.model || "sonnet",
+      effort: ag.effort || "medium"
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    process.stdout.write(data.agentId);
+  ' "$REDEEM_JSON" "$HUB_URL" "$INSTALL_DIR/config.json")"
+else
+  echo "Using Python \$("$PYTHON_BIN" --version) at $PYTHON_BIN"
+  RUNTIME_BIN="$PYTHON_BIN"
+  WORKER_SCRIPT="$INSTALL_DIR/worker.py"
+  curl -fsSL "$HUB_URL/worker/worker.py" -o "$WORKER_SCRIPT"
+  chmod +x "$WORKER_SCRIPT"
+
+  AGENT_ID="\$("$PYTHON_BIN" -c '
+import json, os, socket, sys
+data = json.loads(sys.argv[1])
+hub_url = sys.argv[2]
+cfg_path = sys.argv[3]
+if not data.get("ok") or not data.get("agentId") or not data.get("workerToken"):
+    print("Failed to redeem code:", data.get("error") or "Unknown error", file=sys.stderr)
+    sys.exit(1)
+ag = data.get("agent") or {}
+cfg = {
+    "hubUrl": hub_url,
+    "agentId": data["agentId"],
+    "token": data["workerToken"],
+    "machineName": ag.get("machine_name") or socket.gethostname().removesuffix(".local"),
+    "workingDir": ag.get("working_dir") or "",
+    "sharedRepoDir": ag.get("shared_repo_dir") or "",
+    "skillsDir": ag.get("skills_dir") or "",
+    "memoryDir": ag.get("memory_dir") or "",
+    "handoffsDir": ag.get("handoffs_dir") or "",
+    "provider": ag.get("provider") or "anthropic",
+    "model": ag.get("model") or "sonnet",
+    "effort": ag.get("effort") or "medium",
+}
+fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+sys.stdout.write(data["agentId"])
+' "$REDEEM_JSON" "$HUB_URL" "$INSTALL_DIR/config.json")"
+fi
+
+LABEL="com.relay.worker.\$AGENT_ID"
+PLIST_DIR="\$HOME/Library/LaunchAgents"
+PLIST_PATH="\$PLIST_DIR/\$LABEL.plist"
+mkdir -p "$PLIST_DIR"
+
+cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>\$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>\$RUNTIME_BIN</string>
+    <string>\$WORKER_SCRIPT</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>\$INSTALL_DIR/worker.log</string>
+  <key>StandardErrorPath</key>
+  <string>\$INSTALL_DIR/worker.log</string>
+</dict>
+</plist>
+EOF
+
+curl -fsSL "$HUB_URL/worker/relay-ask" -o "\$INSTALL_DIR/relay-ask"
+chmod +x "\$INSTALL_DIR/relay-ask"
+
+UID_NUM="\$(id -u)"
+launchctl bootout "gui/\$UID_NUM" "\$PLIST_PATH" >/dev/null 2>&1 || true
+launchctl bootstrap "gui/\$UID_NUM" "\$PLIST_PATH"
+
+echo ""
+echo "Connected \$AGENT_ID to Relay."
+echo "Running in the background and set to start on login."
+echo "Ask helper: \$INSTALL_DIR/relay-ask"
+echo "Log: \$INSTALL_DIR/worker.log"
+`;
+
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.send(script);
+});
+
+workerInstallRouter.post(
+  '/files',
+  express.raw({ type: 'application/octet-stream', limit: '26mb' }),
+  (req, res) => {
+    if (!isValidWorkerBearer(req.headers.authorization)) {
+      res.status(401).json({ error: 'Invalid worker token.' });
+      return;
+    }
+
+    let buf: Buffer | null = null;
+    let rawName = 'attachment.bin';
+    let mimeType = '';
+
+    if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+      buf = req.body;
+      const hdrName = String(req.headers['x-file-name'] || '').trim();
+      if (hdrName) {
+        try {
+          rawName = decodeURIComponent(hdrName);
+        } catch {
+          rawName = hdrName;
+        }
+      }
+      mimeType = String(req.headers['x-file-mime'] || '').trim();
+    } else if (req.body && typeof req.body === 'object' && typeof req.body.base64 === 'string') {
+      buf = Buffer.from(req.body.base64, 'base64');
+      rawName = String(req.body.name || rawName).trim() || rawName;
+      mimeType = String(req.body.mime || req.body.mime_type || '').trim();
+    }
+
+    if (!buf || buf.length === 0) {
+      res.status(400).json({ error: 'Missing file payload.' });
+      return;
+    }
+    if (buf.length > MAX_WORKER_FILE_BYTES) {
+      res.status(413).json({ error: 'File exceeds 25 MB limit.' });
+      return;
+    }
+
+    const baseName = path.basename(rawName).replace(/[/\\:\r\n\0]/g, '_').trim() || 'file.bin';
+    const safeDiskName = baseName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'file.bin';
+    const id = makeId('fil');
+    const storedPath = path.join(UPLOADS_DIR, `${Date.now()}_${id}_${safeDiskName}`);
+    fs.writeFileSync(storedPath, buf);
+
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    const resolvedMime = mimeType || getMimeType(baseName);
+    const saved = recordUploadedFile({
+      id,
+      name: baseName.slice(0, 80),
+      stored_path: storedPath,
+      mime_type: resolvedMime,
+      size: buf.length,
+      sha256,
+    });
+
+    res.status(201).json({
+      file_id: saved.id,
+      name: saved.name,
+      size: saved.size,
+      sha256: saved.sha256,
+      mime_type: saved.mime_type,
+    });
+  }
+);
+
+workerInstallRouter.post('/asks', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+
+  const title = String(req.body?.title || '').trim();
+  const body = String(req.body?.body || '').trim();
+  if (!title) {
+    res.status(400).json({ error: 'title is required.' });
+    return;
+  }
+
+  const agentId = String(req.body?.agent_id || req.body?.agentId || 'agent').trim().toLowerCase();
+  const rawKind = String(req.body?.kind || 'question').trim().toLowerCase();
+  const kind = rawKind === 'secret' || rawKind === 'account' ? rawKind : 'question';
+  const options = Array.isArray(req.body?.options)
+    ? (req.body.options as Array<{
+        id: string;
+        label: string;
+        style?: 'primary' | 'default' | 'destructive';
+        input?: ItemOptionInput;
+      }>)
+    : undefined;
+  const steps = Array.isArray(req.body?.steps)
+    ? req.body.steps.map(String).filter(Boolean)
+    : undefined;
+
+  const item = createStandaloneAgentAsk({
+    agentId,
+    ask: { kind, title, body, options, steps },
+    conversationId:
+      typeof req.body?.conversation_id === 'string' && req.body.conversation_id.trim()
+        ? req.body.conversation_id.trim()
+        : null,
+    projectId:
+      typeof req.body?.project_id === 'string' && req.body.project_id.trim()
+        ? req.body.project_id.trim()
+        : null,
+    wakeAgent: Boolean(req.body?.wake_agent),
+    expiresHours:
+      typeof req.body?.expires_hours === 'number' ? req.body.expires_hours : 24,
+  });
+
+  res.status(201).json({
+    id: item.id,
+    external_id: item.external_id,
+    state: item.state,
+    poll_url: `/worker/asks/${item.id}`,
+  });
+});
+
+workerInstallRouter.get('/asks/:id', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+
+  const item = getNeedsYouItem(String(req.params.id));
+  if (!item) {
+    res.status(404).json({ error: 'Ask not found.' });
+    return;
+  }
+
+  const chosenLabel =
+    item.answered_option_id === 'other' || item.answered_option_id === 'own'
+      ? item.answered_text || 'Custom answer'
+      : item.options.find((o) => o.id === item.answered_option_id)?.label ||
+        item.answered_option_id;
+
+  res.json({
+    id: item.id,
+    external_id: item.external_id,
+    state: item.state,
+    answered:
+      item.state === 'answered'
+        ? {
+            option_id: item.answered_option_id,
+            label: chosenLabel,
+            text: item.answered_text,
+            device: item.answered_device,
+            at: item.answered_at,
+          }
+        : null,
+  });
+});
+
+const RELAY_ASK_PY = `#!/usr/bin/env python3
+"""
+Send a Needs-you ask from an agent Mac (or scheduled job) to Relay -> Yueh on Luke's phone.
+Reads ~/.relay-worker/config.json automatically.
+
+Examples:
+  ~/.relay-worker/relay-ask \\
+    --title "Pick LinkedIn digest topics" \\
+    --body "1. Pricing guide\\n2. HVAC case study" \\
+    --option "all:Approve all:primary" \\
+    --option "skip:Skip this week" \\
+    --wait
+
+  ~/.relay-worker/relay-ask \\
+    --title "Approve Thursday post" \\
+    --body "Draft ready in Clients/Luke Talks/..." \\
+    --option "approve:Approve:primary" \\
+    --option "revise:Ask for edits" \\
+    --wake
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.request
+
+CFG_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "config.json")
+
+
+def parse_option(raw):
+    parts = raw.split(":")
+    opt_id = parts[0].strip()
+    label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else opt_id
+    style = parts[2].strip() if len(parts) > 2 and parts[2].strip() in ("primary", "default", "destructive") else "default"
+    return {"id": opt_id, "label": label, "style": style}
+
+
+def main():
+    p = argparse.ArgumentParser(description="Raise a Relay Needs-you ask to Luke's phone (Yueh).")
+    p.add_argument("--title", required=True, help="Short decision title")
+    p.add_argument("--body", default="", help="Context for Luke")
+    p.add_argument("--kind", choices=["question", "secret", "account"], default="question")
+    p.add_argument("--option", action="append", default=[], help="id:Label[:primary|default|destructive]")
+    p.add_argument("--step", action="append", default=[], help="On-machine checklist step (for secret/account)")
+    p.add_argument("--conversation-id", default=None, help="Optional Yueh conversation_id")
+    p.add_argument("--project-id", default=None, help="Optional Relay project_id")
+    p.add_argument("--expires-hours", type=int, default=24)
+    p.add_argument("--wake", action="store_true", help="Have Relay wake this agent in chat once Luke answers")
+    p.add_argument("--wait", action="store_true", help="Poll until Luke answers and print JSON result")
+    p.add_argument("--poll-seconds", type=int, default=5)
+    args = p.parse_args()
+
+    if not os.path.exists(CFG_PATH):
+        print("Missing ~/.relay-worker/config.json", file=sys.stderr)
+        sys.exit(1)
+    with open(CFG_PATH, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    hub = str(cfg.get("hubUrl") or "").rstrip("/")
+    token = str(cfg.get("token") or cfg.get("workerToken") or "")
+    agent_id = str(cfg.get("agentId") or "agent")
+
+    payload = {
+        "agent_id": agent_id,
+        "kind": args.kind,
+        "title": args.title,
+        "body": args.body.replace("\\\\n", "\\n"),
+        "options": [parse_option(o) for o in args.option] if args.option else None,
+        "steps": args.step if args.step else None,
+        "conversation_id": args.conversation_id,
+        "project_id": args.project_id,
+        "expires_hours": args.expires_hours,
+        "wake_agent": bool(args.wake),
+    }
+
+    req = urllib.request.Request(
+        hub + "/worker/asks",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        created = json.loads(resp.read().decode("utf-8"))
+
+    if not args.wait:
+        print(json.dumps(created))
+        return
+
+    poll_url = hub + created["poll_url"]
+    while True:
+        time.sleep(max(2, args.poll_seconds))
+        preq = urllib.request.Request(
+            poll_url,
+            headers={"Authorization": "Bearer " + token},
+        )
+        with urllib.request.urlopen(preq, timeout=20) as presp:
+            status = json.loads(presp.read().decode("utf-8"))
+        if status.get("state") != "waiting":
+            print(json.dumps(status))
+            return
+
+
+if __name__ == "__main__":
+    main()
+`;
+
+workerInstallRouter.get('/relay-ask', (_req, res) => {
+  res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+  res.send(RELAY_ASK_PY);
+});
+
+workerInstallRouter.get('/update.sh', (req, res) => {
+  const host = req.headers.host || '127.0.0.1:4181';
+  const proto = req.protocol || 'http';
+  const hubUrl = `${proto}://${host}`;
+
+  const script = `#!/usr/bin/env bash
+set -euo pipefail
+
+HUB_URL="${hubUrl}"
+INSTALL_DIR="\$HOME/.relay-worker"
+CFG="\$INSTALL_DIR/config.json"
+
+if [ ! -f "$CFG" ]; then
+  echo "No existing Relay worker found at $CFG. Use Connect a Mac first."
+  exit 1
+fi
+
+if [ -f "\$INSTALL_DIR/worker.mjs" ]; then
+  curl -fsSL "$HUB_URL/worker/worker.mjs" -o "\$INSTALL_DIR/worker.mjs"
+  chmod +x "\$INSTALL_DIR/worker.mjs"
+fi
+if [ -f "\$INSTALL_DIR/worker.py" ]; then
+  curl -fsSL "$HUB_URL/worker/worker.py" -o "\$INSTALL_DIR/worker.py"
+  chmod +x "\$INSTALL_DIR/worker.py"
+fi
+curl -fsSL "$HUB_URL/worker/relay-ask" -o "\$INSTALL_DIR/relay-ask"
+chmod +x "\$INSTALL_DIR/relay-ask"
+
+AGENT_ID="\$(grep -oE '"agentId"[[:space:]]*:[[:space:]]*"[^"]+"' "$CFG" | head -n1 | sed -E 's/.*"([^"]+)"$/\\1/')"
+PLIST="\$HOME/Library/LaunchAgents/com.relay.worker.\$AGENT_ID.plist"
+UID_NUM="\$(id -u)"
+if [ -f "$PLIST" ]; then
+  launchctl bootout "gui/\$UID_NUM" "\$PLIST" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/\$UID_NUM" "\$PLIST"
+fi
+
+echo "Updated and restarted Relay worker for \$AGENT_ID."
+`;
+
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.send(script);
+});

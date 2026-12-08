@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Relay</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #070709;
+        color: #f5f5f7;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+      .drag {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 44px;
+      }
+      .card {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+        text-align: center;
+        max-width: 340px;
+        padding: 24px;
+      }
+      .mark {
+        color: #f5f5f7;
+        display: inline-flex;
+      }
+      .flip {
+        animation: relay-flip 1.4s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+      }
+      @keyframes relay-flip {
+        0%, 25% { transform: rotate(0deg); }
+        65%, 100% { transform: rotate(180deg); }
+      }
+      .title {
+        font-size: 14px;
+        font-weight: 500;
+        letter-spacing: 0.08em;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .msg {
+        font-size: 13px;
+        line-height: 1.5;
+        color: #8e8e93;
+        margin: 0;
+      }
+      .actions {
+        display: none;
+        gap: 10px;
+        margin-top: 4px;
+      }
+      .actions.show {
+        display: flex;
+      }
+      button {
+        height: 36px;
+        padding: 0 18px;
+        border-radius: 999px;
+        border: 1.5px solid #26262b;
+        background: #f5f5f7;
+        color: #070709;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      button.secondary {
+        background: transparent;
+        color: #f5f5f7;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="drag" data-tauri-drag-region></div>
+    <div class="card">
+      <div id="mark" class="mark flip" aria-hidden="true">
+        <svg width="24" height="32" viewBox="4.368 1.400 15.264 21.200">
+          <path
+            d="M4.84 1.67Q12 2.27 19.16 1.67A0.19 0.19 0 0 1 19.32 1.98Q15.32 6.66 12.16 11.95A0.19 0.19 0 0 1 11.84 11.95Q8.68 6.66 4.68 1.98A0.19 0.19 0 0 1 4.84 1.67ZM4.68 22.02Q8.68 17.34 11.84 12.05A0.19 0.19 0 0 1 12.16 12.05Q15.32 17.34 19.32 22.02A0.19 0.19 0 0 1 19.16 22.33Q12 21.73 4.84 22.33A0.19 0.19 0 0 1 4.68 22.02Z"
+            fill="currentColor"
+          />
+        </svg>
+      </div>
+      <div class="title">RELAY</div>
+      <p id="msg" class="msg">Connecting to Relay…</p>
+      <div id="actions" class="actions">
+        <button id="retry" type="button">Try again</button>
+        <button id="quit" type="button" class="secondary">Quit</button>
+      </div>
+    </div>
+    <script>
+      const msg = document.getElementById('msg');
+      const mark = document.getElementById('mark');
+      const actions = document.getElementById('actions');
+      const retryBtn = document.getElementById('retry');
+      const quitBtn = document.getElementById('quit');
+
+      function invoke(cmd, args) {
+        const fn =
+          (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) ||
+          (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke);
+        return fn ? fn(cmd, args) : Promise.reject(new Error('Tauri bridge unavailable'));
+      }
+
+      async function go() {
+        actions.classList.remove('show');
+        mark.classList.add('flip');
+        msg.textContent = 'Connecting to Relay…';
+        retryBtn.disabled = true;
+        try {
+          await invoke('connect');
+        } catch (err) {
+          mark.classList.remove('flip');
+          msg.textContent =
+            (err && err.message) || String(err || "Relay isn't running on this Mac yet.");
+          actions.classList.add('show');
+          retryBtn.disabled = false;
+        }
+      }
+
+      retryBtn.addEventListener('click', go);
+      quitBtn.addEventListener('click', () => invoke('quit_app'));
+      go();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,368 @@
+import type {
+  ActivityEvent,
+  AgentRecord,
+  AppSettings,
+  ChatTurn,
+  CliProviderStatus,
+  HaceReviewRecord,
+  HaceStatusInfo,
+  IntegrationKey,
+  NeedsYouItem,
+  OutboundWebhook,
+  ProjectAttachment,
+  ProjectBrief,
+  ProjectWithStages,
+  StageRecord,
+} from '@shared/types';
+
+export interface UiSettings extends AppSettings {
+  anthropic_api_key_set: boolean;
+  gemini_api_key_set: boolean;
+  openai_api_key_set: boolean;
+}
+
+export interface BootstrapPayload {
+  settings: UiSettings;
+  cliProviders: CliProviderStatus[];
+  agents: AgentRecord[];
+  projects: ProjectWithStages[];
+  items: NeedsYouItem[];
+  activity: ActivityEvent[];
+  chatSummaries: Record<string, { preview: string; updated_at: string }>;
+  apiKeys: IntegrationKey[];
+  webhooks: OutboundWebhook[];
+  haceStatus?: HaceStatusInfo;
+  haceReviews?: HaceReviewRecord[];
+  simulatedAgents: string[];
+  hubHost: string;
+  hubPort: number;
+  networkAddresses: string[];
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { 'content-type': 'application/json' }),
+      ...(init?.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export type DeliverableFileKind =
+  | 'image'
+  | 'svg'
+  | 'video'
+  | 'pdf'
+  | 'markdown'
+  | 'html'
+  | 'code'
+  | 'folder'
+  | 'file';
+
+export interface DeliverableFile {
+  name: string;
+  relPath: string;
+  kind: DeliverableFileKind;
+  size: number | null;
+  mtime: string | null;
+  previewUrl: string;
+  downloadUrl: string;
+}
+
+export interface ClientsDirListing {
+  relPath: string;
+  parentRelPath: string | null;
+  entries: DeliverableFile[];
+}
+
+export const api = {
+  bootstrap: () => req<BootstrapPayload>('/api/bootstrap'),
+
+  listClientNames: () =>
+    req<{ root: string; exists: boolean; clients: string[] }>('/api/clients'),
+
+  // Projects
+  createProject: (body: {
+    title: string;
+    direction: string;
+    client?: string;
+    reviewer_email?: string;
+    links?: string[];
+    attachments?: ProjectAttachment[];
+    assignees?: string[];
+    execution_mode?: 'team' | 'single';
+    single_agent_id?: string | null;
+    risk_tier?: 0 | 1 | 2;
+    team_overrides?: string;
+    auto_advance?: boolean;
+  }) => req<{ project: ProjectWithStages }>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
+
+  getProject: (id: string) =>
+    req<{ project: ProjectWithStages; activity: ActivityEvent[] }>(`/api/projects/${id}`),
+
+  updateProject: (id: string, body: Partial<ProjectWithStages>) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteProject: (id: string) =>
+    req<{ deleted: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
+
+  copyProject: (id: string) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${id}/copy`, { method: 'POST' }),
+
+  replanProject: (id: string, feedback?: string) =>
+    req<{
+      project: ProjectWithStages;
+      previousBrief: ProjectBrief | null;
+      previousStages: StageRecord[];
+    }>(`/api/projects/${id}/replan`, {
+      method: 'POST',
+      body: JSON.stringify({ feedback }),
+    }),
+
+  restoreBrief: (id: string, body: { brief: ProjectBrief | null; stages: StageRecord[] }) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${id}/restore-brief`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  startProject: (id: string) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${id}/start`, { method: 'POST' }),
+
+  pauseProject: (id: string) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${id}/pause`, { method: 'POST' }),
+
+  addStage: (
+    projectId: string,
+    body: {
+      title: string;
+      description: string;
+      owner: string;
+      deliverables?: string[];
+      requires_approval?: boolean;
+    }
+  ) =>
+    req<{ stage: StageRecord; project: ProjectWithStages }>(`/api/projects/${projectId}/stages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateStage: (projectId: string, stageId: string, body: Partial<StageRecord>) =>
+    req<{ stage: StageRecord; project: ProjectWithStages }>(
+      `/api/projects/${projectId}/stages/${stageId}`,
+      { method: 'PATCH', body: JSON.stringify(body) }
+    ),
+
+  deleteStage: (projectId: string, stageId: string) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${projectId}/stages/${stageId}`, {
+      method: 'DELETE',
+    }),
+
+  runStage: (projectId: string, stageId: string, feedback?: string) =>
+    req<{ stage: StageRecord; project: ProjectWithStages }>(
+      `/api/projects/${projectId}/stages/${stageId}/run`,
+      { method: 'POST', body: JSON.stringify({ feedback }) }
+    ),
+
+  stopStage: (projectId: string, stageId: string) =>
+    req<{ project: ProjectWithStages }>(
+      `/api/projects/${projectId}/stages/${stageId}/stop`,
+      { method: 'POST' }
+    ),
+
+  moveStageAgent: (projectId: string, stageId: string, owner: string) =>
+    req<{ project: ProjectWithStages; previousOwner: string }>(
+      `/api/projects/${projectId}/stages/${stageId}/move-agent`,
+      { method: 'POST', body: JSON.stringify({ owner }) }
+    ),
+
+  approveStage: (projectId: string, stageId: string) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${projectId}/stages/${stageId}/approve`, {
+      method: 'POST',
+    }),
+
+  skipStage: (projectId: string, stageId: string) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${projectId}/stages/${stageId}/skip`, {
+      method: 'POST',
+    }),
+
+  reviewStage: (projectId: string, stageId: string) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${projectId}/stages/${stageId}/review`, {
+      method: 'POST',
+    }),
+
+  handoffStage: (projectId: string, stageId: string, note?: string) =>
+    req<{ stage: StageRecord; project: ProjectWithStages }>(
+      `/api/projects/${projectId}/stages/${stageId}/handoff`,
+      { method: 'POST', body: JSON.stringify({ note }) }
+    ),
+
+  getProjectFiles: (projectId: string) =>
+    req<{ files: DeliverableFile[] }>(`/api/projects/${projectId}/files`),
+
+  getStageFiles: (projectId: string, stageId: string) =>
+    req<{ files: DeliverableFile[] }>(`/api/projects/${projectId}/stages/${stageId}/files`),
+
+  // Hace hosted reviews
+  pingHace: (mode: 'real' | 'test' = 'real') =>
+    req<{ ok: boolean; project?: string; error?: string }>('/api/hace/ping', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+
+  sendStageToHace: (
+    projectId: string,
+    stageId: string,
+    body?: { reviewers?: string | string[]; mode?: 'real' | 'test' }
+  ) =>
+    req<{ review: HaceReviewRecord; project: ProjectWithStages }>(
+      `/api/projects/${projectId}/stages/${stageId}/hace-review`,
+      { method: 'POST', body: JSON.stringify(body || {}) }
+    ),
+
+  pollHaceReview: (reviewId: string) =>
+    req<{ review: HaceReviewRecord; changed: boolean; project: ProjectWithStages | null }>(
+      `/api/hace/reviews/${reviewId}/poll`,
+      { method: 'POST' }
+    ),
+
+  cancelHaceReview: (reviewId: string, reason?: string) =>
+    req<{ review: HaceReviewRecord; project: ProjectWithStages | null }>(
+      `/api/hace/reviews/${reviewId}/cancel`,
+      { method: 'POST', body: JSON.stringify(reason ? { reason } : {}) }
+    ),
+
+  listClientsDir: (relPath: string) =>
+    req<ClientsDirListing>(`/api/clients-dir?path=${encodeURIComponent(relPath)}`),
+
+  // Needs you
+  answerItem: (itemId: string, body: { option_id: string; text?: string }) =>
+    req<{ ok: true; item: NeedsYouItem; project: ProjectWithStages | null }>(
+      `/api/items/${itemId}/answer`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  withdrawItem: (itemId: string) =>
+    req<{ item: NeedsYouItem }>(`/api/items/${itemId}/withdraw`, { method: 'POST' }),
+
+  // Agents
+  createAgent: (body: {
+    name: string;
+    title: string;
+    specialty: string;
+    run_on_hub: boolean;
+    auto_assign?: boolean;
+    provider: AgentRecord['provider'];
+    model: string;
+    effort: AgentRecord['effort'];
+  }) =>
+    req<{ agent: AgentRecord }>('/api/agents', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateAgent: (id: string, body: Partial<AgentRecord>) =>
+    req<{ agent: AgentRecord }>(`/api/agents/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteAgent: (id: string) =>
+    req<{ deleted: boolean; reassignedStages: number; affectedProjectIds: string[] }>(
+      `/api/agents/${id}`,
+      { method: 'DELETE' }
+    ),
+
+  pauseAll: () => req<{ ok: boolean }>('/api/agents/pause-all', { method: 'POST' }),
+
+  createAgentConnectCode: (id: string) =>
+    req<{ code: string; expires_at: string }>(`/api/agents/${id}/connect-code`, { method: 'POST' }),
+
+  disconnectAgent: (id: string) =>
+    req<{ agents: AgentRecord[] }>(`/api/agents/${id}/disconnect`, { method: 'POST' }),
+
+  setSimulateAgent: (id: string, enabled: boolean) =>
+    req<{ agents: AgentRecord[]; simulatedAgents: string[] }>(`/api/agents/${id}/simulate`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  setSimulateAll: (enabled: boolean) =>
+    req<{ agents: AgentRecord[]; simulatedAgents: string[] }>('/api/agents/simulate-all', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  // Chat
+  listChatTurns: (agentId: string) =>
+    req<{ turns: ChatTurn[] }>(`/api/chat/${agentId}/turns`),
+
+  sendChatTurn: (
+    agentId: string,
+    body: { prompt: string; project_id?: string | null; files?: ProjectAttachment[] }
+  ) =>
+    req<{ turn: ChatTurn }>(`/api/chat/${agentId}/turns`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  cancelChatTurn: (turnId: string) =>
+    req<{ turn: ChatTurn }>(`/api/chat/turns/${turnId}/cancel`, { method: 'POST' }),
+
+  uploadFile: async (file: File): Promise<ProjectAttachment> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req<ProjectAttachment>('/api/uploads', { method: 'POST', body: fd });
+  },
+
+  // Yueh, Keys, Webhooks, Settings
+  createPairingCode: (label = 'Yueh') =>
+    req<{ code: string; expires_at: string }>('/api/yueh/pairing-code', {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    }),
+
+  createApiKey: (name: string, provider: IntegrationKey['provider']) =>
+    req<{ raw_token: string; key: IntegrationKey }>('/api/keys', {
+      method: 'POST',
+      body: JSON.stringify({ name, provider }),
+    }),
+
+  revokeApiKey: (id: string) =>
+    req<{ deleted: boolean }>(`/api/keys/${id}`, { method: 'DELETE' }),
+
+  createWebhook: (body: { name: string; url: string; secret?: string; events?: string[] }) =>
+    req<{ webhook: OutboundWebhook }>('/api/webhooks', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteWebhook: (id: string) =>
+    req<{ deleted: boolean }>(`/api/webhooks/${id}`, { method: 'DELETE' }),
+
+  testWebhook: (id: string) =>
+    req<{ webhooks: OutboundWebhook[] }>(`/api/webhooks/${id}/test`, { method: 'POST' }),
+
+  updateSettings: (body: Partial<AppSettings>) =>
+    req<{ settings: UiSettings; cliProviders?: CliProviderStatus[] }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  checkCliProviders: () =>
+    req<{ cliProviders: CliProviderStatus[] }>('/api/providers/check', { method: 'POST' }),
+
+  testCliProvider: (id: 'anthropic' | 'gemini' | 'openai') =>
+    req<{ ok: boolean; provider: CliProviderStatus; reply?: string; error?: string }>(
+      `/api/providers/${id}/test`,
+      { method: 'POST' }
+    ),
+};

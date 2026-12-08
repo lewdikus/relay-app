@@ -1,0 +1,2465 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import type {
+  ActivityEvent,
+  AgentRecord,
+  AppSettings,
+  ChatTurn,
+  ChatTurnEvent,
+  HaceReviewComment,
+  HaceReviewLink,
+  HaceReviewRecord,
+  HandoffNoteSummary,
+  IntegrationKey,
+  ItemOption,
+  ModelRoutingRule,
+  NeedsYouItem,
+  OutboundWebhook,
+  ProjectAttachment,
+  ProjectBrief,
+  ProjectRecord,
+  ProjectWithStages,
+  StageArtifact,
+  StageRecord,
+  StageReviewEntry,
+  StageStep,
+  StatusDocSnapshot,
+  YuehStageSummary,
+} from '../../shared/types.js';
+
+const DATA_DIR = process.env.RELAY_DATA_DIR || path.resolve(process.cwd(), 'data');
+export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const DB_PATH = path.join(DATA_DIR, 'relay.db');
+
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+export const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+export function nowIso(): string {
+  return new Date().toISOString();
+}
+
+export function makeId(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function initDb(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agents (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      title TEXT NOT NULL,
+      specialty TEXT NOT NULL,
+      capabilities TEXT NOT NULL DEFAULT '[]',
+      runner_mode TEXT NOT NULL DEFAULT 'cli',
+      cli_command TEXT NOT NULL DEFAULT 'claude -p "{{prompt}}"',
+      working_dir TEXT NOT NULL DEFAULT '',
+      shared_repo_dir TEXT NOT NULL DEFAULT '',
+      skills_dir TEXT NOT NULL DEFAULT '',
+      provider TEXT NOT NULL DEFAULT 'anthropic',
+      model TEXT NOT NULL DEFAULT 'claude-sonnet-4-6',
+      system_prompt TEXT NOT NULL DEFAULT '',
+      machine_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'offline',
+      active_task_id TEXT,
+      last_seen_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      seq_num INTEGER UNIQUE NOT NULL,
+      external_id TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      direction TEXT NOT NULL DEFAULT '',
+      client TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'web',
+      source_ref TEXT,
+      links TEXT NOT NULL DEFAULT '[]',
+      attachments TEXT NOT NULL DEFAULT '[]',
+      assignees TEXT NOT NULL DEFAULT '[]',
+      state TEXT NOT NULL DEFAULT 'intake',
+      risk_tier INTEGER NOT NULL DEFAULT 1,
+      team_overrides TEXT NOT NULL DEFAULT '',
+      brief TEXT,
+      auto_advance INTEGER NOT NULL DEFAULT 1,
+      callback_url TEXT,
+      idempotency_key TEXT UNIQUE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS stages (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      owner TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'pending',
+      deliverables TEXT NOT NULL DEFAULT '[]',
+      requires_approval INTEGER NOT NULL DEFAULT 0,
+      risk_tier INTEGER NOT NULL DEFAULT 1,
+      role TEXT NOT NULL DEFAULT 'builder_well_specified',
+      effort TEXT NOT NULL DEFAULT 'medium',
+      write_scope TEXT NOT NULL DEFAULT '',
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      author_provider TEXT,
+      review_status TEXT NOT NULL DEFAULT 'none',
+      review_summary TEXT,
+      reviewer_provider TEXT,
+      model_hint TEXT,
+      output_summary TEXT,
+      artifacts TEXT NOT NULL DEFAULT '[]',
+      live_log TEXT NOT NULL DEFAULT '',
+      error_message TEXT,
+      started_at TEXT,
+      completed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_stages_project ON stages(project_id, position);
+
+    CREATE TABLE IF NOT EXISTS needs_you_items (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT UNIQUE NOT NULL,
+      external_id TEXT UNIQUE NOT NULL,
+      project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+      stage_id TEXT REFERENCES stages(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      risk TEXT NOT NULL DEFAULT 'low',
+      machine TEXT NOT NULL DEFAULT '',
+      options TEXT NOT NULL DEFAULT '[]',
+      answer_mode TEXT NOT NULL DEFAULT 'phone',
+      require_face_id INTEGER NOT NULL DEFAULT 0,
+      sealed INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL DEFAULT 'waiting',
+      expires_at TEXT,
+      files TEXT NOT NULL DEFAULT '[]',
+      stages TEXT NOT NULL DEFAULT '[]',
+      answered_option_id TEXT,
+      answered_text TEXT,
+      answered_device TEXT,
+      answered_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_items_state ON needs_you_items(state, seq);
+
+    CREATE TABLE IF NOT EXISTS used_nonces (
+      nonce TEXT PRIMARY KEY,
+      item_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS pairing_codes (
+      code TEXT PRIMARY KEY,
+      label TEXT NOT NULL DEFAULT 'Yueh',
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      token_prefix TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      last_used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS outbound_webhooks (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      secret TEXT NOT NULL DEFAULT '',
+      events TEXT NOT NULL DEFAULT '["*"]',
+      active INTEGER NOT NULL DEFAULT 1,
+      last_status INTEGER,
+      last_sent_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_turns (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      project_id TEXT,
+      prompt TEXT NOT NULL,
+      files TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'running',
+      reply TEXT,
+      idempotency_key TEXT UNIQUE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS chat_turn_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      turn_id TEXT NOT NULL REFERENCES chat_turns(id) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      data TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_turn_events ON chat_turn_events(turn_id, seq);
+
+    CREATE TABLE IF NOT EXISTS uploaded_files (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      stored_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS activity_events (
+      id TEXT PRIMARY KEY,
+      project_id TEXT,
+      actor TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      meta TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS agent_connect_codes (
+      code TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS hace_reviews (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      stage_id TEXT NOT NULL REFERENCES stages(id) ON DELETE CASCADE,
+      mode TEXT NOT NULL DEFAULT 'real',
+      round_number INTEGER NOT NULL DEFAULT 1,
+      previous_review_id TEXT,
+      status TEXT NOT NULL DEFAULT 'uploading',
+      decision TEXT,
+      reviewer_email TEXT,
+      identity TEXT,
+      summary TEXT,
+      comments TEXT NOT NULL DEFAULT '[]',
+      links TEXT NOT NULL DEFAULT '[]',
+      needs_you_item_id TEXT,
+      decided_at TEXT,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_hace_stage ON hace_reviews(stage_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_hace_status ON hace_reviews(status);
+    CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_events(created_at DESC);
+  `);
+
+  runColumnMigrations();
+  seedDefaults();
+  normalizeExistingData();
+}
+
+function normalizeExistingData(): void {
+  // On boot, no remote WS workers are connected yet -> never show stale Online/Working for remote Macs.
+  // Agents configured to run directly on This Mac stay Online.
+  db.prepare(
+    `UPDATE agents SET status = CASE WHEN run_on_hub = 1 AND machine_name = 'This Mac' THEN 'online' ELSE 'offline' END, active_task_id = NULL`
+  ).run();
+
+  // Normalize short roles and friendly Mac names on upgraded DBs
+  const friendly: Record<string, { title: string; machine: string; effort: string }> = {
+    adam: { title: 'Design', machine: "Adam's Mac mini", effort: 'high' },
+    bob: { title: 'Dev', machine: "Bob's Mac mini M5 Pro", effort: 'high' },
+    cami: { title: 'Marketing', machine: "Cami's Mac mini", effort: 'medium' },
+    zach: { title: 'Generalist', machine: "Zach's Mac mini", effort: 'high' },
+  };
+  const rows = db.prepare('SELECT id, title, machine_name, effort FROM agents').all() as Array<{
+    id: string;
+    title: string;
+    machine_name: string;
+    effort: string;
+  }>;
+  for (const r of rows) {
+    const f = friendly[r.id];
+    if (!f) continue;
+    const needsMachine =
+      !r.machine_name ||
+      r.machine_name.includes('(sim)') ||
+      r.machine_name.endsWith('.local');
+    const needsEffort = !r.effort;
+    if (needsMachine || needsEffort) {
+      db.prepare('UPDATE agents SET machine_name = ?, effort = ? WHERE id = ?').run(
+        needsMachine ? f.machine : r.machine_name,
+        needsEffort ? f.effort : r.effort,
+        r.id
+      );
+    }
+  }
+
+  // Auto-generate a strong worker_token if not yet set so /ws/worker always requires auth
+  const existingTokenRow = db
+    .prepare("SELECT value FROM settings WHERE key = 'worker_token'")
+    .get() as { value: string } | undefined;
+  let currentToken = '';
+  if (existingTokenRow) {
+    try {
+      currentToken = String(JSON.parse(existingTokenRow.value) || '');
+    } catch {
+      currentToken = existingTokenRow.value || '';
+    }
+  }
+  if (!currentToken) {
+    const generated = `rly_wrk_${crypto.randomBytes(24).toString('hex')}`;
+    db.prepare(
+      "INSERT INTO settings (key, value) VALUES ('worker_token', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    ).run(JSON.stringify(generated));
+  }
+}
+
+function ensureColumn(table: string, col: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === col)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${definition};`);
+  }
+}
+
+function runColumnMigrations(): void {
+  ensureColumn('agents', 'tools', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('agents', 'run_on_hub', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('agents', 'auto_assign', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('agents', 'memory_dir', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('agents', 'handoffs_dir', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('agents', 'account_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('agents', 'effort', "TEXT NOT NULL DEFAULT 'medium'");
+  ensureColumn('projects', 'risk_tier', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('projects', 'team_overrides', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('projects', 'execution_mode', "TEXT NOT NULL DEFAULT 'team'");
+  ensureColumn('projects', 'single_agent_id', 'TEXT');
+  ensureColumn('projects', 'initiative_type', "TEXT NOT NULL DEFAULT 'project'");
+  ensureColumn('projects', 'folder_path', 'TEXT');
+  ensureColumn('projects', 'initiative_owner', 'TEXT');
+  ensureColumn('projects', 'status_snapshot', 'TEXT');
+  ensureColumn('projects', 'reviewer_email', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('projects', 'handoff_notes', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('stages', 'risk_tier', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('stages', 'role', "TEXT NOT NULL DEFAULT 'builder_well_specified'");
+  ensureColumn('stages', 'effort', "TEXT NOT NULL DEFAULT 'medium'");
+  ensureColumn('stages', 'write_scope', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('stages', 'attempt_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('stages', 'max_attempts', 'INTEGER NOT NULL DEFAULT 3');
+  ensureColumn('stages', 'author_provider', 'TEXT');
+  ensureColumn('stages', 'review_status', "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumn('stages', 'review_summary', 'TEXT');
+  ensureColumn('stages', 'reviewer_provider', 'TEXT');
+  ensureColumn('stages', 'reviews', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('stages', 'steps', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('chat_turns', 'conversation_id', 'TEXT');
+  ensureColumn('uploaded_files', 'sha256', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('needs_you_items', 'meta', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn('needs_you_items', 'change_seq', 'INTEGER NOT NULL DEFAULT 0');
+  db.exec(`
+    UPDATE needs_you_items SET change_seq = seq WHERE change_seq = 0;
+    CREATE INDEX IF NOT EXISTS idx_items_change_seq ON needs_you_items(change_seq);
+  `);
+}
+
+const DEFAULT_MODEL_ROUTING: ModelRoutingRule[] = [
+  {
+    role: 'orchestrator_plan',
+    label: 'Briefs and stage plans',
+    provider: 'anthropic',
+    model: 'opus',
+    effort: 'high',
+    preferred_reviewer: 'openai',
+    notes: 'Planning, briefs, risk levels, write scopes, and integration decisions.',
+  },
+  {
+    role: 'orchestrator_chat',
+    label: 'Chat and triage',
+    provider: 'anthropic',
+    model: 'sonnet',
+    effort: 'medium',
+    preferred_reviewer: 'none',
+    notes: 'Conversational intake, status updates, and fast triage.',
+  },
+  {
+    role: 'fast_summary',
+    label: 'Status summaries',
+    provider: 'anthropic',
+    model: 'haiku',
+    effort: 'low',
+    preferred_reviewer: 'none',
+    notes: 'Low-effort sweeps, formatting, and short status summaries.',
+  },
+  {
+    role: 'independent_review',
+    label: 'Reviews',
+    provider: 'openai',
+    model: 'default',
+    effort: 'high',
+    preferred_reviewer: 'openai',
+    notes: 'Uses another installed CLI provider when available.',
+  },
+];
+
+const DEFAULT_SKILL_CANDIDATE = path.join(
+  os.homedir(),
+  'Developer/skills/skills/multi-model-teams/SKILL.md'
+);
+
+const DEFAULT_CLIENTS_CANDIDATE = path.join(
+  os.homedir(),
+  'Library/CloudStorage/Dropbox-Yueh/Yueh Team Folder/Clients'
+);
+
+function defaultSettings(): AppSettings {
+  const port = process.env.PORT || '4181';
+  const hostname = os.hostname();
+  const detectedSkillPath =
+    process.env.MODEL_ROUTING_SKILL_PATH ||
+    (fs.existsSync(DEFAULT_SKILL_CANDIDATE) ? DEFAULT_SKILL_CANDIDATE : '');
+  const detectedClientsFolder =
+    process.env.CLIENTS_FOLDER ||
+    (fs.existsSync(DEFAULT_CLIENTS_CANDIDATE) ? DEFAULT_CLIENTS_CANDIDATE : '~/clients');
+  return {
+    hub_name: 'Relay',
+    hub_url: `http://${hostname}:${port}`,
+    relay_description:
+      'Turns briefs into stages, routes each stage to the right agent, runs reviews and asks you only when it needs a decision.',
+    client_folder: detectedClientsFolder,
+    appearance: 'dark',
+    review_policy: 'normal_and_high',
+    max_attempts_default: 3,
+    yueh_source_prefix: process.env.YUEH_SOURCE_PREFIX || 'kynes',
+    worker_token: process.env.WORKER_TOKEN || '',
+    default_provider: 'anthropic',
+    anthropic_api_key: process.env.ANTHROPIC_API_KEY || '',
+    gemini_api_key: process.env.GEMINI_API_KEY || '',
+    openai_api_key: process.env.OPENAI_API_KEY || '',
+    claude_cli_path: process.env.CLAUDE_CLI_PATH || '',
+    gemini_cli_path: process.env.GEMINI_CLI_PATH || '',
+    codex_cli_path: process.env.CODEX_CLI_PATH || '',
+    model_routing_skill_path: detectedSkillPath,
+    model_routing_skill_content: '',
+    model_routing_rules: DEFAULT_MODEL_ROUTING,
+    inbound_sources: [
+      {
+        id: 'amply-os',
+        name: 'Amply OS',
+        description: 'Requests become projects.',
+        adapter: 'generic',
+        online: true,
+      },
+      {
+        id: 'apollo-crm',
+        name: 'Apollo Studios CRM',
+        description: 'Requests become projects.',
+        adapter: 'generic',
+        online: false,
+      },
+    ],
+    require_brief_approval: true,
+    auto_advance_default: true,
+    hace_default_reviewer_email: 'luke@joinamply.com',
+  };
+}
+
+function seedDefaults(): void {
+  const existingSettings = db.prepare('SELECT key FROM settings').all() as Array<{ key: string }>;
+  const existingKeys = new Set(existingSettings.map((r) => r.key));
+  const defaults = defaultSettings();
+
+  const insertSetting = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)');
+  for (const [k, v] of Object.entries(defaults)) {
+    if (!existingKeys.has(k)) {
+      insertSetting.run(k, JSON.stringify(v));
+    }
+  }
+
+  const now = nowIso();
+  const seedAgents: Array<Omit<AgentRecord, 'created_at' | 'updated_at'>> = [
+    {
+      id: 'adam',
+      name: 'Adam',
+      title: 'Design',
+      specialty: 'Brand, guidelines, UI and site design, video and motion.',
+      capabilities: [
+        'Branding & Identity',
+        'Brand Guidelines',
+        'Website Design',
+        'Product & UI Design',
+        'Video Production',
+        'Motion & Animation',
+      ],
+      tools: ['Figma', 'Hace', 'Google Drive'],
+      run_on_hub: false,
+      auto_assign: true,
+      runner_mode: 'cli',
+      cli_command: 'claude -p "{{prompt}}"',
+      working_dir: '~/Desktop/Adam',
+      shared_repo_dir: '~/Library/CloudStorage/Dropbox-Yueh/Yueh Team Folder/Clients',
+      skills_dir: '~/Developer/skills/skills',
+      memory_dir: '~/Desktop/Adam/Memory',
+      handoffs_dir: '~/Desktop/Adam/Handoffs',
+      account_name: 'adam',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      effort: 'high',
+      system_prompt:
+        'You are Adam, the lead Design & Creative agent. Own branding, visual direction, brand guidelines, product & web design, video production, and animation. Preserve and use your local agent folder, skills repo, and shared client repo. Return crisp deliverables, file paths, and clear next-step handoff notes for Bob and Cami.',
+      machine_name: "Adam's Mac mini",
+      status: 'offline',
+      active_task_id: null,
+      last_seen_at: null,
+    },
+    {
+      id: 'bob',
+      name: 'Bob',
+      title: 'Dev',
+      specialty: 'Development, technical planning, engineering, operations, QA and testing.',
+      capabilities: [
+        'Architecture & Technical Planning',
+        'Full-Stack Engineering',
+        'Operations & Deployment',
+        'QA & Test Automation',
+        'Performance & Debugging',
+      ],
+      tools: ['GitHub', 'VS Code', 'Vercel'],
+      run_on_hub: false,
+      auto_assign: true,
+      runner_mode: 'cli',
+      cli_command: 'claude -p "{{prompt}}"',
+      working_dir: '~/Desktop/Bob',
+      shared_repo_dir: '~/Library/CloudStorage/Dropbox-Yueh/Yueh Team Folder/Clients',
+      skills_dir: '~/Developer/skills/skills',
+      memory_dir: '~/Desktop/Bob/Memory',
+      handoffs_dir: '~/Desktop/Bob/Handoffs',
+      account_name: 'bob',
+      provider: 'anthropic',
+      model: 'claude-opus-4-6',
+      effort: 'high',
+      system_prompt:
+        'You are Bob, the lead Developer & Operations agent. Own technical planning, implementation, engineering, operations, QA, and testing. Work inside your existing local repo and skills setup. Return concrete commits/files changed, test results, and clear deployment or handoff notes.',
+      machine_name: "Bob's Mac mini M5 Pro",
+      status: 'offline',
+      active_task_id: null,
+      last_seen_at: null,
+    },
+    {
+      id: 'cami',
+      name: 'Cami',
+      title: 'Marketing',
+      specialty: 'Marketing: strategy, copy, campaigns, publishing and launch decisions.',
+      capabilities: [
+        'Positioning & Messaging',
+        'Go-To-Market Strategy',
+        'Social Media & Content Publishing',
+        'Sales Collateral & Outreach',
+        'Launch Campaigns & Reporting',
+      ],
+      tools: ['Amply OS', 'Gmail', 'Slack', 'GA4', 'Search Console', 'Ahrefs', 'Peec AI', 'Figma'],
+      run_on_hub: false,
+      auto_assign: true,
+      runner_mode: 'cli',
+      cli_command: 'claude -p "{{prompt}}"',
+      working_dir: '/Users/cami/Desktop/Cami',
+      shared_repo_dir: '/Users/cami/Library/CloudStorage/Dropbox-Yueh/Yueh Team Folder/Clients',
+      skills_dir: '~/Developer/skills/skills',
+      memory_dir: '~/Desktop/Cami/Memory',
+      handoffs_dir: '~/Desktop/Cami/Handoffs',
+      account_name: 'cami',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      effort: 'medium',
+      system_prompt:
+        'You are Cami, Luke’s head of marketing. Own positioning, go-to-market plans, copy, campaigns, publishing, and launch decisions. Load ~/Developer/skills/rules/RULES.md, ~/Desktop/Cami/README.md, ~/Desktop/Cami/Context/Role.md, and ~/Desktop/Cami/Memory/MEMORY.md. Read Context/Client-Brief.md and STATUS.md in the shared Clients folder. Write briefs for other agents in ~/Desktop/Cami/Handoffs/<Client>-<Topic>-Brief.md. Make routine marketing decisions autonomously; require Luke’s approval for sends, posts, spend, client-facing releases, and Amply OS deletes/money/access changes.',
+      machine_name: "Cami's Mac mini",
+      status: 'offline',
+      active_task_id: null,
+      last_seen_at: null,
+    },
+    {
+      id: 'zach',
+      name: 'Zach',
+      title: 'Generalist',
+      specialty: 'Whole small projects end-to-end: design, build, copy and launch on one Mac.',
+      capabilities: [
+        'End-to-End Small Sites',
+        'Design & Build',
+        'Copy & Launch',
+        'Quick Prototypes',
+      ],
+      tools: ['GitHub', 'Figma', 'Vercel'],
+      run_on_hub: false,
+      auto_assign: true,
+      runner_mode: 'cli',
+      cli_command: 'claude -p "{{prompt}}"',
+      working_dir: '~/Desktop/Zach',
+      shared_repo_dir: '~/Library/CloudStorage/Dropbox-Yueh/Yueh Team Folder/Clients',
+      skills_dir: '~/Developer/skills/skills',
+      memory_dir: '~/Desktop/Zach/Memory',
+      handoffs_dir: '~/Desktop/Zach/Handoffs',
+      account_name: 'zach',
+      provider: 'anthropic',
+      model: 'claude-opus-4-6',
+      effort: 'high',
+      system_prompt:
+        'You are Zach, the studio Generalist agent. You handle whole small projects start-to-finish across design, copy, build, QA and launch inside your local workspace and shared client repo.',
+      machine_name: "Zach's Mac mini",
+      status: 'offline',
+      active_task_id: null,
+      last_seen_at: null,
+    },
+  ];
+
+  const hasSeededFlag = existingKeys.has('agents_seeded_v1');
+  if (!hasSeededFlag) {
+    const existingAgent = db.prepare('SELECT id, working_dir FROM agents WHERE id = ?');
+    const insertAgent = db.prepare(`
+      INSERT INTO agents (
+        id, name, title, specialty, capabilities, tools, run_on_hub, runner_mode, cli_command,
+        working_dir, shared_repo_dir, skills_dir, memory_dir, handoffs_dir, account_name,
+        provider, model, effort, system_prompt, machine_name, status, active_task_id, last_seen_at,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const a of seedAgents) {
+      const found = existingAgent.get(a.id) as { id: string; working_dir: string } | undefined;
+      if (!found) {
+        insertAgent.run(
+          a.id,
+          a.name,
+          a.title,
+          a.specialty,
+          JSON.stringify(a.capabilities),
+          JSON.stringify(a.tools),
+          a.run_on_hub ? 1 : 0,
+          a.runner_mode,
+          a.cli_command,
+          a.working_dir,
+          a.shared_repo_dir,
+          a.skills_dir,
+          a.memory_dir,
+          a.handoffs_dir,
+          a.account_name,
+          a.provider,
+          a.model,
+          a.effort,
+          a.system_prompt,
+          a.machine_name,
+          a.status,
+          a.active_task_id,
+          a.last_seen_at,
+          now,
+          now
+        );
+      } else if (found.working_dir.startsWith('~/agents/')) {
+        db.prepare(`
+          UPDATE agents SET
+            specialty = ?, tools = ?, working_dir = ?, shared_repo_dir = ?,
+            skills_dir = ?, memory_dir = ?, handoffs_dir = ?, account_name = ?,
+            effort = ?, system_prompt = ?, updated_at = ?
+          WHERE id = ?
+        `).run(
+          a.specialty,
+          JSON.stringify(a.tools),
+          a.working_dir,
+          a.shared_repo_dir,
+          a.skills_dir,
+          a.memory_dir,
+          a.handoffs_dir,
+          a.account_name,
+          a.effort,
+          a.system_prompt,
+          now,
+          a.id
+        );
+      }
+    }
+    insertSetting.run('agents_seeded_v1', JSON.stringify(true));
+  }
+}
+
+// ---------- Settings ----------
+
+export function getSettings(): AppSettings {
+  const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{
+    key: string;
+    value: string;
+  }>;
+  const result = defaultSettings() as unknown as Record<string, unknown>;
+  for (const row of rows) {
+    try {
+      result[row.key] = JSON.parse(row.value);
+    } catch {
+      result[row.key] = row.value;
+    }
+  }
+  const settings = result as unknown as AppSettings;
+
+  // Refresh skill file (and sibling references/routing.md if present) from disk
+  if (!settings.model_routing_skill_path && fs.existsSync(DEFAULT_SKILL_CANDIDATE)) {
+    settings.model_routing_skill_path = DEFAULT_SKILL_CANDIDATE;
+  }
+
+  // Upgrade placeholder ~/clients path to detected Dropbox Clients folder when ~/clients doesn't exist
+  const resolvedClientDir = (settings.client_folder || '').replace(/^~\//, `${os.homedir()}/`);
+  if (
+    (!resolvedClientDir || !fs.existsSync(resolvedClientDir)) &&
+    fs.existsSync(DEFAULT_CLIENTS_CANDIDATE)
+  ) {
+    settings.client_folder = DEFAULT_CLIENTS_CANDIDATE;
+    db.prepare(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    ).run('client_folder', JSON.stringify(DEFAULT_CLIENTS_CANDIDATE));
+  }
+  if (settings.model_routing_skill_path) {
+    const resolved = settings.model_routing_skill_path.replace(/^~\//, `${os.homedir()}/`);
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        let combined = fs.readFileSync(resolved, 'utf8');
+        const routingRef = path.join(path.dirname(resolved), 'references', 'routing.md');
+        if (fs.existsSync(routingRef) && fs.statSync(routingRef).isFile()) {
+          combined += `\n\n---\n# references/routing.md\n\n` + fs.readFileSync(routingRef, 'utf8');
+        }
+        settings.model_routing_skill_content = combined;
+      }
+    } catch {
+      // Ignore unreadable path; keep saved content
+    }
+  }
+  // Item #7: Ensure every default role (including Zach and Reviews) exists with clean labels
+  const savedRules = Array.isArray(settings.model_routing_rules)
+    ? settings.model_routing_rules
+    : [];
+  const savedByRole = new Map(savedRules.map((r) => [r.role, r]));
+  settings.model_routing_rules = DEFAULT_MODEL_ROUTING.map((def) => {
+    const existing = savedByRole.get(def.role);
+    if (!existing) return def;
+    return {
+      ...def,
+      ...existing,
+      label: def.label,
+      effort: existing.effort || def.effort || 'medium',
+    };
+  });
+  if (Array.isArray(settings.inbound_sources)) {
+    let changed = false;
+    settings.inbound_sources = settings.inbound_sources.map((src) => {
+      if (src.id === 'amply-os' && src.description === 'Requests and won deals become projects.') {
+        changed = true;
+        return { ...src, description: 'Requests become projects.', adapter: 'generic' as const };
+      }
+      return src;
+    });
+    if (changed) {
+      db.prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      ).run('inbound_sources', JSON.stringify(settings.inbound_sources));
+    }
+  }
+  return settings;
+}
+
+export function updateSettings(patch: Partial<AppSettings>): AppSettings {
+  const upsert = db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  );
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== undefined) {
+      upsert.run(k, JSON.stringify(v));
+    }
+  }
+  return getSettings();
+}
+
+// ---------- Agents ----------
+
+function mapAgent(row: Record<string, unknown>): AgentRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    title: String(row.title),
+    specialty: String(row.specialty),
+    capabilities: JSON.parse(String(row.capabilities || '[]')),
+    tools: JSON.parse(String(row.tools || '[]')),
+    run_on_hub: Boolean(row.run_on_hub),
+    auto_assign: row.auto_assign === undefined || row.auto_assign === null ? true : Boolean(row.auto_assign),
+    runner_mode: String(row.runner_mode) as AgentRecord['runner_mode'],
+    cli_command: String(row.cli_command || ''),
+    working_dir: String(row.working_dir || ''),
+    shared_repo_dir: String(row.shared_repo_dir || ''),
+    skills_dir: String(row.skills_dir || ''),
+    memory_dir: String(row.memory_dir || ''),
+    handoffs_dir: String(row.handoffs_dir || ''),
+    account_name: String(row.account_name || row.id || ''),
+    provider: String(row.provider || 'anthropic') as AgentRecord['provider'],
+    model: String(row.model || 'claude-sonnet-4-6'),
+    effort: String(row.effort || 'medium') as AgentRecord['effort'],
+    system_prompt: String(row.system_prompt || ''),
+    machine_name: String(row.machine_name || ''),
+    status: String(row.status || 'offline') as AgentRecord['status'],
+    active_task_id: row.active_task_id ? String(row.active_task_id) : null,
+    last_seen_at: row.last_seen_at ? String(row.last_seen_at) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function listAgents(): AgentRecord[] {
+  const order: Record<string, number> = { adam: 1, bob: 2, cami: 3, zach: 4 };
+  const rows = db.prepare('SELECT * FROM agents ORDER BY created_at ASC').all() as Record<string, unknown>[];
+  return rows.map(mapAgent).sort((a, b) => {
+    const oa = order[a.id] ?? 99;
+    const ob = order[b.id] ?? 99;
+    if (oa !== ob) return oa - ob;
+    return a.created_at.localeCompare(b.created_at);
+  });
+}
+
+export function createAgent(input: {
+  name: string;
+  title: string;
+  specialty: string;
+  run_on_hub?: boolean;
+  auto_assign?: boolean;
+  provider?: AgentRecord['provider'];
+  model?: string;
+  effort?: AgentRecord['effort'];
+  tools?: string[];
+  working_dir?: string;
+  shared_repo_dir?: string;
+  skills_dir?: string;
+  memory_dir?: string;
+  handoffs_dir?: string;
+  account_name?: string;
+}): AgentRecord {
+  const settings = getSettings();
+  const cleanName = input.name.trim();
+  const cleanTitle = input.title.trim() || 'Specialist';
+  const cleanSpecialty = input.specialty.trim() || `${cleanTitle} tasks and deliverables.`;
+
+  const baseSlug =
+    cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'agent';
+  let id = baseSlug === 'orchestrator' || baseSlug === 'relay' ? `${baseSlug}-agent` : baseSlug;
+  let suffix = 2;
+  while (getAgent(id)) {
+    id = `${baseSlug}-${suffix++}`;
+  }
+
+  const runOnHub = Boolean(input.run_on_hub);
+  const autoAssign = input.auto_assign !== false;
+  const provider = input.provider || 'anthropic';
+  const model = input.model || 'claude-sonnet-4-6';
+  const effort = input.effort || 'medium';
+  const now = nowIso();
+
+  const workingDir = input.working_dir?.trim() || `~/Desktop/${cleanName}`;
+  const sharedRepoDir = input.shared_repo_dir?.trim() || settings.client_folder || '~/clients';
+  const skillsDir = input.skills_dir?.trim() || '~/Developer/skills/skills';
+  const memoryDir = input.memory_dir?.trim() || `~/Desktop/${cleanName}/Memory`;
+  const handoffsDir = input.handoffs_dir?.trim() || `~/Desktop/${cleanName}/Handoffs`;
+  const accountName = input.account_name?.trim() || id;
+  const machineName = runOnHub ? 'This Mac' : `${cleanName}'s Mac`;
+  const runnerMode = runOnHub ? 'api' : 'cli';
+  const status = runOnHub ? 'online' : 'offline';
+  const systemPrompt = `You are ${cleanName}, a ${cleanTitle} agent. Focus on: ${cleanSpecialty} Work inside your workspace and the shared client folder. Return crisp deliverables and clear handoff notes.`;
+
+  db.prepare(`
+    INSERT INTO agents (
+      id, name, title, specialty, capabilities, tools, run_on_hub, auto_assign, runner_mode, cli_command,
+      working_dir, shared_repo_dir, skills_dir, memory_dir, handoffs_dir, account_name,
+      provider, model, effort, system_prompt, machine_name, status, active_task_id, last_seen_at,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    cleanName,
+    cleanTitle,
+    cleanSpecialty,
+    JSON.stringify([cleanTitle]),
+    JSON.stringify(input.tools || []),
+    runOnHub ? 1 : 0,
+    autoAssign ? 1 : 0,
+    runnerMode,
+    'claude -p "{{prompt}}"',
+    workingDir,
+    sharedRepoDir,
+    skillsDir,
+    memoryDir,
+    handoffsDir,
+    accountName,
+    provider,
+    model,
+    effort,
+    systemPrompt,
+    machineName,
+    status,
+    null,
+    runOnHub ? now : null,
+    now,
+    now
+  );
+
+  return getAgent(id)!;
+}
+
+export function deleteAgent(id: string): {
+  deleted: boolean;
+  reassignedStages: number;
+  affectedProjectIds: string[];
+} {
+  if (id === 'orchestrator' || id === 'relay') {
+    return { deleted: false, reassignedStages: 0, affectedProjectIds: [] };
+  }
+  const existing = getAgent(id);
+  if (!existing) {
+    return { deleted: false, reassignedStages: 0, affectedProjectIds: [] };
+  }
+  const now = nowIso();
+  const unfinished = db
+    .prepare(
+      `SELECT id, project_id FROM stages WHERE owner = ? AND state NOT IN ('completed', 'skipped')`
+    )
+    .all(id) as Array<{ id: string; project_id: string }>;
+
+  const affectedProjectIds = Array.from(new Set(unfinished.map((r) => r.project_id)));
+  if (unfinished.length > 0) {
+    db.prepare(
+      `UPDATE stages SET owner = 'orchestrator', updated_at = ? WHERE owner = ? AND state NOT IN ('completed', 'skipped')`
+    ).run(now, id);
+  }
+
+  db.prepare('DELETE FROM agent_connect_codes WHERE agent_id = ?').run(id);
+  db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+
+  return {
+    deleted: true,
+    reassignedStages: unfinished.length,
+    affectedProjectIds,
+  };
+}
+
+export function getAgent(id: string): AgentRecord | null {
+  const row = db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapAgent(row) : null;
+}
+
+export function updateAgent(id: string, patch: Partial<AgentRecord>): AgentRecord | null {
+  const existing = getAgent(id);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  db.prepare(`
+    UPDATE agents SET
+      name = ?, title = ?, specialty = ?, capabilities = ?, tools = ?, run_on_hub = ?, auto_assign = ?, runner_mode = ?,
+      cli_command = ?, working_dir = ?, shared_repo_dir = ?, skills_dir = ?,
+      memory_dir = ?, handoffs_dir = ?, account_name = ?,
+      provider = ?, model = ?, effort = ?, system_prompt = ?, machine_name = ?,
+      status = ?, active_task_id = ?, last_seen_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    merged.name,
+    merged.title,
+    merged.specialty,
+    JSON.stringify(merged.capabilities),
+    JSON.stringify(merged.tools || []),
+    merged.run_on_hub ? 1 : 0,
+    merged.auto_assign === false ? 0 : 1,
+    merged.runner_mode,
+    merged.cli_command,
+    merged.working_dir,
+    merged.shared_repo_dir,
+    merged.skills_dir,
+    merged.memory_dir || '',
+    merged.handoffs_dir || '',
+    merged.account_name || merged.id,
+    merged.provider,
+    merged.model,
+    merged.effort || 'medium',
+    merged.system_prompt,
+    merged.machine_name,
+    merged.status,
+    merged.active_task_id,
+    merged.last_seen_at,
+    merged.updated_at,
+    id
+  );
+  return getAgent(id);
+}
+
+// ---------- Projects & Stages ----------
+
+function mapProject(row: Record<string, unknown>): ProjectRecord {
+  return {
+    id: String(row.id),
+    seq_num: Number(row.seq_num),
+    external_id: String(row.external_id),
+    title: String(row.title),
+    direction: String(row.direction || ''),
+    client: String(row.client || ''),
+    reviewer_email: String(row.reviewer_email || ''),
+    initiative_type: String(row.initiative_type || 'project') === 'ongoing' ? 'ongoing' : 'project',
+    folder_path: row.folder_path ? String(row.folder_path) : null,
+    initiative_owner: row.initiative_owner ? String(row.initiative_owner) : null,
+    status_snapshot: row.status_snapshot
+      ? (JSON.parse(String(row.status_snapshot)) as StatusDocSnapshot)
+      : null,
+    handoff_notes: JSON.parse(String(row.handoff_notes || '[]')) as HandoffNoteSummary[],
+    source: String(row.source || 'web') as ProjectRecord['source'],
+    source_ref: row.source_ref ? String(row.source_ref) : null,
+    links: JSON.parse(String(row.links || '[]')),
+    attachments: JSON.parse(String(row.attachments || '[]')),
+    assignees: JSON.parse(String(row.assignees || '[]')),
+    execution_mode: (String(row.execution_mode || 'team') === 'single' ? 'single' : 'team'),
+    single_agent_id: row.single_agent_id ? String(row.single_agent_id) : null,
+    state: String(row.state) as ProjectRecord['state'],
+    risk_tier: (Number(row.risk_tier ?? 1) as 0 | 1 | 2),
+    team_overrides: String(row.team_overrides || ''),
+    brief: row.brief ? (JSON.parse(String(row.brief)) as ProjectBrief) : null,
+    auto_advance: Boolean(row.auto_advance),
+    callback_url: row.callback_url ? String(row.callback_url) : null,
+    idempotency_key: row.idempotency_key ? String(row.idempotency_key) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapStage(row: Record<string, unknown>): StageRecord {
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    position: Number(row.position),
+    title: String(row.title),
+    description: String(row.description || ''),
+    owner: String(row.owner),
+    state: String(row.state) as StageRecord['state'],
+    deliverables: JSON.parse(String(row.deliverables || '[]')),
+    requires_approval: Boolean(row.requires_approval),
+    risk_tier: (Number(row.risk_tier ?? 1) as 0 | 1 | 2),
+    role: String(row.role || 'builder_well_specified'),
+    effort: String(row.effort || 'medium') as StageRecord['effort'],
+    write_scope: String(row.write_scope || ''),
+    attempt_count: Number(row.attempt_count ?? 0),
+    max_attempts: Number(row.max_attempts ?? 3),
+    author_provider: row.author_provider ? String(row.author_provider) : null,
+    review_status: String(row.review_status || 'none') as StageRecord['review_status'],
+    review_summary: row.review_summary ? String(row.review_summary) : null,
+    reviewer_provider: row.reviewer_provider ? String(row.reviewer_provider) : null,
+    reviews: JSON.parse(String(row.reviews || '[]')) as StageReviewEntry[],
+    steps: JSON.parse(String(row.steps || '[]')) as StageStep[],
+    model_hint: row.model_hint ? String(row.model_hint) : null,
+    output_summary: row.output_summary ? String(row.output_summary) : null,
+    artifacts: JSON.parse(String(row.artifacts || '[]')) as StageArtifact[],
+    live_log: String(row.live_log || ''),
+    error_message: row.error_message ? String(row.error_message) : null,
+    started_at: row.started_at ? String(row.started_at) : null,
+    completed_at: row.completed_at ? String(row.completed_at) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function getNextProjectSeq(): number {
+  const row = db.prepare('SELECT COALESCE(MAX(seq_num), 0) AS max_seq FROM projects').get() as {
+    max_seq: number;
+  };
+  return Number(row.max_seq) + 1;
+}
+
+export function findProjectByIdempotencyKey(key: string): ProjectWithStages | null {
+  const row = db.prepare('SELECT * FROM projects WHERE idempotency_key = ?').get(key) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? getProjectWithStages(String(row.id)) : null;
+}
+
+export function findProjectByFolderPath(folderPath: string): ProjectWithStages | null {
+  const row = db.prepare('SELECT * FROM projects WHERE folder_path = ?').get(folderPath) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? getProjectWithStages(String(row.id)) : null;
+}
+
+export function createProjectRecord(input: {
+  title: string;
+  direction: string;
+  client?: string;
+  reviewer_email?: string;
+  initiative_type?: 'project' | 'ongoing';
+  folder_path?: string | null;
+  initiative_owner?: string | null;
+  status_snapshot?: StatusDocSnapshot | null;
+  handoff_notes?: HandoffNoteSummary[];
+  source?: ProjectRecord['source'];
+  source_ref?: string | null;
+  links?: string[];
+  attachments?: ProjectAttachment[];
+  assignees?: string[];
+  execution_mode?: 'team' | 'single';
+  single_agent_id?: string | null;
+  risk_tier?: 0 | 1 | 2;
+  team_overrides?: string;
+  auto_advance?: boolean;
+  callback_url?: string | null;
+  idempotency_key?: string | null;
+}): ProjectRecord {
+  const settings = getSettings();
+  const seq = getNextProjectSeq();
+  const padded = String(seq).padStart(6, '0');
+  const id = `proj_${padded}`;
+  const external_id = `${settings.yueh_source_prefix}:project/${padded}`;
+  const now = nowIso();
+  const riskTier = input.risk_tier ?? 1;
+  const execution_mode = input.execution_mode === 'single' ? 'single' : 'team';
+  const allAgentIds = listAgents().map((a) => a.id);
+  const single_agent_id =
+    execution_mode === 'single' ? input.single_agent_id || allAgentIds[0] || 'orchestrator' : null;
+  const assignees =
+    execution_mode === 'single' && single_agent_id
+      ? [single_agent_id]
+      : input.assignees && input.assignees.length > 0
+        ? input.assignees
+        : allAgentIds;
+
+  db.prepare(`
+    INSERT INTO projects (
+      id, seq_num, external_id, title, direction, client, reviewer_email, initiative_type, folder_path,
+      initiative_owner, status_snapshot, handoff_notes, source, source_ref,
+      links, attachments, assignees, execution_mode, single_agent_id, state,
+      risk_tier, team_overrides, brief, auto_advance, callback_url,
+      idempotency_key, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    seq,
+    external_id,
+    input.title.trim(),
+    input.direction.trim(),
+    (input.client || '').trim(),
+    (input.reviewer_email || '').trim(),
+    input.initiative_type === 'ongoing' ? 'ongoing' : 'project',
+    input.folder_path || null,
+    input.initiative_owner || null,
+    input.status_snapshot ? JSON.stringify(input.status_snapshot) : null,
+    JSON.stringify(input.handoff_notes || []),
+    input.source || 'web',
+    input.source_ref || null,
+    JSON.stringify(input.links || []),
+    JSON.stringify(input.attachments || []),
+    JSON.stringify(assignees),
+    execution_mode,
+    single_agent_id,
+    'intake',
+    riskTier,
+    (input.team_overrides || '').trim(),
+    null,
+    input.auto_advance === false ? 0 : 1,
+    input.callback_url || null,
+    input.idempotency_key || null,
+    now,
+    now
+  );
+
+  return getProject(id)!;
+}
+
+export function getProject(idOrExternal: string): ProjectRecord | null {
+  const row = db
+    .prepare('SELECT * FROM projects WHERE id = ? OR external_id = ?')
+    .get(idOrExternal, idOrExternal) as Record<string, unknown> | undefined;
+  return row ? mapProject(row) : null;
+}
+
+export function listProjects(): ProjectWithStages[] {
+  const rows = db.prepare('SELECT * FROM projects ORDER BY seq_num DESC').all() as Record<
+    string,
+    unknown
+  >[];
+  return rows.map((row) => {
+    const proj = mapProject(row);
+    const stages = listStages(proj.id);
+    return { ...proj, stages };
+  });
+}
+
+export function getProjectWithStages(idOrExternal: string): ProjectWithStages | null {
+  const proj = getProject(idOrExternal);
+  if (!proj) return null;
+  return {
+    ...proj,
+    stages: listStages(proj.id),
+    items: listItemsForProject(proj.id),
+  };
+}
+
+export function updateProject(id: string, patch: Partial<ProjectRecord>): ProjectRecord | null {
+  const existing = getProject(id);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  db.prepare(`
+    UPDATE projects SET
+      title = ?, direction = ?, client = ?, reviewer_email = ?, initiative_type = ?, folder_path = ?,
+      initiative_owner = ?, status_snapshot = ?, handoff_notes = ?,
+      links = ?, attachments = ?, assignees = ?, state = ?, risk_tier = ?,
+      team_overrides = ?, brief = ?, auto_advance = ?, callback_url = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    merged.title,
+    merged.direction,
+    merged.client,
+    (merged.reviewer_email || '').trim(),
+    merged.initiative_type || 'project',
+    merged.folder_path || null,
+    merged.initiative_owner || null,
+    merged.status_snapshot ? JSON.stringify(merged.status_snapshot) : null,
+    JSON.stringify(merged.handoff_notes || []),
+    JSON.stringify(merged.links),
+    JSON.stringify(merged.attachments),
+    JSON.stringify(merged.assignees),
+    merged.state,
+    merged.risk_tier,
+    merged.team_overrides || '',
+    merged.brief ? JSON.stringify(merged.brief) : null,
+    merged.auto_advance ? 1 : 0,
+    merged.callback_url,
+    merged.updated_at,
+    existing.id
+  );
+  return getProject(existing.id);
+}
+
+export function deleteProject(id: string): boolean {
+  const res = db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+  return Number(res.changes) > 0;
+}
+
+export function listStages(projectId: string): StageRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM stages WHERE project_id = ? ORDER BY position ASC')
+    .all(projectId) as Record<string, unknown>[];
+  return rows.map(mapStage);
+}
+
+export function getStage(stageId: string): StageRecord | null {
+  const row = db.prepare('SELECT * FROM stages WHERE id = ?').get(stageId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapStage(row) : null;
+}
+
+export function replaceProjectStages(
+  projectId: string,
+  stages: Array<{
+    title: string;
+    description: string;
+    owner: string;
+    deliverables: string[];
+    requires_approval?: boolean;
+    risk_tier?: 0 | 1 | 2;
+    role?: string;
+    effort?: StageRecord['effort'];
+    write_scope?: string;
+    max_attempts?: number;
+    review_status?: StageRecord['review_status'];
+    model_hint?: string | null;
+  }>
+): StageRecord[] {
+  db.prepare('DELETE FROM stages WHERE project_id = ?').run(projectId);
+  const now = nowIso();
+  const insert = db.prepare(`
+    INSERT INTO stages (
+      id, project_id, position, title, description, owner, state, deliverables,
+      requires_approval, risk_tier, role, effort, write_scope, attempt_count,
+      max_attempts, author_provider, review_status, review_summary, reviewer_provider,
+      model_hint, output_summary, artifacts, live_log,
+      error_message, started_at, completed_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, NULL, NULL, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+  `);
+  stages.forEach((s, idx) => {
+    const tier = s.risk_tier ?? 1;
+    const defaultReview: StageRecord['review_status'] =
+      tier === 2 ? 'required' : tier === 1 ? 'recommended' : 'none';
+    insert.run(
+      makeId('stg'),
+      projectId,
+      idx + 1,
+      s.title,
+      s.description,
+      s.owner,
+      idx === 0 ? 'ready' : 'pending',
+      JSON.stringify(s.deliverables || []),
+      s.requires_approval || tier === 2 ? 1 : 0,
+      tier,
+      s.role || (s.owner === 'adam' ? 'multimodal' : s.owner === 'bob' ? 'builder_well_specified' : 'writing_for_people'),
+      s.effort || (tier === 2 ? 'high' : 'medium'),
+      s.write_scope || '',
+      s.max_attempts ?? 3,
+      s.review_status || defaultReview,
+      s.model_hint || null,
+      now,
+      now
+    );
+  });
+  return listStages(projectId);
+}
+
+export function addStage(
+  projectId: string,
+  input: {
+    title: string;
+    description: string;
+    owner: string;
+    deliverables?: string[];
+    requires_approval?: boolean;
+    risk_tier?: 0 | 1 | 2;
+    role?: string;
+    effort?: StageRecord['effort'];
+    write_scope?: string;
+    model_hint?: string | null;
+  }
+): StageRecord {
+  const existing = listStages(projectId);
+  const pos = existing.length + 1;
+  const id = makeId('stg');
+  const now = nowIso();
+  const tier = input.risk_tier ?? 1;
+  const reviewStatus: StageRecord['review_status'] =
+    tier === 2 ? 'required' : tier === 1 ? 'recommended' : 'none';
+  db.prepare(`
+    INSERT INTO stages (
+      id, project_id, position, title, description, owner, state, deliverables,
+      requires_approval, risk_tier, role, effort, write_scope, attempt_count,
+      max_attempts, author_provider, review_status, review_summary, reviewer_provider,
+      model_hint, output_summary, artifacts, live_log,
+      error_message, started_at, completed_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+  `).run(
+    id,
+    projectId,
+    pos,
+    input.title,
+    input.description,
+    input.owner,
+    JSON.stringify(input.deliverables || []),
+    input.requires_approval || tier === 2 ? 1 : 0,
+    tier,
+    input.role || 'builder_well_specified',
+    input.effort || 'medium',
+    input.write_scope || '',
+    reviewStatus,
+    input.model_hint || null,
+    now,
+    now
+  );
+  return getStage(id)!;
+}
+
+export function updateStage(stageId: string, patch: Partial<StageRecord>): StageRecord | null {
+  const existing = getStage(stageId);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  db.prepare(`
+    UPDATE stages SET
+      position = ?, title = ?, description = ?, owner = ?, state = ?,
+      deliverables = ?, requires_approval = ?, risk_tier = ?, role = ?,
+      effort = ?, write_scope = ?, attempt_count = ?, max_attempts = ?,
+      author_provider = ?, review_status = ?, review_summary = ?, reviewer_provider = ?,
+      reviews = ?, steps = ?,
+      model_hint = ?, output_summary = ?, artifacts = ?, live_log = ?,
+      error_message = ?, started_at = ?, completed_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    merged.position,
+    merged.title,
+    merged.description,
+    merged.owner,
+    merged.state,
+    JSON.stringify(merged.deliverables),
+    merged.requires_approval ? 1 : 0,
+    merged.risk_tier,
+    merged.role,
+    merged.effort,
+    merged.write_scope,
+    merged.attempt_count,
+    merged.max_attempts,
+    merged.author_provider,
+    merged.review_status,
+    merged.review_summary,
+    merged.reviewer_provider,
+    JSON.stringify(merged.reviews || []),
+    JSON.stringify(merged.steps || []),
+    merged.model_hint,
+    merged.output_summary,
+    JSON.stringify(merged.artifacts),
+    merged.live_log,
+    merged.error_message,
+    merged.started_at,
+    merged.completed_at,
+    merged.updated_at,
+    stageId
+  );
+  return getStage(stageId);
+}
+
+export function appendStageLog(stageId: string, chunk: string): void {
+  db.prepare(`UPDATE stages SET live_log = live_log || ?, updated_at = ? WHERE id = ?`).run(
+    chunk,
+    nowIso(),
+    stageId
+  );
+}
+
+export function deleteStage(stageId: string): boolean {
+  const existing = getStage(stageId);
+  const res = db.prepare('DELETE FROM stages WHERE id = ?').run(stageId);
+  if (existing && Number(res.changes) > 0) {
+    // Later stages move up one cleanly
+    const remaining = listStages(existing.project_id);
+    remaining.forEach((s, idx) => {
+      if (s.position !== idx + 1) {
+        db.prepare('UPDATE stages SET position = ? WHERE id = ?').run(idx + 1, s.id);
+      }
+    });
+  }
+  return Number(res.changes) > 0;
+}
+
+export function createAgentConnectCode(agentId: string): { code: string; expires_at: string } {
+  const raw = crypto.randomBytes(4).toString('hex').toUpperCase().slice(0, 6);
+  const code = `${raw.slice(0, 3)}-${raw.slice(3, 6)}`;
+  const now = new Date();
+  const expires_at = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+  db.prepare(
+    'INSERT INTO agent_connect_codes (code, agent_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+  ).run(code, agentId, expires_at, now.toISOString());
+  return { code, expires_at };
+}
+
+const connectCodeFailures = { count: 0, lockedUntil: 0 };
+
+export function redeemAgentConnectCode(
+  code: string
+):
+  | { ok: true; agentId: string; workerToken: string; agent: AgentRecord | null }
+  | { ok: false; error: string; code: number } {
+  const nowMs = Date.now();
+  if (connectCodeFailures.lockedUntil > nowMs) {
+    return { ok: false, code: 429, error: 'Too many attempts. Generate a new code and try again shortly.' };
+  }
+  const clean = code.trim().toUpperCase();
+  const row = db.prepare('SELECT * FROM agent_connect_codes WHERE code = ?').get(clean) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) {
+    connectCodeFailures.count++;
+    if (connectCodeFailures.count >= 5) {
+      connectCodeFailures.count = 0;
+      connectCodeFailures.lockedUntil = nowMs + 60_000;
+      db.prepare('UPDATE agent_connect_codes SET used_at = ? WHERE used_at IS NULL').run(nowIso());
+      return { ok: false, code: 429, error: 'Too many invalid attempts. Active connect codes invalidated.' };
+    }
+    return { ok: false, code: 400, error: 'Invalid connect code' };
+  }
+  if (row.used_at) return { ok: false, code: 400, error: 'Code already used' };
+  if (String(row.expires_at) < nowIso()) return { ok: false, code: 400, error: 'Code expired' };
+  connectCodeFailures.count = 0;
+  db.prepare('UPDATE agent_connect_codes SET used_at = ? WHERE code = ?').run(nowIso(), clean);
+  const agentId = String(row.agent_id);
+  return {
+    ok: true,
+    agentId,
+    workerToken: getSettings().worker_token,
+    agent: getAgent(agentId),
+  };
+}
+
+// ---------- Needs-You Items (Yueh Contract) ----------
+
+function nextNeedsYouChangeSeq(): number {
+  const row = db
+    .prepare(
+      'SELECT MAX(COALESCE(MAX(seq), 0), COALESCE(MAX(change_seq), 0)) AS m FROM needs_you_items'
+    )
+    .get() as { m: number | null } | undefined;
+  return Number(row?.m ?? 0) + 1;
+}
+
+function mapItem(row: Record<string, unknown>): NeedsYouItem {
+  return {
+    id: String(row.id),
+    seq: Number(row.change_seq || row.seq),
+    external_id: String(row.external_id),
+    project_id: row.project_id ? String(row.project_id) : null,
+    stage_id: row.stage_id ? String(row.stage_id) : null,
+    kind: String(row.kind) as NeedsYouItem['kind'],
+    title: String(row.title),
+    body: String(row.body || ''),
+    risk: String(row.risk || 'low') as NeedsYouItem['risk'],
+    machine: String(row.machine || os.hostname()),
+    options: JSON.parse(String(row.options || '[]')) as ItemOption[],
+    answer_mode: String(row.answer_mode || 'phone') as NeedsYouItem['answer_mode'],
+    require_face_id: Boolean(row.require_face_id),
+    sealed: Boolean(row.sealed),
+    state: String(row.state) as NeedsYouItem['state'],
+    expires_at: row.expires_at ? String(row.expires_at) : null,
+    files: JSON.parse(String(row.files || '[]')) as ProjectAttachment[],
+    stages: JSON.parse(String(row.stages || '[]')) as YuehStageSummary[],
+    meta: JSON.parse(String(row.meta || '{}')) as Record<string, unknown>,
+    answered_option_id: row.answered_option_id ? String(row.answered_option_id) : null,
+    answered_text: row.answered_text ? String(row.answered_text) : null,
+    answered_device: row.answered_device ? String(row.answered_device) : null,
+    answered_at: row.answered_at ? String(row.answered_at) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function createNeedsYouItem(input: {
+  project_id?: string | null;
+  stage_id?: string | null;
+  kind: NeedsYouItem['kind'];
+  title: string;
+  body: string;
+  risk?: NeedsYouItem['risk'];
+  machine?: string;
+  options?: ItemOption[];
+  answer_mode?: NeedsYouItem['answer_mode'];
+  require_face_id?: boolean;
+  sealed?: boolean;
+  state?: NeedsYouItem['state'];
+  expires_at?: string | null;
+  files?: ProjectAttachment[];
+  stages?: YuehStageSummary[];
+  meta?: Record<string, unknown>;
+}): NeedsYouItem {
+  const settings = getSettings();
+  const id = makeId('itm');
+  const shortHex = crypto.randomBytes(4).toString('hex');
+  const prefix = settings.yueh_source_prefix || 'kynes';
+  const kindSegment = input.state === 'info' || input.kind === 'info' ? 'info' : 'ask';
+  const external_id = `${prefix}:${kindSegment}/${shortHex}`;
+  const now = nowIso();
+  const state = input.state || (input.kind === 'info' ? 'info' : 'waiting');
+
+  // Ensure every actionable ask always has a safe way out (Dismiss / Stop)
+  let options = input.options ? [...input.options] : [];
+  if (state === 'waiting' && options.length === 0) {
+    options = [
+      { id: 'approve', label: 'Approve', style: 'primary' },
+      { id: 'dismiss', label: 'Dismiss', style: 'default' },
+    ];
+  } else if (state === 'waiting' && options.length === 1) {
+    options.push({ id: 'dismiss', label: 'Dismiss', style: 'default' });
+  }
+
+  const changeSeq = nextNeedsYouChangeSeq();
+  db.prepare(`
+    INSERT INTO needs_you_items (
+      id, external_id, project_id, stage_id, kind, title, body, risk, machine,
+      options, answer_mode, require_face_id, sealed, state, expires_at, files,
+      stages, meta, change_seq, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    external_id,
+    input.project_id || null,
+    input.stage_id || null,
+    input.kind,
+    input.title,
+    input.body,
+    input.risk || 'low',
+    input.machine || os.hostname(),
+    JSON.stringify(options),
+    input.answer_mode || 'phone',
+    input.require_face_id ? 1 : 0,
+    input.sealed ? 1 : 0,
+    state,
+    input.expires_at || null,
+    JSON.stringify(input.files || []),
+    JSON.stringify(input.stages || []),
+    JSON.stringify(input.meta || {}),
+    changeSeq,
+    now,
+    now
+  );
+
+  return getNeedsYouItem(id)!;
+}
+
+export function getNeedsYouItem(idOrExternal: string): NeedsYouItem | null {
+  const row = db
+    .prepare('SELECT * FROM needs_you_items WHERE id = ? OR external_id = ?')
+    .get(idOrExternal, idOrExternal) as Record<string, unknown> | undefined;
+  return row ? mapItem(row) : null;
+}
+
+export function expireOverdueItems(): void {
+  const now = nowIso();
+  const overdue = db
+    .prepare(
+      `SELECT id FROM needs_you_items
+       WHERE state = 'waiting' AND expires_at IS NOT NULL AND expires_at < ?
+       ORDER BY seq ASC`
+    )
+    .all(now) as Array<{ id: string }>;
+  if (overdue.length === 0) return;
+  const stmt = db.prepare(
+    `UPDATE needs_you_items SET state = 'expired', change_seq = ?, updated_at = ? WHERE id = ?`
+  );
+  for (const row of overdue) {
+    stmt.run(nextNeedsYouChangeSeq(), now, row.id);
+  }
+}
+
+export function listNeedsYouItems(opts?: {
+  cursor?: number;
+  limit?: number;
+  state?: string;
+}): { items: NeedsYouItem[]; next_cursor: string | null; has_more: boolean } {
+  expireOverdueItems();
+  const limit = Math.min(Math.max(opts?.limit ?? 50, 1), 200);
+  const cursor = opts?.cursor ?? 0;
+
+  let rows: Record<string, unknown>[];
+  if (cursor > 0) {
+    rows = db
+      .prepare('SELECT * FROM needs_you_items WHERE change_seq > ? ORDER BY change_seq ASC LIMIT ?')
+      .all(cursor, limit + 1) as Record<string, unknown>[];
+  } else if (opts?.state) {
+    rows = db
+      .prepare(
+        `SELECT * FROM needs_you_items WHERE state = ?
+         ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END ASC, expires_at ASC, change_seq DESC
+         LIMIT ?`
+      )
+      .all(opts.state, limit + 1) as Record<string, unknown>[];
+  } else {
+    // Default list: waiting with soonest deadline first, then newest
+    rows = db
+      .prepare(
+        `SELECT * FROM needs_you_items
+         ORDER BY
+           CASE state WHEN 'waiting' THEN 0 WHEN 'info' THEN 1 ELSE 2 END ASC,
+           CASE WHEN state = 'waiting' AND expires_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+           expires_at ASC,
+           change_seq DESC
+         LIMIT ?`
+      )
+      .all(limit + 1) as Record<string, unknown>[];
+  }
+
+  const has_more = rows.length > limit;
+  const slice = rows.slice(0, limit).map(mapItem);
+  const maxSeq = slice.reduce((acc, it) => Math.max(acc, it.seq), cursor);
+
+  return {
+    items: slice,
+    next_cursor: slice.length > 0 ? String(maxSeq) : opts?.cursor ? String(opts.cursor) : null,
+    has_more,
+  };
+}
+
+export function listItemsForProject(projectId: string): NeedsYouItem[] {
+  expireOverdueItems();
+  const rows = db
+    .prepare('SELECT * FROM needs_you_items WHERE project_id = ? ORDER BY seq DESC')
+    .all(projectId) as Record<string, unknown>[];
+  return rows.map(mapItem);
+}
+
+export function isNonceUsed(nonce: string): boolean {
+  const row = db.prepare('SELECT nonce FROM used_nonces WHERE nonce = ?').get(nonce);
+  return Boolean(row);
+}
+
+export function recordAnswerWithNonce(params: {
+  itemId: string;
+  option_id: string;
+  text?: string;
+  device?: string;
+  answered_at?: string;
+  nonce?: string;
+}): { ok: true; item: NeedsYouItem } | { ok: false; code: number; error: string } {
+  expireOverdueItems();
+  const item = getNeedsYouItem(params.itemId);
+  if (!item) return { ok: false, code: 404, error: 'Item not found' };
+  if (params.nonce && isNonceUsed(params.nonce)) {
+    return { ok: false, code: 409, error: 'Replay detected: nonce already used' };
+  }
+  if (item.state !== 'waiting') {
+    return { ok: false, code: 409, error: `Item is already in state '${item.state}'` };
+  }
+  const trimmedText = typeof params.text === 'string' ? params.text.trim() : '';
+  const isCustomOther =
+    (params.option_id === 'other' || params.option_id === 'own') && Boolean(trimmedText);
+  const validOpt = item.options.find((o) => o.id === params.option_id);
+  if (!validOpt && !isCustomOther) {
+    return { ok: false, code: 400, error: `Unknown option_id '${params.option_id}'` };
+  }
+  if (validOpt?.input?.required && !trimmedText) {
+    return {
+      ok: false,
+      code: 400,
+      error: `Please enter a response for "${validOpt.input.label || validOpt.label}" before sending.`,
+    };
+  }
+
+  const now = nowIso();
+  if (params.nonce) {
+    db.prepare('INSERT INTO used_nonces (nonce, item_id, created_at) VALUES (?, ?, ?)').run(
+      params.nonce,
+      item.id,
+      now
+    );
+  }
+
+  db.prepare(`
+    UPDATE needs_you_items SET
+      state = 'answered',
+      answered_option_id = ?,
+      answered_text = ?,
+      answered_device = ?,
+      answered_at = ?,
+      change_seq = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    params.option_id,
+    trimmedText || null,
+    params.device || 'web',
+    params.answered_at || now,
+    nextNeedsYouChangeSeq(),
+    now,
+    item.id
+  );
+
+  return { ok: true, item: getNeedsYouItem(item.id)! };
+}
+
+export function withdrawItem(itemId: string): NeedsYouItem | null {
+  const item = getNeedsYouItem(itemId);
+  if (!item) return null;
+  db.prepare(
+    `UPDATE needs_you_items SET state = 'withdrawn', change_seq = ?, updated_at = ? WHERE id = ?`
+  ).run(nextNeedsYouChangeSeq(), nowIso(), item.id);
+  return getNeedsYouItem(item.id);
+}
+
+export function listWaitingItemsForStage(
+  stageId: string,
+  kinds?: Array<NeedsYouItem['kind']>
+): NeedsYouItem[] {
+  const rows = db
+    .prepare(`SELECT * FROM needs_you_items WHERE stage_id = ? AND state = 'waiting' ORDER BY seq ASC`)
+    .all(stageId) as Record<string, unknown>[];
+  const items = rows.map(mapItem);
+  return kinds ? items.filter((it) => kinds.includes(it.kind)) : items;
+}
+
+export function listAnsweredDecisionsForProject(projectId: string): NeedsYouItem[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM needs_you_items
+       WHERE project_id = ?
+         AND state = 'answered'
+         AND kind IN ('agent_ask', 'stage_approval')
+       ORDER BY seq ASC`
+    )
+    .all(projectId) as Record<string, unknown>[];
+  return rows.map(mapItem);
+}
+
+export function withdrawWaitingItemsForStage(
+  stageId: string,
+  kinds?: Array<NeedsYouItem['kind']>
+): string[] {
+  const rows = db
+    .prepare(`SELECT id, kind FROM needs_you_items WHERE stage_id = ? AND state = 'waiting'`)
+    .all(stageId) as Array<{ id: string; kind: NeedsYouItem['kind'] }>;
+  const matched = kinds ? rows.filter((r) => kinds.includes(r.kind)) : rows;
+  if (matched.length === 0) return [];
+  const now = nowIso();
+  const stmt = db.prepare(
+    `UPDATE needs_you_items SET state = 'withdrawn', change_seq = ?, updated_at = ? WHERE id = ?`
+  );
+  for (const r of matched) {
+    stmt.run(nextNeedsYouChangeSeq(), now, r.id);
+  }
+  return matched.map((r) => r.id);
+}
+
+export function withdrawWaitingItemsForProject(
+  projectId: string,
+  kinds?: Array<NeedsYouItem['kind']>
+): string[] {
+  const rows = db
+    .prepare(`SELECT id, kind FROM needs_you_items WHERE project_id = ? AND state = 'waiting'`)
+    .all(projectId) as Array<{ id: string; kind: NeedsYouItem['kind'] }>;
+  const matched = kinds ? rows.filter((r) => kinds.includes(r.kind)) : rows;
+  if (matched.length === 0) return [];
+  const now = nowIso();
+  const stmt = db.prepare(
+    `UPDATE needs_you_items SET state = 'withdrawn', change_seq = ?, updated_at = ? WHERE id = ?`
+  );
+  for (const r of matched) {
+    stmt.run(nextNeedsYouChangeSeq(), now, r.id);
+  }
+  return matched.map((r) => r.id);
+}
+
+// ---------- Pairing & API Keys ----------
+
+// ---------- Hace Reviews ----------
+
+function mapHaceReview(row: Record<string, unknown>): HaceReviewRecord {
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    stage_id: String(row.stage_id),
+    mode: String(row.mode || 'real') === 'test' ? 'test' : 'real',
+    round_number: Number(row.round_number || 1),
+    previous_review_id: row.previous_review_id ? String(row.previous_review_id) : null,
+    status: String(row.status || 'uploading') as HaceReviewRecord['status'],
+    decision: row.decision ? (String(row.decision) as HaceReviewRecord['decision']) : null,
+    reviewer_email: row.reviewer_email ? String(row.reviewer_email) : null,
+    identity: row.identity ? String(row.identity) : null,
+    summary: row.summary ? String(row.summary) : null,
+    comments: JSON.parse(String(row.comments || '[]')) as HaceReviewComment[],
+    links: JSON.parse(String(row.links || '[]')) as HaceReviewLink[],
+    needs_you_item_id: row.needs_you_item_id ? String(row.needs_you_item_id) : null,
+    decided_at: row.decided_at ? String(row.decided_at) : null,
+    expires_at: String(row.expires_at),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function createHaceReviewRecord(input: {
+  id: string;
+  project_id: string;
+  stage_id: string;
+  mode: 'real' | 'test';
+  round_number: number;
+  previous_review_id?: string | null;
+  status: HaceReviewRecord['status'];
+  links: HaceReviewLink[];
+  needs_you_item_id?: string | null;
+  expires_at: string;
+}): HaceReviewRecord {
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO hace_reviews (
+      id, project_id, stage_id, mode, round_number, previous_review_id,
+      status, decision, reviewer_email, identity, summary, comments,
+      links, needs_you_item_id, decided_at, expires_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '[]', ?, ?, NULL, ?, ?, ?)
+  `).run(
+    input.id,
+    input.project_id,
+    input.stage_id,
+    input.mode,
+    input.round_number,
+    input.previous_review_id || null,
+    input.status,
+    JSON.stringify(input.links || []),
+    input.needs_you_item_id || null,
+    input.expires_at,
+    now,
+    now
+  );
+  return getHaceReview(input.id)!;
+}
+
+export function getHaceReview(id: string): HaceReviewRecord | null {
+  const row = db.prepare('SELECT * FROM hace_reviews WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapHaceReview(row) : null;
+}
+
+export function updateHaceReview(
+  id: string,
+  patch: Partial<HaceReviewRecord>
+): HaceReviewRecord | null {
+  const existing = getHaceReview(id);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  db.prepare(`
+    UPDATE hace_reviews SET
+      status = ?, decision = ?, reviewer_email = ?, identity = ?, summary = ?,
+      comments = ?, links = ?, needs_you_item_id = ?, decided_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    merged.status,
+    merged.decision,
+    merged.reviewer_email,
+    merged.identity,
+    merged.summary,
+    JSON.stringify(merged.comments || []),
+    JSON.stringify(merged.links || []),
+    merged.needs_you_item_id,
+    merged.decided_at,
+    merged.updated_at,
+    id
+  );
+  return getHaceReview(id);
+}
+
+export function listHaceReviewsForStage(stageId: string): HaceReviewRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM hace_reviews WHERE stage_id = ? ORDER BY round_number ASC, created_at ASC')
+    .all(stageId) as Record<string, unknown>[];
+  return rows.map(mapHaceReview);
+}
+
+export function listHaceReviewsForProject(projectId: string): HaceReviewRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM hace_reviews WHERE project_id = ? ORDER BY created_at DESC')
+    .all(projectId) as Record<string, unknown>[];
+  return rows.map(mapHaceReview);
+}
+
+export function listActiveHaceReviews(): HaceReviewRecord[] {
+  const rows = db
+    .prepare("SELECT * FROM hace_reviews WHERE status IN ('uploading', 'open') ORDER BY created_at ASC")
+    .all() as Record<string, unknown>[];
+  return rows.map(mapHaceReview);
+}
+
+export function listAllHaceReviews(limit = 100): HaceReviewRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM hace_reviews ORDER BY created_at DESC LIMIT ?')
+    .all(limit) as Record<string, unknown>[];
+  return rows.map(mapHaceReview);
+}
+
+const pairingFailures = { count: 0, lockedUntil: 0 };
+
+export function createPairingCode(label = 'Yueh desktop'): { code: string; expires_at: string } {
+  // 6 numeric digits (\d{6}) matching Yueh desktop pairing contract
+  const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+  const now = new Date();
+  const expires_at = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+  // Expire previous unused codes so only one live code exists at a time
+  db.prepare('DELETE FROM pairing_codes WHERE used_at IS NULL').run();
+  db.prepare(
+    'INSERT INTO pairing_codes (code, label, expires_at, created_at) VALUES (?, ?, ?, ?)'
+  ).run(code, label, expires_at, now.toISOString());
+  pairingFailures.count = 0;
+  pairingFailures.lockedUntil = 0;
+  return { code, expires_at };
+}
+
+export function redeemPairingCode(code: string, clientLabel?: string): {
+  ok: true;
+  token: string;
+  key: IntegrationKey;
+} | { ok: false; error: string; code: number } {
+  const nowMs = Date.now();
+  if (pairingFailures.lockedUntil > nowMs) {
+    return {
+      ok: false,
+      code: 429,
+      error: 'Too many failed pairing attempts. Generate a new code in Relay.',
+    };
+  }
+  const clean = code.trim();
+  if (!/^\d{6}$/.test(clean)) {
+    pairingFailures.count++;
+    if (pairingFailures.count >= 5) {
+      pairingFailures.count = 0;
+      pairingFailures.lockedUntil = nowMs + 60_000;
+      db.prepare('DELETE FROM pairing_codes WHERE used_at IS NULL').run();
+      return { ok: false, code: 429, error: 'Too many invalid pairing attempts. Code invalidated.' };
+    }
+    return { ok: false, code: 400, error: 'Pairing code must be 6 digits' };
+  }
+  const row = db.prepare('SELECT * FROM pairing_codes WHERE code = ?').get(clean) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) {
+    pairingFailures.count++;
+    if (pairingFailures.count >= 5) {
+      pairingFailures.count = 0;
+      pairingFailures.lockedUntil = nowMs + 60_000;
+      db.prepare('DELETE FROM pairing_codes WHERE used_at IS NULL').run();
+      return { ok: false, code: 429, error: 'Too many invalid pairing attempts. Code invalidated.' };
+    }
+    return { ok: false, code: 400, error: 'Invalid pairing code' };
+  }
+  if (row.used_at) return { ok: false, code: 400, error: 'Pairing code already used' };
+  if (String(row.expires_at) < nowIso()) return { ok: false, code: 400, error: 'Pairing code expired' };
+
+  pairingFailures.count = 0;
+  db.prepare('UPDATE pairing_codes SET used_at = ? WHERE code = ?').run(nowIso(), clean);
+  const label = clientLabel?.trim() || String(row.label || 'Yueh desktop');
+  const created = createApiKey(label, 'yueh');
+  return { ok: true, token: created.raw_token, key: created.key };
+}
+
+export function createApiKey(
+  name: string,
+  provider: IntegrationKey['provider']
+): { raw_token: string; key: IntegrationKey } {
+  const raw_token = `rly_${provider}_${crypto.randomBytes(20).toString('hex')}`;
+  const id = makeId('key');
+  const now = nowIso();
+  const prefix = raw_token.slice(0, 14);
+  db.prepare(`
+    INSERT INTO api_keys (id, name, provider, token_hash, token_prefix, active, created_at)
+    VALUES (?, ?, ?, ?, ?, 1, ?)
+  `).run(id, name.trim(), provider, hashToken(raw_token), prefix, now);
+
+  return {
+    raw_token,
+    key: {
+      id,
+      name: name.trim(),
+      provider,
+      token_prefix: prefix,
+      active: true,
+      last_used_at: null,
+      created_at: now,
+    },
+  };
+}
+
+export function listApiKeys(provider?: string): IntegrationKey[] {
+  const rows = provider
+    ? (db
+        .prepare('SELECT * FROM api_keys WHERE provider = ? ORDER BY created_at DESC')
+        .all(provider) as Record<string, unknown>[])
+    : (db.prepare('SELECT * FROM api_keys ORDER BY created_at DESC').all() as Record<
+        string,
+        unknown
+      >[]);
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    provider: String(r.provider) as IntegrationKey['provider'],
+    token_prefix: String(r.token_prefix),
+    active: Boolean(r.active),
+    last_used_at: r.last_used_at ? String(r.last_used_at) : null,
+    created_at: String(r.created_at),
+  }));
+}
+
+export function verifyApiKey(rawToken: string, allowedProviders?: string[]): IntegrationKey | null {
+  if (!rawToken) return null;
+  const h = hashToken(rawToken);
+  const row = db
+    .prepare('SELECT * FROM api_keys WHERE token_hash = ? AND active = 1')
+    .get(h) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  if (allowedProviders && !allowedProviders.includes(String(row.provider))) return null;
+  db.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ?').run(nowIso(), String(row.id));
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    provider: String(row.provider) as IntegrationKey['provider'],
+    token_prefix: String(row.token_prefix),
+    active: true,
+    last_used_at: nowIso(),
+    created_at: String(row.created_at),
+  };
+}
+
+export function revokeApiKey(id: string): boolean {
+  const res = db.prepare('DELETE FROM api_keys WHERE id = ?').run(id);
+  return Number(res.changes) > 0;
+}
+
+// ---------- Outbound Webhooks ----------
+
+export function listOutboundWebhooks(): OutboundWebhook[] {
+  const rows = db
+    .prepare('SELECT * FROM outbound_webhooks ORDER BY created_at DESC')
+    .all() as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    url: String(r.url),
+    secret: String(r.secret || ''),
+    events: JSON.parse(String(r.events || '["*"]')),
+    active: Boolean(r.active),
+    last_status: r.last_status != null ? Number(r.last_status) : null,
+    last_sent_at: r.last_sent_at ? String(r.last_sent_at) : null,
+    created_at: String(r.created_at),
+  }));
+}
+
+export function createOutboundWebhook(input: {
+  name: string;
+  url: string;
+  secret?: string;
+  events?: string[];
+}): OutboundWebhook {
+  const id = makeId('whk');
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO outbound_webhooks (id, name, url, secret, events, active, created_at)
+    VALUES (?, ?, ?, ?, ?, 1, ?)
+  `).run(
+    id,
+    input.name.trim(),
+    input.url.trim(),
+    input.secret || '',
+    JSON.stringify(input.events && input.events.length ? input.events : ['*']),
+    now
+  );
+  return listOutboundWebhooks().find((w) => w.id === id)!;
+}
+
+export function deleteOutboundWebhook(id: string): boolean {
+  const res = db.prepare('DELETE FROM outbound_webhooks WHERE id = ?').run(id);
+  return Number(res.changes) > 0;
+}
+
+export function recordWebhookDelivery(id: string, status: number): void {
+  db.prepare('UPDATE outbound_webhooks SET last_status = ?, last_sent_at = ? WHERE id = ?').run(
+    status,
+    nowIso(),
+    id
+  );
+}
+
+// ---------- Chat Turns & Events ----------
+
+function mapTurn(row: Record<string, unknown>): ChatTurn {
+  return {
+    id: String(row.id),
+    agent_id: String(row.agent_id),
+    conversation_id: row.conversation_id ? String(row.conversation_id) : null,
+    project_id: row.project_id ? String(row.project_id) : null,
+    prompt: String(row.prompt),
+    files: JSON.parse(String(row.files || '[]')),
+    status: String(row.status) as ChatTurn['status'],
+    reply: row.reply ? String(row.reply) : null,
+    idempotency_key: row.idempotency_key ? String(row.idempotency_key) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function findChatTurnByIdempotencyKey(key: string): ChatTurn | null {
+  const row = db.prepare('SELECT * FROM chat_turns WHERE idempotency_key = ?').get(key) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapTurn(row) : null;
+}
+
+export function createChatTurn(input: {
+  agent_id: string;
+  conversation_id?: string | null;
+  project_id?: string | null;
+  prompt: string;
+  files?: ProjectAttachment[];
+  idempotency_key?: string | null;
+}): ChatTurn {
+  const id = makeId('trn');
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO chat_turns (id, agent_id, conversation_id, project_id, prompt, files, status, reply, idempotency_key, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?)
+  `).run(
+    id,
+    input.agent_id,
+    input.conversation_id || null,
+    input.project_id || null,
+    input.prompt,
+    JSON.stringify(input.files || []),
+    input.idempotency_key || null,
+    now,
+    now
+  );
+  return getChatTurn(id)!;
+}
+
+export function getChatTurn(id: string): ChatTurn | null {
+  const row = db.prepare('SELECT * FROM chat_turns WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapTurn(row) : null;
+}
+
+export function listChatTurns(agentId?: string, limit = 50): ChatTurn[] {
+  const rows = agentId
+    ? (db
+        .prepare('SELECT * FROM chat_turns WHERE agent_id = ? ORDER BY created_at ASC LIMIT ?')
+        .all(agentId, limit) as Record<string, unknown>[])
+    : (db
+        .prepare('SELECT * FROM chat_turns ORDER BY created_at DESC LIMIT ?')
+        .all(limit) as Record<string, unknown>[]);
+  return rows.map(mapTurn);
+}
+
+export function listConversationHistory(
+  agentId: string,
+  conversationId: string | null,
+  excludeTurnId: string,
+  limit = 16
+): ChatTurn[] {
+  const rows = conversationId
+    ? (db
+        .prepare(
+          `SELECT * FROM chat_turns
+           WHERE agent_id = ? AND conversation_id = ? AND id != ? AND status = 'completed'
+           ORDER BY created_at DESC LIMIT ?`
+        )
+        .all(agentId, conversationId, excludeTurnId, limit) as Record<string, unknown>[])
+    : (db
+        .prepare(
+          `SELECT * FROM chat_turns
+           WHERE agent_id = ? AND conversation_id IS NULL AND id != ? AND status = 'completed'
+           ORDER BY created_at DESC LIMIT ?`
+        )
+        .all(agentId, excludeTurnId, limit) as Record<string, unknown>[]);
+  return rows.map(mapTurn).reverse();
+}
+
+export function listChatSummaries(): Record<string, { preview: string; updated_at: string }> {
+  const rows = db
+    .prepare(
+      `SELECT ct.agent_id, ct.prompt, ct.reply, ct.updated_at
+       FROM chat_turns ct
+       INNER JOIN (
+         SELECT agent_id, MAX(created_at) AS max_created
+         FROM chat_turns
+         GROUP BY agent_id
+       ) latest ON ct.agent_id = latest.agent_id AND ct.created_at = latest.max_created`
+    )
+    .all() as Array<{ agent_id: string; prompt: string; reply: string | null; updated_at: string }>;
+  const out: Record<string, { preview: string; updated_at: string }> = {};
+  for (const r of rows) {
+    const raw = (r.reply || r.prompt || '').replace(/\*\*/g, '').replace(/[`*_#]/g, '').trim();
+    const firstLine = raw.split(/\r?\n/).find(Boolean) || '';
+    out[r.agent_id] = {
+      preview: firstLine.slice(0, 80),
+      updated_at: r.updated_at,
+    };
+  }
+  return out;
+}
+
+export function updateChatTurn(id: string, patch: Partial<ChatTurn>): ChatTurn | null {
+  const existing = getChatTurn(id);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  db.prepare(`UPDATE chat_turns SET status = ?, reply = ?, updated_at = ? WHERE id = ?`).run(
+    merged.status,
+    merged.reply,
+    merged.updated_at,
+    id
+  );
+  return getChatTurn(id);
+}
+
+export function appendChatTurnEvent(
+  turnId: string,
+  type: ChatTurnEvent['type'],
+  data: Record<string, unknown>
+): ChatTurnEvent {
+  const now = nowIso();
+  const res = db
+    .prepare(
+      'INSERT INTO chat_turn_events (turn_id, type, data, created_at) VALUES (?, ?, ?, ?)'
+    )
+    .run(turnId, type, JSON.stringify(data), now);
+  return {
+    seq: Number(res.lastInsertRowid),
+    turn_id: turnId,
+    type,
+    data,
+    created_at: now,
+  };
+}
+
+export function listChatTurnEvents(turnId: string, afterSeq = 0): ChatTurnEvent[] {
+  const rows = db
+    .prepare('SELECT * FROM chat_turn_events WHERE turn_id = ? AND seq > ? ORDER BY seq ASC')
+    .all(turnId, afterSeq) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    seq: Number(r.seq),
+    turn_id: String(r.turn_id),
+    type: String(r.type) as ChatTurnEvent['type'],
+    data: JSON.parse(String(r.data || '{}')),
+    created_at: String(r.created_at),
+  }));
+}
+
+export function listConversationTurnEvents(
+  agentId: string,
+  conversationId: string | null,
+  afterSeq = 0
+): ChatTurnEvent[] {
+  const rows = conversationId
+    ? (db
+        .prepare(
+          `SELECT e.* FROM chat_turn_events e
+           INNER JOIN chat_turns t ON t.id = e.turn_id
+           WHERE t.agent_id = ? AND t.conversation_id = ? AND e.seq > ?
+           ORDER BY e.seq ASC`
+        )
+        .all(agentId, conversationId, afterSeq) as Record<string, unknown>[])
+    : (db
+        .prepare(
+          `SELECT e.* FROM chat_turn_events e
+           INNER JOIN chat_turns t ON t.id = e.turn_id
+           WHERE t.agent_id = ? AND e.seq > ?
+           ORDER BY e.seq ASC`
+        )
+        .all(agentId, afterSeq) as Record<string, unknown>[]);
+  return rows.map((r) => ({
+    seq: Number(r.seq),
+    turn_id: String(r.turn_id),
+    type: String(r.type) as ChatTurnEvent['type'],
+    data: JSON.parse(String(r.data || '{}')),
+    created_at: String(r.created_at),
+  }));
+}
+
+export function hasRunningTurnInConversation(
+  agentId: string,
+  conversationId: string | null
+): boolean {
+  const row = conversationId
+    ? db
+        .prepare(
+          `SELECT id FROM chat_turns WHERE agent_id = ? AND conversation_id = ? AND status = 'running' LIMIT 1`
+        )
+        .get(agentId, conversationId)
+    : db
+        .prepare(`SELECT id FROM chat_turns WHERE agent_id = ? AND status = 'running' LIMIT 1`)
+        .get(agentId);
+  return Boolean(row);
+}
+
+// ---------- Uploaded Files ----------
+
+export interface StoredFileRecord {
+  id: string;
+  name: string;
+  stored_path: string;
+  mime_type: string;
+  size: number;
+  sha256: string;
+  created_at: string;
+}
+
+export function computeFileSha256(filePath: string): string {
+  try {
+    const buf = fs.readFileSync(filePath);
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+export function recordUploadedFile(input: {
+  id: string;
+  name: string;
+  stored_path: string;
+  mime_type: string;
+  size: number;
+  sha256?: string;
+}): ProjectAttachment {
+  const sha = input.sha256 || computeFileSha256(input.stored_path);
+  db.prepare(`
+    INSERT INTO uploaded_files (id, name, stored_path, mime_type, size, sha256, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(input.id, input.name, input.stored_path, input.mime_type, input.size, sha, nowIso());
+  return {
+    id: input.id,
+    name: input.name,
+    url: `/uploads/${path.basename(input.stored_path)}`,
+    mime_type: input.mime_type,
+    size: input.size,
+    sha256: sha,
+  };
+}
+
+export function getUploadedFile(id: string): StoredFileRecord | null {
+  const row = db.prepare('SELECT * FROM uploaded_files WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  let sha = String(row.sha256 || '');
+  const storedPath = String(row.stored_path || '');
+  if (!sha && storedPath && fs.existsSync(storedPath)) {
+    sha = computeFileSha256(storedPath);
+    db.prepare('UPDATE uploaded_files SET sha256 = ? WHERE id = ?').run(sha, id);
+  }
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    stored_path: storedPath,
+    mime_type: String(row.mime_type || 'application/octet-stream'),
+    size: Number(row.size || 0),
+    sha256: sha,
+    created_at: String(row.created_at),
+  };
+}
+
+// ---------- Activity ----------
+
+export function logActivity(
+  actor: string,
+  kind: string,
+  summary: string,
+  projectId: string | null = null,
+  meta: Record<string, unknown> = {}
+): ActivityEvent {
+  const id = makeId('act');
+  const created_at = nowIso();
+  db.prepare(`
+    INSERT INTO activity_events (id, project_id, actor, kind, summary, meta, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(id, projectId, actor, kind, summary, JSON.stringify(meta), created_at);
+  return { id, project_id: projectId, actor, kind, summary, meta, created_at };
+}
+
+export function listActivity(projectId?: string, limit = 60): ActivityEvent[] {
+  const rows = projectId
+    ? (db
+        .prepare('SELECT * FROM activity_events WHERE project_id = ? ORDER BY created_at DESC LIMIT ?')
+        .all(projectId, limit) as Record<string, unknown>[])
+    : (db
+        .prepare('SELECT * FROM activity_events ORDER BY created_at DESC LIMIT ?')
+        .all(limit) as Record<string, unknown>[]);
+  return rows.map((r) => ({
+    id: String(r.id),
+    project_id: r.project_id ? String(r.project_id) : null,
+    actor: String(r.actor),
+    kind: String(r.kind),
+    summary: String(r.summary),
+    meta: JSON.parse(String(r.meta || '{}')),
+    created_at: String(r.created_at),
+  }));
+}
