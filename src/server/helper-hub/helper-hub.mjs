@@ -2,7 +2,9 @@
 // Stage 2 scope: enrollment, challenge sign-in, revocation, health, inventory, switches, key list, audit.
 // Relay's own code is not in Git yet, so this is a reference implementation with its own small store.
 // Mount: hub.handleUpgrade(req, socket, head) for /ws/helper, and hub.handleApi(req, res) for /v0/computers*,
-// /v0/revocations and /v0/keys. Everything else stays in Relay.
+// /v0/revocations, /v0/keys, the plugins' routes and the vault routes (VAULT_ROUTE). Everything else stays in Relay.
+// Two credentials: Relay's /v0 token opens every route except the vault routes; the vault credential
+// (<data folder>/vault-token) opens the vault routes and nothing else.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -162,10 +164,38 @@ const FIXES = new Set(['restart_worker', 'reconnect', 'open_app', 'restart_helpe
 const RFC3339_Z = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 const isThumb = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{43}$/.test(v);
 const isStrList = (v, max = 200, len = 200) => Array.isArray(v) && v.length <= max && v.every((x) => isStr(x, len));
+// Every field a helper event can carry. An event with any other field is not stored or acknowledged, so a field the
+// helper sends must be listed here: secrets (`status`, `program`, `check`) and updates (`sequence`, `component`,
+// `from`, `to`, `try`) included.
 const AUDIT_FIELDS = new Set(['event_id', 'at', 'computer_id', 'agent_id', 'kind', 'ref', 'outcome', 'reason', 'decided_by',
   'fingerprint', 'switch', 'fix', 'dialog_id', 'app_bundle_id', 'app_team_id', 'button_index', 'button_title', 'approval_id',
-  'rule_id', 'closed_after_ms', 'still_open', 'request_id', 'task_id', 'name', 'use', 'host', 'action_id', 'target_sha256',
+  'rule_id', 'closed_after_ms', 'still_open', 'request_id', 'task_id', 'name', 'use', 'host', 'program', 'status', 'check',
+  'action_id', 'target_sha256', 'sequence', 'component', 'from', 'to', 'try',
   'switch_remote_control', 'switch_messaging', 'switch_updates', 'switch_secret_access']);
+/** The vault routes (contract 5.2): only Relay's vault credential opens them, and it opens nothing else. */
+export const VAULT_ROUTE = /^\/v0\/(secret-requests(\/[^/]*)?|secret-commands\/[^/]*|secret-snapshot|computers\/[^/]*\/secret-keys)$/;
+const VAULT_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Relay's vault credential: `file` holds 32 random bytes as base64url, mode 600. Made on first start (written in
+ * full beside it, then linked into place, so it never exists half-written); read from the file afterwards. A file
+ * that is not a regular mode-600 file holding such a token throws, and nothing is guessed or made again; the hub
+ * then refuses every vault route.
+ */
+export function loadVaultToken(file) {
+  if (!fs.existsSync(file)) {
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmp, crypto.randomBytes(32).toString('base64url'), { mode: 0o600, flag: 'wx' });
+      try { fs.linkSync(tmp, file); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    } finally { fs.rmSync(tmp, { force: true }); }
+  }
+  const st = fs.lstatSync(file);
+  if (!st.isFile() || (st.mode & 0o077) !== 0) throw new Error('vault-token must be a regular file with mode 600');
+  const token = fs.readFileSync(file, 'utf8').trim();
+  if (!VAULT_TOKEN_RE.test(token)) throw new Error('vault-token is damaged; remove it and restart to make a new one');
+  return token;
+}
 
 /** Checks a signed policy or key list's times the same way the helper does, before Relay stores it. */
 function checkLife(p, now) {
@@ -192,6 +222,14 @@ function clientAddress(req, ws, trustProxy) {
 
 // ---------- hub ----------
 
+/** Auto rules for dialogs (contract 7.2): at most 20, each with exactly the six fields. The helper checks each rule
+ *  against its dialog classes and refuses the whole policy if one covers a blocked or restricted dialog. */
+function validDialogRules(rules) {
+  return Array.isArray(rules) && rules.length <= 20 && rules.every((r) => r && typeof r === 'object' && !Array.isArray(r)
+    && Object.keys(r).sort().join() === 'action,bundle_id,button_title,id,team_id,title'
+    && Object.values(r).every((v) => typeof v === 'string' && v.length > 0 && v.length <= 255) && r.action === 'press');
+}
+
 export class HelperHub {
   /**
    * @param {object} o
@@ -200,21 +238,33 @@ export class HelperHub {
    * @param {string}   [o.storeFile]    JSON store path; omit for memory only
    * @param {function} [o.onEvent]      (kind, detail) for Relay's own log and Needs-you items
    * @param {object[]} [o.plugins]      modules that handle further frames and /v0 routes (see the constructor)
+   * @param {string}   [o.vaultTokenFile] Relay's vault credential (see loadVaultToken); default `vault-token` beside
+   *                                    `storeFile`. With neither, a random credential for this process only (tests).
+   *                                    If it cannot be made or read, every vault route is refused (event
+   *                                    `vault_token_error`) and everything else is served.
    */
-  constructor({ authorityKeys, apiToken, storeFile, onEvent = () => {}, now = () => Date.now(), pingMs = 30_000, deadMs = 90_000, authMs = AUTH_DEADLINE_MS, trustProxy = false, plugins = [] }) {
+  constructor({ authorityKeys, apiToken, storeFile, vaultTokenFile, onEvent = () => {}, now = () => Date.now(), pingMs = 30_000, deadMs = 90_000, authMs = AUTH_DEADLINE_MS, trustProxy = false, plugins = [] }) {
     if (!apiToken || apiToken.length < 24) throw new Error('apiToken must be at least 24 characters');
     this.trusted = Object.fromEntries(authorityKeys.map((k) => [thumbprint(checkJwk(k)), checkJwk(k)]));
     this.apiToken = apiToken;
     this.store = new Store(storeFile);
     this._migrate();
     this.onEvent = onEvent;
+    const tokenFile = vaultTokenFile ?? (storeFile ? path.join(path.dirname(storeFile), 'vault-token') : null);
+    this.vaultToken = null;
+    try {
+      const token = tokenFile ? loadVaultToken(tokenFile) : crypto.randomBytes(32).toString('base64url');
+      if (token === apiToken) throw new Error('the vault credential must differ from the /v0 token');
+      this.vaultToken = token;
+    } catch (e) { this.onEvent('vault_token_error', { error: String(e?.message || e).slice(0, 200) }); }
     this.now = now;
     this.pingMs = pingMs;
     this.deadMs = deadMs;
     this.authMs = authMs;
     this.trustProxy = trustProxy;   // true only when Relay listens on 127.0.0.1 behind Tailscale Serve
-    // Later modules (usage, updates): { frame(hub, session, computer, frame) -> handled, api(req, url, body, send, hub) -> handled,
-    // welcome(hub, session, computer) after each sign-in }.
+    // Later modules (usage, updates, secrets): { frame(hub, session, computer, frame) -> handled,
+    // api(req, url, body, send, hub) -> handled (the /v0 token), vaultApi(...) -> handled (the vault credential, on
+    // VAULT_ROUTE paths only), welcome(hub, session, computer) after each sign-in }.
     this.plugins = plugins;
     this.sessions = new Map();   // computer_id -> session (authenticated)
     this.enrolling = new Map();  // computer_id -> session waiting for approval
@@ -600,14 +650,26 @@ export class HelperHub {
     const url = new URL(req.url, 'http://local');
     const send = (code, body) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
     const auth = req.headers.authorization || '';
-    if (!safeEqual(auth, `Bearer ${this.apiToken}`)) return send(401, { error: 'unauthorized' }), true;
+    const p = url.pathname;
+    // The path family picks the one credential that opens it: a vault route takes only the vault credential, every
+    // other route only the /v0 token. A vault route is then served only by plugins' vaultApi, never by api.
+    const vaultRoute = VAULT_ROUTE.test(p);
+    const holds = (t) => typeof t === 'string' && t !== '' && safeEqual(auth, `Bearer ${t}`);
+    // The vault also reads the list of computers (contract 2.2, 3.7): exactly GET /v0/computers, nothing else.
+    const vaultRead = req.method === 'GET' && p === '/v0/computers';
+    if (!(vaultRoute ? holds(this.vaultToken) : holds(this.apiToken) || (vaultRead && holds(this.vaultToken)))) {
+      return send(401, { error: 'unauthorized' }), true;
+    }
     let body = {};
     if (req.method === 'POST') {
       let raw = '';
       for await (const chunk of req) { raw += chunk; if (raw.length > MAX_FRAME) return send(413, { error: 'too_big' }), true; }
       try { body = raw ? strictParse(raw) : {}; } catch { return send(400, { error: 'bad_json' }), true; }
     }
-    const p = url.pathname;
+    if (vaultRoute) {
+      for (const pl of this.plugins) if (await pl.vaultApi?.(req, url, body, send, this)) return true;
+      return send(404, { error: 'not_found' }), true;
+    }
     let m;
     if (req.method === 'GET' && p === '/v0/computers') return send(200, { computers: Object.values(this.computers).map((c) => this.view(c)) }), true;
     if (req.method === 'POST' && p === '/v0/computers/enrollment-codes') return send(200, this.newCode()), true;
@@ -694,7 +756,7 @@ export class HelperHub {
       || !p.switches || typeof p.switches !== 'object' || Object.keys(p.switches).sort().join() !== [...SWITCHES].sort().join()
       || Object.values(p.switches).some((x) => typeof x !== 'boolean')
       || !isStrList(p.cleared_offs, 200, 40) || !isStrList(p.auto_fixes, 4, 20) || p.auto_fixes.some((x) => !FIXES.has(x))
-      || !isStrList(p.delete_roots, 10, 200) || !Array.isArray(p.dialog_rules) || p.dialog_rules.length) return [422, { error: 'bad_policy' }];
+      || !isStrList(p.delete_roots, 10, 200) || !validDialogRules(p.dialog_rules)) return [422, { error: 'bad_policy' }];
     if (!(Number.isInteger(p.version) && p.version > (c.policy_version || 0))) return [409, { error: 'stale_version' }];
     if (c.state !== 'active') return [409, { error: 'not_active' }];
     c.policy_version = p.version;

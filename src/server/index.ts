@@ -141,7 +141,15 @@ function strictOriginCheck(req: Request, res: Response, next: NextFunction): voi
 const app = express();
 app.use(strictOriginCheck);
 
-// HelperHub /v0 API routes (computers, revocations, keys, usage) read raw streams with strict JSON parsing
+// HelperHub signed update downloads (/releases/<file>, verified by helper via manifest SHA-256)
+app.use((req, res, next) => {
+  if (req.method === 'GET' && req.path.startsWith('/releases/')) {
+    if (helperHubService.handleReleaseDownload(req, res)) return;
+  }
+  next();
+});
+
+// HelperHub /v0 API routes (computers, revocations, keys, usage, messages, threads, dialogs, versions, releases)
 app.use((req, res, next) => {
   if (!helperHubService.isHelperV0Path(req.path)) {
     next();
@@ -197,6 +205,7 @@ if (fs.existsSync(webDist)) {
     if (
       req.path.startsWith('/api') ||
       req.path.startsWith('/v0') ||
+      req.path.startsWith('/releases') ||
       req.path.startsWith('/integrations') ||
       req.path.startsWith('/worker') ||
       req.path.startsWith('/ws')

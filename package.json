@@ -9,7 +9,7 @@
     "dev:web": "vite --port 5173",
     "build": "npm run build:web && npm run build:server",
     "build:web": "vite build",
-    "build:server": "tsc -p tsconfig.server.json && mkdir -p dist/server/helper-hub && cp src/server/helper-hub/*.mjs dist/server/helper-hub/",
+    "build:server": "tsc -p tsconfig.server.json && mkdir -p dist/server/helper-hub/screen && cp src/server/helper-hub/*.mjs dist/server/helper-hub/ && cp src/server/helper-hub/screen/* dist/server/helper-hub/screen/",
     "start": "node dist/server/index.js",
     "worker": "tsx src/worker/cli.ts",
     "workers:sim": "tsx src/worker/sim-all.ts",

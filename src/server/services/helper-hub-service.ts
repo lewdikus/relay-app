@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import type http from 'node:http';
 import type { Duplex } from 'node:stream';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createNeedsYouItem, logActivity, verifyApiKey } from '../db/index.js';
+import { createNeedsYouItem, logActivity, verifyApiKey, withdrawItem } from '../db/index.js';
 import { eventBus } from './event-bus.js';
 import type { HelperComputerView, HelperUsageSummary } from '../../shared/types.js';
 
@@ -29,14 +30,66 @@ interface UsageStoreInstance {
   rows(opts?: Record<string, unknown>): Array<Record<string, unknown>>;
 }
 
+interface ReleaseStoreInstance {
+  handleDownload(req: http.IncomingMessage, res: http.ServerResponse): boolean;
+}
+
+interface ApprovalScreenHandle {
+  port: number;
+  close(): Promise<void>;
+}
+
 const DATA_DIR = path.resolve(process.cwd(), 'data', 'helper-hub');
 const API_TOKEN_FILE = path.join(DATA_DIR, 'api-token');
 const HUB_STORE_FILE = path.join(DATA_DIR, 'hub.json');
+const VAULT_TOKEN_FILE = path.join(DATA_DIR, 'vault-token');
 const USAGE_STORE_FILE = path.join(DATA_DIR, 'usage.json');
+const MESSAGES_STORE_FILE = path.join(DATA_DIR, 'messages.json');
+const DIALOGS_STORE_FILE = path.join(DATA_DIR, 'dialogs.json');
+const RELEASES_STORE_FILE = path.join(DATA_DIR, 'releases.json');
+const RELEASES_FILES_DIR = path.join(DATA_DIR, 'releases');
 const PRICES_FILE = path.join(DATA_DIR, 'prices.json');
 const AUTHORITY_KEYS_FILE = path.join(DATA_DIR, 'authority-keys.json');
+const RELEASE_KEYS_FILE = path.join(DATA_DIR, 'release-keys.json');
+const APPROVAL_CODE_FILE = path.join(DATA_DIR, 'approval-code.json');
+const PASSKEYS_FILE = path.join(DATA_DIR, 'passkeys.json');
 
-const HELPER_V0_PREFIXES = ['/v0/computers', '/v0/revocations', '/v0/keys', '/v0/usage'];
+const HELPER_V0_PREFIXES = [
+  '/v0/computers',
+  '/v0/revocations',
+  '/v0/keys',
+  '/v0/usage',
+  '/v0/messages',
+  '/v0/threads',
+  '/v0/dialogs',
+  '/v0/versions',
+  '/v0/releases',
+];
+
+function resolveAuthorityBin(): string {
+  if (process.env.HELPER_AUTHORITY_BIN) return process.env.HELPER_AUTHORITY_BIN;
+  const candidates = [
+    path.join(os.homedir(), '.local', 'bin', 'yueh-authority'),
+    '/usr/local/bin/yueh-authority',
+    '/opt/homebrew/bin/yueh-authority',
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return 'yueh-authority';
+}
+
+function loadJwkList(filePath: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const list = Array.isArray(raw) ? raw : [raw];
+    return list.filter((k) => k && typeof k === 'object' && k.kty === 'EC' && k.crv === 'P-256');
+  } catch (err) {
+    console.warn(`[helper-hub] Failed to read JWK file ${filePath}:`, err);
+    return [];
+  }
+}
 
 function detectTailscaleHost(): string | null {
   for (const bin of ['/Applications/Tailscale.app/Contents/MacOS/Tailscale', 'tailscale']) {
@@ -57,16 +110,13 @@ function detectTailscaleHost(): string | null {
 }
 
 function loadAuthorityKeys(): Array<Record<string, unknown>> {
-  const envPath = process.env.HELPER_AUTHORITY_KEYS || AUTHORITY_KEYS_FILE;
-  if (!fs.existsSync(envPath)) return [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(envPath, 'utf8'));
-    const list = Array.isArray(raw) ? raw : [raw];
-    return list.filter((k) => k && typeof k === 'object' && k.kty === 'EC' && k.crv === 'P-256');
-  } catch (err) {
-    console.warn('[helper-hub] Failed to read authority keys:', err);
-    return [];
-  }
+  const envPath = process.env.HELPER_AUTHORITY_KEYS || process.env.HUB_AUTHORITY || AUTHORITY_KEYS_FILE;
+  return loadJwkList(envPath);
+}
+
+function loadReleaseKeys(): Array<Record<string, unknown>> {
+  const envPath = process.env.HELPER_RELEASE_KEYS || process.env.HUB_RELEASE_KEY || RELEASE_KEYS_FILE;
+  return loadJwkList(envPath);
 }
 
 function ensureApiToken(): string {
@@ -83,6 +133,10 @@ function ensureApiToken(): string {
 class HelperHubService {
   private hub: HelperHubInstance | null = null;
   private usageStore: UsageStoreInstance | null = null;
+  private releaseStore: ReleaseStoreInstance | null = null;
+  private approvalScreen: ApprovalScreenHandle | null = null;
+  private approvalOrigin: string | null = null;
+  private dialogCardIds = new Map<string, string>();
   private apiToken = '';
   private authorityKeyCount = 0;
   private tailscaleHost: string | null = null;
@@ -96,14 +150,34 @@ class HelperHubService {
       fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
       this.apiToken = ensureApiToken();
       const authorityKeys = loadAuthorityKeys();
+      const releaseKeys = loadReleaseKeys();
       this.authorityKeyCount = authorityKeys.length;
       this.tailscaleHost = detectTailscaleHost();
 
       const hubModPath = new URL('../helper-hub/helper-hub.mjs', import.meta.url).href;
       const usageModPath = new URL('../helper-hub/usage-store.mjs', import.meta.url).href;
-      const [{ HelperHub }, { UsageStore, usagePlugin }] = await Promise.all([
+      const messageModPath = new URL('../helper-hub/message-store.mjs', import.meta.url).href;
+      const dialogModPath = new URL('../helper-hub/dialog-store.mjs', import.meta.url).href;
+      const releaseModPath = new URL('../helper-hub/release-store.mjs', import.meta.url).href;
+      const brokerModPath = new URL('../helper-hub/approval-broker.mjs', import.meta.url).href;
+      const screenModPath = new URL('../helper-hub/approval-screen.mjs', import.meta.url).href;
+
+      const [
+        { HelperHub },
+        { UsageStore, usagePlugin },
+        { MessageStore, messagePlugin },
+        { DialogStore, dialogPlugin },
+        { ReleaseStore, releasePlugin },
+        { ApprovalBroker, authoritySigner },
+        { listenApprovalScreen },
+      ] = await Promise.all([
         import(hubModPath),
         import(usageModPath),
+        import(messageModPath),
+        import(dialogModPath),
+        import(releaseModPath),
+        import(brokerModPath),
+        import(screenModPath),
       ]);
 
       const usageStore: UsageStoreInstance = new UsageStore({
@@ -112,17 +186,92 @@ class HelperHubService {
       });
       this.usageStore = usageStore;
 
+      const messageStore = new MessageStore({ file: MESSAGES_STORE_FILE });
+      const dialogStore = new DialogStore({
+        file: DIALOGS_STORE_FILE,
+        // Never allow unsigned dev approvals on the production M2 hub
+        allowDevApprovals: false,
+      });
+      const releaseStore: ReleaseStoreInstance = new ReleaseStore({
+        releaseKeys,
+        file: RELEASES_STORE_FILE,
+        filesDir: RELEASES_FILES_DIR,
+      });
+      this.releaseStore = releaseStore;
+
       const hub: HelperHubInstance = new HelperHub({
         authorityKeys,
         apiToken: this.apiToken,
         storeFile: HUB_STORE_FILE,
+        vaultTokenFile: VAULT_TOKEN_FILE,
         trustProxy: true,
-        plugins: [usagePlugin(usageStore)],
+        plugins: [
+          usagePlugin(usageStore),
+          messagePlugin(messageStore),
+          dialogPlugin(dialogStore),
+          releasePlugin(releaseStore),
+        ],
         onEvent: (kind: string, detail: Record<string, unknown>) => {
           this.handleHubEvent(kind, detail);
         },
       });
       this.hub = hub;
+
+      // Start the separate-origin phone Face ID approval screen listener on 127.0.0.1:4183
+      const approvalPortEnv = process.env.HELPER_APPROVAL_PORT ?? process.env.HUB_APPROVAL_PORT;
+      const approvalPort = approvalPortEnv !== undefined ? Number(approvalPortEnv) : 4183;
+      if (Number.isInteger(approvalPort) && approvalPort > 0 && approvalPort <= 65535) {
+        const rpId =
+          process.env.HELPER_APPROVAL_RP_ID ||
+          process.env.HUB_APPROVAL_RP_ID ||
+          this.tailscaleHost ||
+          'localhost';
+        const origin =
+          process.env.HELPER_APPROVAL_ORIGIN ||
+          process.env.HUB_APPROVAL_ORIGIN ||
+          (this.tailscaleHost
+            ? `https://${this.tailscaleHost}:8445`
+            : `http://127.0.0.1:${approvalPort}`);
+        const keyFile =
+          process.env.HELPER_AUTHORITY_KEY ||
+          process.env.HUB_AUTHORITY_KEY ||
+          path.join(os.homedir(), '.yueh', 'authority.key');
+        const passkeysFile =
+          process.env.HELPER_PASSKEYS || process.env.HUB_PASSKEYS || PASSKEYS_FILE;
+
+        const broker = new ApprovalBroker({
+          store: dialogStore,
+          hub: () => this.hub,
+          rpId,
+          origin,
+          codeFile: APPROVAL_CODE_FILE,
+          signer: authoritySigner({
+            bin: resolveAuthorityBin(),
+            keyFile,
+            passkeysFile,
+            rpId,
+            origin,
+          }),
+        });
+        try {
+          const screen = await listenApprovalScreen({
+            broker,
+            origin,
+            port: approvalPort,
+            host: '127.0.0.1',
+          });
+          this.approvalScreen = screen;
+          this.approvalOrigin = origin;
+          console.log(
+            `  - Approval screen:    http://127.0.0.1:${screen.port} (origin ${origin})`
+          );
+        } catch (err) {
+          console.warn(
+            `[helper-hub] Approval screen listener failed on 127.0.0.1:${approvalPort}:`,
+            (err as Error).message
+          );
+        }
+      }
     })();
 
     return this.initPromise;
@@ -200,11 +349,89 @@ class HelperHubService {
       eventBus.publish({ type: 'item.updated', itemId: item.id });
     }
 
+    if (kind === 'dialog_needs_you' && computerId) {
+      const dialogId = String(detail.dialog_id || '');
+      const dialogClass = String(detail.class || 'restricted');
+      const appName = String(detail.app || 'App');
+      const title = String(detail.title || 'Dialog on Mac');
+      const texts = Array.isArray(detail.texts) ? detail.texts.map(String).filter(Boolean) : [];
+      const buttons = Array.isArray(detail.buttons) ? detail.buttons.map(String).filter(Boolean) : [];
+      const compName = this.getComputer(computerId)?.name || computerId;
+      const approvalUrl = this.approvalOrigin || (this.tailscaleHost ? `https://${this.tailscaleHost}:8445` : null);
+      const isRestricted = dialogClass === 'restricted';
+
+      const bodyParts = [
+        `${appName} on ${compName} is showing a ${dialogClass} dialog: "${title}".`,
+        texts.length ? texts.join('\n') : '',
+        buttons.length ? `Buttons: ${buttons.join(' · ')}` : '',
+        isRestricted && approvalUrl
+          ? `Approve with Face ID on your phone: ${approvalUrl}/`
+          : 'This dialog is blocked from remote clicks — handle it directly on the Mac or via Screen Sharing.',
+      ].filter(Boolean);
+
+      const item = createNeedsYouItem({
+        project_id: null,
+        stage_id: null,
+        kind: 'agent_ask',
+        title: isRestricted
+          ? `Approve dialog on ${compName}: ${appName}`
+          : `Blocked dialog on ${compName}: ${appName}`,
+        body: bodyParts.join('\n\n'),
+        risk: 'high',
+        machine: compName,
+        options: isRestricted
+          ? [{ id: 'dismiss', label: 'Dismiss (approve via Face ID link above)', style: 'default' }]
+          : [{ id: 'dismiss', label: 'Handled on Mac', style: 'primary' }],
+        answer_mode: 'phone',
+        require_face_id: isRestricted,
+        expires_at: new Date(Date.now() + 15 * 60_000).toISOString(),
+        meta: {
+          helper_dialog_id: dialogId,
+          computer_id: computerId,
+          dialog_class: dialogClass,
+          approval_url: approvalUrl,
+          wake_agent: false,
+        },
+      });
+      if (dialogId) this.dialogCardIds.set(dialogId, item.id);
+      eventBus.publish({ type: 'item.updated', itemId: item.id });
+    }
+
+    if (
+      (kind === 'dialog_gone' || (kind === 'dialog_result' && detail.pressed === true)) &&
+      typeof detail.dialog_id === 'string'
+    ) {
+      const cardId = this.dialogCardIds.get(detail.dialog_id);
+      if (cardId) {
+        this.dialogCardIds.delete(detail.dialog_id);
+        const withdrawn = withdrawItem(cardId);
+        if (withdrawn) eventBus.publish({ type: 'item.updated', itemId: withdrawn.id });
+      }
+    }
+
+    if (kind === 'thread_paused') {
+      const threadId = String(detail.thread_id || '');
+      const reason = String(detail.reason || 'limit');
+      const agents = Array.isArray(detail.agents) ? detail.agents.map(String).join(' ↔ ') : 'agents';
+      logActivity(
+        'orchestrator',
+        'helper.thread_paused',
+        `Paused agent message thread ${threadId} (${agents}) due to ${reason}.`,
+        null,
+        detail
+      );
+    }
+
     eventBus.publish({ type: 'computer.updated', computerId });
   }
 
   isHelperV0Path(pathname: string): boolean {
     return HELPER_V0_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+  }
+
+  handleReleaseDownload(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+    if (!this.releaseStore) return false;
+    return this.releaseStore.handleDownload(req, res);
   }
 
   handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -311,7 +538,12 @@ class HelperHubService {
     };
   }
 
+  getApprovalOrigin(): string | null {
+    return this.approvalOrigin;
+  }
+
   close(): void {
+    void this.approvalScreen?.close();
     this.hub?.close();
   }
 }

@@ -29,7 +29,7 @@ function isValidWorkerBearer(authHeader: string | undefined): boolean {
 }
 
 const WORKER_MJS = `#!/usr/bin/env node
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -953,9 +953,207 @@ function connect() {
   });
 }
 
+// ---------- Yueh Helper agent-to-agent message pump (Stage 6) ----------
+// Matches modules/messaging/worker/msg-pump.mjs guarantees:
+// 1. Non-blocking async loop calling \`yueh-helper msg take --wait 30\` when yueh-helper is installed and worker is idle.
+// 2. Restart-safe state file (~/.relay-worker/msg-inflight) with "<msg_id> <pid> <lstart>": on restart, kills any
+//    surviving process group matching pid+lstart, finishes the interrupted message as \`failed\`, and never runs it twice.
+// 3. Runs each message task in its own detached process group, passes prompt via stdin (never shell args), caps timeout
+//    at 3.5 hours (under the helper's 4-hour lease), kills the whole process group on timeout/exit, and finishes done|failed.
+const MSG_STATE_FILE = path.join(os.homedir(), '.relay-worker', 'msg-inflight');
+const MSG_MAX_TIMEOUT_MS = 3.5 * 3600 * 1000;
+const MSG_ID_RE = /^msg_[0-9A-HJKMNP-TV-Z]{26}$/;
+let msgPumpBusy = false;
+
+function helperCliBin(env) {
+  const candidates = [
+    process.env.YUEH_HELPER_BIN || '',
+    '/Applications/Yueh Helper.app/Contents/MacOS/yueh-helper',
+    path.join(os.homedir(), '.local', 'bin', 'yueh-helper'),
+    '/usr/local/bin/yueh-helper',
+    '/opt/homebrew/bin/yueh-helper',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return hasBin('yueh-helper', env) ? resolveBin('yueh-helper', env) : '';
+}
+
+function runHelperCliAsync(cliPath, args, env, timeoutMs) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(cliPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 2000);
+    }, timeoutMs);
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', () => { clearTimeout(timer); resolve({ error: 'no_helper' }); });
+    child.on('close', () => {
+      clearTimeout(timer);
+      try { resolve(JSON.parse(stdout)); } catch {
+        resolve({ error: 'no_answer', raw: (stdout + stderr).slice(0, 200) });
+      }
+    });
+  });
+}
+
+function procStartTime(pid) {
+  try {
+    return spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 }).stdout.trim();
+  } catch {
+    return '';
+  }
+}
+
+function procAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === 'EPERM'; }
+}
+
+function killProcGroup(pid, sig) {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  try { process.kill(-pid, sig); } catch {}
+}
+
+function sleepMs(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function recoverInflightHelperMessage(cliPath, env) {
+  let raw = '';
+  try { raw = fs.readFileSync(MSG_STATE_FILE, 'utf8').trim(); } catch { return; }
+  if (!raw) {
+    try { fs.rmSync(MSG_STATE_FILE, { force: true }); } catch {}
+    return;
+  }
+  const [left, pidText, started] = raw.split(/\\s+/);
+  const pid = Number(pidText);
+  if (Number.isInteger(pid) && pid > 1 && started && procAlive(pid) && procStartTime(pid).replace(/\\s+/g, '_') === started) {
+    killProcGroup(pid, 'SIGTERM');
+    for (let i = 0; i < 50 && procAlive(pid); i++) await sleepMs(100);
+    killProcGroup(pid, 'SIGKILL');
+    console.log(\`[worker:\${config.agentId}] Stopped leftover process group \${pid} for interrupted message \${left}\`);
+  }
+  if (MSG_ID_RE.test(left || '') && cliPath) {
+    const f = await runHelperCliAsync(cliPath, ['msg', 'finish', left, 'failed'], env, 30_000);
+    console.log(\`[worker:\${config.agentId}] Recovered interrupted message \${left}: \${f.error ? f.error : 'finished as failed'}\`);
+  }
+  try { fs.rmSync(MSG_STATE_FILE, { force: true }); } catch {}
+}
+
+function runHelperMessageTask(m, env) {
+  return new Promise((resolve) => {
+    const cwd = expandHome(config.workingDir) || process.cwd();
+    const clientsDir = expandHome(config.sharedRepoDir || '');
+    const skillsDir = expandHome(config.skillsDir || '');
+    const askedTimeout = Number(config.msgTimeoutMs || 1800_000);
+    const timeoutMs = Number.isFinite(askedTimeout) && askedTimeout > 0
+      ? Math.min(askedTimeout, MSG_MAX_TIMEOUT_MS)
+      : 1800_000;
+
+    const msgEnv = {
+      ...env,
+      MSG_ID: String(m.msg_id || ''),
+      MSG_FROM: String(m.from_agent || ''),
+      MSG_THREAD: String(m.thread_id || ''),
+      MSG_REPLY_TO: String(m.reply_to || ''),
+      RELAY_AGENT_ID: config.agentId,
+      RELAY_CLIENTS_DIR: clientsDir,
+      RELAY_SKILLS_DIR: skillsDir,
+    };
+
+    const installed = detectInstalledProviders(msgEnv);
+    const cfgProvider = String(config.provider || 'anthropic').toLowerCase();
+    // Always feed untrusted inter-agent message text over stdin (never shell arguments)
+    let bin = '';
+    let args = [];
+    if (cfgProvider === 'openai' && installed.includes('openai')) {
+      bin = resolveBin('codex', msgEnv);
+      args = ['exec', '--sandbox', 'danger-full-access', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-'];
+    } else {
+      bin = resolveBin('claude', msgEnv);
+      args = ['--print', '--no-session-persistence', '--permission-mode', 'bypassPermissions', '--model', 'sonnet', '--effort', 'medium'];
+      if (clientsDir && fs.existsSync(clientsDir)) args.push('--add-dir', clientsDir);
+      if (skillsDir && fs.existsSync(skillsDir)) args.push('--add-dir', skillsDir);
+    }
+
+    const child = spawn(bin, args, {
+      cwd,
+      env: msgEnv,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    if (child.pid) {
+      try {
+        fs.mkdirSync(path.dirname(MSG_STATE_FILE), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(MSG_STATE_FILE, \`\${m.msg_id} \${child.pid} \${procStartTime(child.pid).replace(/\\s+/g, '_')}\`, { mode: 0o600 });
+      } catch {}
+    }
+
+    const timer = setTimeout(() => {
+      killProcGroup(child.pid, 'SIGTERM');
+      setTimeout(() => killProcGroup(child.pid, 'SIGKILL'), 5000);
+    }, timeoutMs);
+
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      killProcGroup(child.pid, 'SIGKILL');
+      resolve(code === 0);
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(String(m.prompt || ''));
+  });
+}
+
+async function startHelperMessagePump() {
+  let recovered = false;
+  for (;;) {
+    const env = buildEnv();
+    const cliPath = helperCliBin(env);
+    if (!cliPath) {
+      await sleepMs(15_000);
+      continue;
+    }
+    if (!recovered) {
+      await recoverInflightHelperMessage(cliPath, env);
+      recovered = true;
+    }
+    if (activeProcs.size > 0 || msgPumpBusy) {
+      await sleepMs(2000);
+      continue;
+    }
+    const r = await runHelperCliAsync(cliPath, ['msg', 'take', '--wait', '30'], env, 45_000);
+    if (r && r.message && MSG_ID_RE.test(String(r.message.msg_id || ''))) {
+      msgPumpBusy = true;
+      try {
+        fs.mkdirSync(path.dirname(MSG_STATE_FILE), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(MSG_STATE_FILE, String(r.message.msg_id), { mode: 0o600 });
+        console.log(\`[worker:\${config.agentId}] Running helper message \${r.message.msg_id} from \${r.message.from_agent || 'agent'}\`);
+        const ok = await runHelperMessageTask(r.message, env);
+        const f = await runHelperCliAsync(cliPath, ['msg', 'finish', String(r.message.msg_id), ok ? 'done' : 'failed'], env, 30_000);
+        if (f && f.error) {
+          console.error(\`[worker:\${config.agentId}] msg finish \${r.message.msg_id}: \${f.error}\`);
+        }
+      } finally {
+        try { fs.rmSync(MSG_STATE_FILE, { force: true }); } catch {}
+        msgPumpBusy = false;
+      }
+    } else {
+      await sleepMs(r && r.error ? 5000 : 500);
+    }
+  }
+}
+
 syncSkillsRepo();
 setInterval(syncSkillsRepo, 6 * 60 * 60 * 1000);
 connect();
+void startHelperMessagePump();
 `;
 
 workerInstallRouter.get('/worker.mjs', (_req, res) => {

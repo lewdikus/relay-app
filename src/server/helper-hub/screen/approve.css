@@ -1,0 +1,22 @@
+:root { color-scheme: light dark; --bg: #f5f5f7; --card: #fff; --ink: #1d1d1f; --mute: #6e6e73; --line: #d2d2d7; --accent: #0071e3; --bad: #c9342a; --ok: #1d7a3a; }
+@media (prefers-color-scheme: dark) { :root { --bg: #000; --card: #1c1c1e; --ink: #f5f5f7; --mute: #98989d; --line: #38383a; --accent: #2997ff; --bad: #ff6961; --ok: #5ac878; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.35 -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--ink); padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom); }
+header { display: flex; justify-content: space-between; align-items: center; padding: 14px 0; }
+h1 { font-size: 22px; margin: 0; }
+nav button { font: inherit; background: none; border: 0; color: var(--mute); padding: 6px 10px; }
+nav button[aria-selected="true"] { color: var(--ink); font-weight: 600; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin: 0 0 12px; }
+.card h2 { font-size: 17px; margin: 0 0 4px; }
+.meta { color: var(--mute); font-size: 13px; margin: 0 0 8px; }
+.text { margin: 4px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+button.act { font: inherit; padding: 12px 16px; min-height: 44px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button:disabled { opacity: .5; }
+.note { color: var(--mute); margin: 8px 0 0; }
+.bad { color: var(--bad); }
+.ok { color: var(--ok); }
+.tag { display: inline-block; font-size: 12px; border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; color: var(--mute); }
+input { font: inherit; width: 100%; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); margin: 6px 0; }
+label { display: block; margin-top: 8px; font-size: 13px; color: var(--mute); }
