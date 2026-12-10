@@ -23,11 +23,20 @@ let S = { dialogs: [], passkeys: [], registration_open: false };
 let tab = 'wait';
 let panel = null;       // the dialog and button being confirmed, or a result line
 let busy = false;
+let codeDraft = '';
+let nameDraft = "Luke's iPhone";
 
 async function refresh() {
   if (busy) return;
   const r = await api('/api/state');
-  if (r.status === 200) { S = r.body; draw(); }
+  if (r.status === 200) {
+    const prevRegOpen = S.registration_open;
+    const prevKeys = JSON.stringify(S.passkeys);
+    S = r.body;
+    // Never destroy focused input fields on the Face ID tab while typing
+    if (tab === 'setup' && prevRegOpen === S.registration_open && prevKeys === JSON.stringify(S.passkeys)) return;
+    draw();
+  }
 }
 
 function draw() {
@@ -95,8 +104,8 @@ function drawSetup() {
   const kids = [el('div', { class: 'card' }, el('h2', { text: 'Face ID passkeys' }),
     ...(S.passkeys.length ? S.passkeys.map((p) => el('p', { class: 'text', text: p.name })) : [el('p', { class: 'note', text: 'No passkey yet.' })]))];
   if (!S.registration_open) kids.push(el('p', { class: 'note', id: 'nocode', text: 'To add this phone, run on the M2: node modules/dialogs/relay/approval-admin.mjs code' }));
-  else kids.push(el('div', { class: 'card' }, el('h2', { text: 'Add this phone' }), el('label', { text: 'Code from the M2', htmlFor: 'code' }), el('input', { id: 'code', autocomplete: 'off', autocapitalize: 'characters' }),
-    el('label', { text: 'Name', htmlFor: 'name' }), el('input', { id: 'name', value: 'Luke\'s iPhone' }), el('div', { class: 'buttons' }, el('button', { class: 'act primary', id: 'register', text: 'Set up Face ID', onclick: register })),
+  else kids.push(el('div', { class: 'card' }, el('h2', { text: 'Add this phone' }), el('label', { text: 'Code from the M2', htmlFor: 'code' }), el('input', { id: 'code', autocomplete: 'off', autocapitalize: 'characters', value: codeDraft, oninput: (e) => { codeDraft = e.target.value; } }),
+    el('label', { text: 'Name', htmlFor: 'name' }), el('input', { id: 'name', value: nameDraft, oninput: (e) => { nameDraft = e.target.value; } }), el('div', { class: 'buttons' }, el('button', { class: 'act primary', id: 'register', text: 'Set up Face ID', disabled: busy, onclick: register })),
     null));
   // The result stays visible after the code is used up and the form is gone.
   if (panel?.setup) kids.push(el('p', { class: `note ${panel.setup.ok ? 'ok' : 'bad'}`, id: 'setup-result', text: panel.setup.text }));
@@ -104,21 +113,34 @@ function drawSetup() {
 }
 
 async function register() {
-  const code = $('code').value, name = $('name').value;
-  const c = await api('/api/register/challenge', { code });
-  if (c.status !== 200) { panel = { setup: { ok: false, text: why(c) } }; return draw(); }
-  let cred;
+  const code = ($('code')?.value ?? codeDraft).trim(), name = ($('name')?.value ?? nameDraft).trim();
+  codeDraft = code;
+  nameDraft = name || "Luke's iPhone";
+  busy = true;
+  draw();
   try {
-    cred = await navigator.credentials.create({ publicKey: { challenge: dec(c.body.challenge), rp: c.body.rp, user: { id: dec(c.body.user_id), name: 'luke', displayName: 'Luke' },
-      pubKeyCredParams: [{ type: 'public-key', alg: -7 }], authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' }, attestation: 'none', timeout: 110000,
-      excludeCredentials: c.body.exclude.map((id) => ({ type: 'public-key', id: dec(id) })) } });
-  } catch { panel = { setup: { ok: false, text: 'Face ID setup was cancelled.' } }; return draw(); }
-  const rr = cred.response;
-  if (!rr.getPublicKey || !rr.getAuthenticatorData) { panel = { setup: { ok: false, text: 'This browser cannot hand the passkey over. Use Safari on the iPhone.' } }; return draw(); }
-  const r = await api('/api/register', { code, challenge_id: c.body.challenge_id, credential_id: enc(cred.rawId), spki: enc(rr.getPublicKey()), client_data_json: enc(rr.clientDataJSON),
-    authenticator_data: enc(rr.getAuthenticatorData()), name });
-  panel = { setup: { ok: r.status === 200, text: r.status === 200 ? 'This phone can now approve.' : why(r) } };
-  await refresh(); draw();
+    const c = await api('/api/register/challenge', { code });
+    if (c.status !== 200) { panel = { setup: { ok: false, text: why(c) } }; return; }
+    let cred;
+    try {
+      cred = await navigator.credentials.create({ publicKey: { challenge: dec(c.body.challenge), rp: c.body.rp, user: { id: dec(c.body.user_id), name: 'luke', displayName: 'Luke' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }], authenticatorSelection: { userVerification: 'required', residentKey: 'preferred' }, attestation: 'none', timeout: 110000,
+        excludeCredentials: c.body.exclude.map((id) => ({ type: 'public-key', id: dec(id) })) } });
+    } catch (err) {
+      panel = { setup: { ok: false, text: `Face ID setup was cancelled (${err?.name || 'error'}).` } };
+      return;
+    }
+    const rr = cred.response;
+    if (!rr.getPublicKey || !rr.getAuthenticatorData) { panel = { setup: { ok: false, text: 'This browser cannot hand the passkey over. Use Safari on the iPhone.' } }; return; }
+    const r = await api('/api/register', { code, challenge_id: c.body.challenge_id, credential_id: enc(cred.rawId), spki: enc(rr.getPublicKey()), client_data_json: enc(rr.clientDataJSON),
+      authenticator_data: enc(rr.getAuthenticatorData()), name: nameDraft });
+    panel = { setup: { ok: r.status === 200, text: r.status === 200 ? 'This phone can now approve.' : `${why(r)} (${r.status} ${r.body?.error || ''})` } };
+    if (r.status === 200) codeDraft = '';
+  } finally {
+    busy = false;
+    await refresh();
+    draw();
+  }
 }
 
 $('tab-wait').onclick = () => { tab = 'wait'; panel = null; draw(); };
