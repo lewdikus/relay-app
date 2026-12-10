@@ -412,6 +412,15 @@ function toWsUrl(httpUrl) {
 }
 
 const activeProcs = new Map();
+const queuedDispatch = new Set();
+const taskSlotReleases = new Map();
+const releaseTaskSlot = (id) => {
+  const r = taskSlotReleases.get(id);
+  if (r) {
+    taskSlotReleases.delete(id);
+    r();
+  }
+};
 let ws = null;
 let retryDelay = 1500;
 let heartbeatTimer = null;
@@ -744,12 +753,14 @@ function runTask(msg) {
 
   child.on('error', (err) => {
     activeProcs.delete(taskId);
+    releaseTaskSlot(taskId);
     try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
     safeSend({ type: 'task.error', taskId, error: \`Failed to launch \${bin}: \${err.message}\` });
   });
 
   child.on('close', async (code) => {
     activeProcs.delete(taskId);
+    releaseTaskSlot(taskId);
     if (useClaudeStreamJson && ndjsonBuf.trim().startsWith('{')) {
       try {
         const ev = JSON.parse(ndjsonBuf.trim());
@@ -931,8 +942,24 @@ function connect() {
     } else if (msg.type === 'error') {
       console.error(\`[worker:\${config.agentId}] Hub rejected registration: \${msg.error}\`);
     } else if (msg.type === 'task.dispatch') {
-      runTask(msg);
+      const dispatchId = String(msg.taskId || '');
+      queuedDispatch.add(dispatchId);
+      void execSlot.acquire('regular:' + dispatchId).then((release) => {
+        if (!queuedDispatch.delete(dispatchId)) {
+          release();
+          return;
+        }
+        taskSlotReleases.set(dispatchId, release);
+        try {
+          runTask(msg);
+        } catch (e) {
+          releaseTaskSlot(dispatchId);
+          throw e;
+        }
+        if (!activeProcs.has(dispatchId)) releaseTaskSlot(dispatchId);
+      });
     } else if (msg.type === 'task.cancel') {
+      queuedDispatch.delete(String(msg.taskId || ''));
       const child = activeProcs.get(String(msg.taskId || ''));
       if (child) {
         child.kill('SIGTERM');
@@ -960,6 +987,65 @@ function connect() {
 //    surviving process group matching pid+lstart, finishes the interrupted message as \`failed\`, and never runs it twice.
 // 3. Runs each message task in its own detached process group, passes prompt via stdin (never shell args), caps timeout
 //    at 3.5 hours (under the helper's 4-hour lease), kills the whole process group on timeout/exit, and finishes done|failed.
+const ACCESS_LEVELS = ['read-only', 'workspace-write'];
+
+function messageAccess(cfg) {
+  const v = typeof cfg?.msgAccess === 'string' ? cfg.msgAccess.trim() : '';
+  return ACCESS_LEVELS.includes(v) ? v : 'read-only';
+}
+
+function messageCommandArgs({ provider, access, clientsDir = '', skillsDir = '', dirExists = () => true }) {
+  const level = ACCESS_LEVELS.includes(access) ? access : 'read-only';
+  if (provider === 'openai') {
+    return ['exec', '--sandbox', level, '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-'];
+  }
+  const tools = level === 'workspace-write' ? 'Read,Grep,Glob,Edit,Write' : 'Read,Grep,Glob';
+  const args = [
+    '--print',
+    '--no-session-persistence',
+    '--permission-mode',
+    'default',
+    '--tools',
+    tools,
+    '--disallowedTools',
+    'Bash',
+    'WebFetch',
+    'WebSearch',
+    '--model',
+    'sonnet',
+    '--effort',
+    'medium',
+  ];
+  if (level === 'read-only') args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit');
+  if (clientsDir && dirExists(clientsDir)) args.push('--add-dir', clientsDir);
+  if (skillsDir && dirExists(skillsDir)) args.push('--add-dir', skillsDir);
+  return args;
+}
+
+function createExecSlot() {
+  let held = null;
+  const waiting = [];
+  const grant = (who) => {
+    held = who;
+    return () => {
+      if (held !== who) return;
+      held = null;
+      const next = waiting.shift();
+      if (next) next();
+    };
+  };
+  return {
+    get holder() { return held; },
+    get queued() { return waiting.length; },
+    tryAcquire(who) { return held === null ? grant(who) : null; },
+    acquire(who) {
+      if (held === null) return Promise.resolve(grant(who));
+      return new Promise((resolve) => { waiting.push(() => resolve(grant(who))); });
+    },
+  };
+}
+
+const execSlot = createExecSlot();
 const MSG_STATE_FILE = path.join(os.homedir(), '.relay-worker', 'msg-inflight');
 const MSG_MAX_TIMEOUT_MS = 3.5 * 3600 * 1000;
 const MSG_ID_RE = /^msg_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1066,17 +1152,22 @@ function runHelperMessageTask(m, env) {
 
     const installed = detectInstalledProviders(msgEnv);
     const cfgProvider = String(config.provider || 'anthropic').toLowerCase();
-    // Always feed untrusted inter-agent message text over stdin (never shell arguments)
+    // Always feed untrusted inter-agent message text over stdin (never shell arguments),
+    // and never grant bypassPermissions / danger-full-access to message tasks.
     let bin = '';
     let args = [];
     if (cfgProvider === 'openai' && installed.includes('openai')) {
       bin = resolveBin('codex', msgEnv);
-      args = ['exec', '--sandbox', 'danger-full-access', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-'];
+      args = messageCommandArgs({ provider: 'openai', access: messageAccess(config) });
     } else {
       bin = resolveBin('claude', msgEnv);
-      args = ['--print', '--no-session-persistence', '--permission-mode', 'bypassPermissions', '--model', 'sonnet', '--effort', 'medium'];
-      if (clientsDir && fs.existsSync(clientsDir)) args.push('--add-dir', clientsDir);
-      if (skillsDir && fs.existsSync(skillsDir)) args.push('--add-dir', skillsDir);
+      args = messageCommandArgs({
+        provider: 'anthropic',
+        access: messageAccess(config),
+        clientsDir,
+        skillsDir,
+        dirExists: fs.existsSync,
+      });
     }
 
     const child = spawn(bin, args, {
@@ -1085,6 +1176,9 @@ function runHelperMessageTask(m, env) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    child.stdout.on('data', () => {});
+    let msgErrTail = '';
+    child.stderr.on('data', (d) => { msgErrTail = (msgErrTail + d.toString()).slice(-2000); });
     if (child.pid) {
       try {
         fs.mkdirSync(path.dirname(MSG_STATE_FILE), { recursive: true, mode: 0o700 });
@@ -1101,9 +1195,12 @@ function runHelperMessageTask(m, env) {
       clearTimeout(timer);
       resolve(false);
     });
-    child.on('exit', (code) => {
+    child.on('close', (code) => {
       clearTimeout(timer);
       killProcGroup(child.pid, 'SIGKILL');
+      if (code !== 0 && msgErrTail) {
+        console.error(\`[worker:\${config.agentId}] message task \${m.msg_id} ended with \${code}: \${msgErrTail.slice(-300)}\`);
+      }
       resolve(code === 0);
     });
     child.stdin.on('error', () => {});
@@ -1124,11 +1221,12 @@ async function startHelperMessagePump() {
       await recoverInflightHelperMessage(cliPath, env);
       recovered = true;
     }
-    if (activeProcs.size > 0 || msgPumpBusy) {
+    const releaseSlot = execSlot.tryAcquire('message');
+    if (!releaseSlot) {
       await sleepMs(2000);
       continue;
     }
-    const r = await runHelperCliAsync(cliPath, ['msg', 'take', '--wait', '30'], env, 45_000);
+    const r = await runHelperCliAsync(cliPath, ['msg', 'take', '--wait', '3'], env, 15_000);
     if (r && r.message && MSG_ID_RE.test(String(r.message.msg_id || ''))) {
       msgPumpBusy = true;
       try {
@@ -1143,8 +1241,10 @@ async function startHelperMessagePump() {
       } finally {
         try { fs.rmSync(MSG_STATE_FILE, { force: true }); } catch {}
         msgPumpBusy = false;
+        releaseSlot();
       }
     } else {
+      releaseSlot();
       await sleepMs(r && r.error ? 5000 : 500);
     }
   }
