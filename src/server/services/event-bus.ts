@@ -5,6 +5,7 @@ export type StudioEvent =
   | { type: 'project.updated'; projectId: string }
   | { type: 'stage.log'; projectId: string; stageId: string; chunk: string }
   | { type: 'agent.updated'; agentId: string }
+  | { type: 'computer.updated'; computerId?: string }
   | { type: 'item.updated'; itemId: string }
   | {
       type: 'turn.event';

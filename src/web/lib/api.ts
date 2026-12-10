@@ -6,6 +6,8 @@ import type {
   CliProviderStatus,
   HaceReviewRecord,
   HaceStatusInfo,
+  HelperComputerView,
+  HelperUsageSummary,
   IntegrationKey,
   NeedsYouItem,
   OutboundWebhook,
@@ -365,4 +367,47 @@ export const api = {
       `/api/providers/${id}/test`,
       { method: 'POST' }
     ),
+
+  // Agent Computer Helpers (HelperHub)
+  getComputers: () =>
+    req<{
+      computers: HelperComputerView[];
+      usage_summary: HelperUsageSummary | null;
+      status: {
+        ready: boolean;
+        ws_url: string;
+        authority_keys_count: number;
+        computer_count: number;
+        online_count: number;
+      };
+    }>('/api/computers'),
+
+  getComputer: (id: string) =>
+    req<{ computer: HelperComputerView & { audit: Array<Record<string, unknown>> } }>(
+      `/api/computers/${id}`
+    ),
+
+  createComputerEnrollmentCode: () =>
+    req<{ code: string; expires_at: string; ws_url: string }>(
+      '/api/computers/enrollment-codes',
+      { method: 'POST' }
+    ),
+
+  approveComputer: (id: string, fingerprint: string) =>
+    req<Record<string, unknown>>(`/api/computers/${id}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ fingerprint }),
+    }),
+
+  approveComputerAgent: (id: string, agentId: string, fingerprint: string) =>
+    req<Record<string, unknown>>(`/api/computers/${id}/agents/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ agent_id: agentId, fingerprint }),
+    }),
+
+  turnOffComputerSwitches: (id: string, switches: string[]) =>
+    req<{ switches: string[]; delivered: boolean }>(`/api/computers/${id}/switches/off`, {
+      method: 'POST',
+      body: JSON.stringify({ switches }),
+    }),
 };

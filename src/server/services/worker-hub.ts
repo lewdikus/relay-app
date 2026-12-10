@@ -3,7 +3,12 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { getAgent, getSettings, listAgents, nowIso, updateAgent } from '../db/index.js';
 import { eventBus } from './event-bus.js';
-import type { ItemOptionInput, StageArtifact } from '../../shared/types.js';
+import type {
+  AgentRecord,
+  ItemOptionInput,
+  StageArtifact,
+  StageUsageMetrics,
+} from '../../shared/types.js';
 
 export interface WorkerDispatchPayload {
   taskId: string;
@@ -13,6 +18,7 @@ export interface WorkerDispatchPayload {
   stageId?: string | null;
   prompt: string;
   context: Record<string, unknown>;
+  providerHint?: 'anthropic' | 'gemini' | 'openai' | null;
   modelHint?: string | null;
 }
 
@@ -31,6 +37,8 @@ export interface TaskCallbacks {
     artifacts: StageArtifact[];
     rawOutput?: string;
     files?: WorkerUploadedFile[];
+    usage?: StageUsageMetrics | null;
+    reviewEvidence?: string;
   }) => void;
   onError: (error: string) => void;
   onAsk?: (ask: {
@@ -173,6 +181,15 @@ class WorkerHub {
         if (msg.runnerMode === 'cli' || msg.runnerMode === 'api' || msg.runnerMode === 'simulated') {
           patch.runner_mode = msg.runnerMode;
         }
+        if (Array.isArray(msg.installedProviders)) {
+          const valid = msg.installedProviders
+            .map((p) => String(p).toLowerCase())
+            .filter(
+              (p): p is 'anthropic' | 'gemini' | 'openai' =>
+                p === 'anthropic' || p === 'gemini' || p === 'openai'
+            );
+          patch.installed_providers = Array.from(new Set(valid));
+        }
 
         const updated = updateAgent(agentId, patch);
         ws.send(JSON.stringify({ type: 'registered', agent: updated }));
@@ -181,7 +198,18 @@ class WorkerHub {
       }
 
       if (type === 'heartbeat' && boundAgentId) {
-        updateAgent(boundAgentId, { last_seen_at: nowIso() });
+        const cur = getAgent(boundAgentId);
+        const hasActive = Array.from(this.activeTasks.values()).some(
+          (t) => t.agentId === boundAgentId
+        );
+        const patch: Partial<AgentRecord> = { last_seen_at: nowIso() };
+        if (cur && cur.status === 'offline') {
+          patch.status = hasActive ? 'busy' : 'online';
+        }
+        updateAgent(boundAgentId, patch);
+        if (patch.status) {
+          eventBus.publish({ type: 'agent.updated', agentId: boundAgentId });
+        }
         return;
       }
 
@@ -233,6 +261,14 @@ class WorkerHub {
             artifacts: Array.isArray(msg.artifacts) ? (msg.artifacts as StageArtifact[]) : [],
             rawOutput: typeof msg.rawOutput === 'string' ? msg.rawOutput : undefined,
             files: Array.isArray(msg.files) ? (msg.files as WorkerUploadedFile[]) : [],
+            usage:
+              msg.usage && typeof msg.usage === 'object'
+                ? (msg.usage as StageUsageMetrics)
+                : null,
+            reviewEvidence:
+              typeof msg.reviewEvidence === 'string' && msg.reviewEvidence.trim()
+                ? msg.reviewEvidence
+                : undefined,
           });
         }
         return;
@@ -305,6 +341,7 @@ class WorkerHub {
           stageId: payload.stageId,
           prompt: payload.prompt,
           context: payload.context,
+          providerHint: payload.providerHint || null,
           modelHint: payload.modelHint || agent.model,
           workingDir: agent.working_dir,
           sharedRepoDir: agent.shared_repo_dir,

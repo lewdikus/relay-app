@@ -112,8 +112,8 @@ export function detectCliProviders(
     },
     {
       id: 'gemini',
-      label: 'Gemini',
-      cli_name: 'gemini',
+      label: 'Gemini (agy)',
+      cli_name: 'agy',
       configured: settings.gemini_cli_path || '',
     },
     {
@@ -125,12 +125,20 @@ export function detectCliProviders(
   ];
 
   const list: CliProviderStatus[] = defs.map((d) => {
-    const resolved = resolveBinaryPath(d.configured, d.cli_name);
+    let resolved = resolveBinaryPath(d.configured, d.cli_name);
+    let cliName = d.cli_name;
+    if (!resolved && d.id === 'gemini') {
+      const legacy = resolveBinaryPath('', 'gemini');
+      if (legacy) {
+        resolved = legacy;
+        cliName = 'gemini';
+      }
+    }
     return {
       id: d.id,
       label: d.label,
-      cli_name: d.cli_name,
-      command: resolved || d.configured || d.cli_name,
+      cli_name: cliName,
+      command: resolved || d.configured || cliName,
       installed: Boolean(resolved),
       version: resolved ? readBinaryVersion(resolved) : null,
     };
@@ -175,7 +183,7 @@ export function pickIndependentReviewerProvider(
     },
     {
       provider: 'gemini',
-      model: reviewRule?.provider === 'gemini' ? reviewRule.model : 'gemini-2.5-pro',
+      model: reviewRule?.provider === 'gemini' ? reviewRule.model : 'gemini-4-neon-medium',
       enabled: Boolean(byId.get('gemini')?.installed || settings.gemini_api_key),
     },
     {
@@ -251,10 +259,10 @@ async function callClaudeCli(
       reject(new Error('Claude CLI timed out'));
     }, 180_000);
 
-    child.stdout.on('data', (d) => {
+    child.stdout?.on('data', (d) => {
       stdout += d.toString();
     });
-    child.stderr.on('data', (d) => {
+    child.stderr?.on('data', (d) => {
       stderr += d.toString();
     });
     child.on('error', (err) => {
@@ -323,10 +331,10 @@ async function callCodexCli(
       reject(new Error('Codex CLI timed out'));
     }, 180_000);
 
-    child.stdout.on('data', (d) => {
+    child.stdout?.on('data', (d) => {
       stdout += d.toString();
     });
-    child.stderr.on('data', (d) => {
+    child.stderr?.on('data', (d) => {
       stderr += d.toString();
     });
     child.on('error', (err) => {
@@ -368,19 +376,43 @@ async function callCodexCli(
 async function callGeminiCli(
   binPath: string,
   model: string,
+  effort: EffortLevel | undefined,
   system: string,
   prompt: string
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    const args: string[] = [];
+    const combined = system.trim()
+      ? `System instructions:\n${system.trim()}\n\nUser request:\n${prompt}`
+      : prompt;
+    const isAgy = binPath === 'agy' || binPath.endsWith('/agy');
     const cleanModel = (model || '').trim();
-    if (cleanModel && cleanModel !== 'default') {
-      args.push('-m', cleanModel);
+    const args: string[] = [];
+
+    if (isAgy) {
+      args.push('--dangerously-skip-permissions');
+      if (
+        cleanModel &&
+        cleanModel !== 'default' &&
+        !cleanModel.startsWith('gemini-2.5-') &&
+        !cleanModel.includes('claude') &&
+        !cleanModel.includes('gpt')
+      ) {
+        args.push('--model', cleanModel);
+      }
+      if (effort) {
+        args.push('--effort', normalizeEffort(effort));
+      }
+      args.push('--print', combined);
+    } else {
+      args.push('--yolo');
+      if (cleanModel && cleanModel !== 'default') {
+        args.push('-m', cleanModel);
+      }
+      args.push('-p', '');
     }
-    args.push('-p', '');
 
     const child = spawn(binPath, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: [isAgy ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       env: buildAugmentedEnv(),
     });
 
@@ -388,13 +420,13 @@ async function callGeminiCli(
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
-      reject(new Error('Gemini CLI timed out'));
+      reject(new Error(`${isAgy ? 'agy' : 'Gemini'} CLI timed out`));
     }, 180_000);
 
-    child.stdout.on('data', (d) => {
+    child.stdout?.on('data', (d) => {
       stdout += d.toString();
     });
-    child.stderr.on('data', (d) => {
+    child.stderr?.on('data', (d) => {
       stderr += d.toString();
     });
     child.on('error', (err) => {
@@ -406,15 +438,14 @@ async function callGeminiCli(
       if (code === 0 && stdout.trim()) {
         resolve(stdout.trim());
       } else {
-        reject(new Error(stderr.trim() || stdout.trim() || `gemini CLI exited with code ${code}`));
+        reject(new Error(stderr.trim() || stdout.trim() || `${isAgy ? 'agy' : 'gemini'} CLI exited with code ${code}`));
       }
     });
 
-    const combined = system.trim()
-      ? `System instructions:\n${system.trim()}\n\nUser request:\n${prompt}`
-      : prompt;
-    child.stdin.write(combined);
-    child.stdin.end();
+    if (!isAgy && child.stdin) {
+      child.stdin.write(combined);
+      child.stdin.end();
+    }
   });
 }
 
@@ -429,7 +460,7 @@ export async function testCliProvider(
       provider: prov || {
         id: providerId,
         label: providerId,
-        cli_name: providerId === 'openai' ? 'codex' : providerId === 'gemini' ? 'gemini' : 'claude',
+        cli_name: providerId === 'openai' ? 'codex' : providerId === 'gemini' ? 'agy' : 'claude',
         command: '',
         installed: false,
         version: null,
@@ -444,7 +475,7 @@ export async function testCliProvider(
     } else if (providerId === 'openai') {
       reply = await callCodexCli(prov.command, 'default', 'low', 'Reply with exactly: OK', 'Reply with OK');
     } else {
-      reply = await callGeminiCli(prov.command, 'default', 'Reply with exactly: OK', 'Reply with OK');
+      reply = await callGeminiCli(prov.command, 'default', 'low', 'Reply with exactly: OK', 'Reply with OK');
     }
     return { ok: true, provider: prov, reply: reply.slice(0, 120) };
   } catch (err) {
@@ -492,7 +523,7 @@ export async function generateCompletion(req: LLMRequest): Promise<LLMResult | n
         return { text, provider: 'openai', model: attempt.m || 'default', simulated: false };
       }
       if (attempt.p === 'gemini') {
-        const text = await callGeminiCli(cli.command, attempt.m, system, req.prompt);
+        const text = await callGeminiCli(cli.command, attempt.m, effort, system, req.prompt);
         return { text, provider: 'gemini', model: attempt.m || 'default', simulated: false };
       }
     } catch (err) {

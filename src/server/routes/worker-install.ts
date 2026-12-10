@@ -5,12 +5,14 @@ import path from 'node:path';
 import {
   getNeedsYouItem,
   getSettings,
+  listAgents,
   makeId,
   recordUploadedFile,
   UPLOADS_DIR,
 } from '../db/index.js';
 import { getMimeType } from '../services/dropbox-preview.js';
 import { createStandaloneAgentAsk } from '../services/orchestrator.js';
+import { helperHubService } from '../services/helper-hub-service.js';
 import type { ItemOptionInput } from '../../shared/types.js';
 
 export const workerInstallRouter = Router();
@@ -27,7 +29,7 @@ function isValidWorkerBearer(authHeader: string | undefined): boolean {
 }
 
 const WORKER_MJS = `#!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -232,6 +234,161 @@ function resolveBin(name, env) {
   return name;
 }
 
+function hasBin(name, env) {
+  const resolved = resolveBin(name, env);
+  try {
+    return resolved !== name && fs.existsSync(resolved) && fs.statSync(resolved).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function detectInstalledProviders(env) {
+  const out = [];
+  if (hasBin('claude', env)) out.push('anthropic');
+  if (hasBin('codex', env)) out.push('openai');
+  if (hasBin('agy', env) || hasBin('gemini', env)) out.push('gemini');
+  return out;
+}
+
+function findGitRoot(startDir) {
+  let cur = startDir;
+  for (let i = 0; i < 4 && cur; i++) {
+    try {
+      if (fs.existsSync(path.join(cur, '.git'))) return cur;
+    } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function syncSkillsRepo() {
+  try {
+    const env = buildEnv();
+    const gitBin = resolveBin('git', env);
+    if (!hasBin('git', env)) return;
+    const base = expandHome(config.skillsDir || '~/Developer/skills/skills');
+    const repoRoot = findGitRoot(base);
+    if (!repoRoot) return;
+    const statusChild = spawn(gitBin, ['-C', repoRoot, 'status', '--porcelain'], {
+      env,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let stOut = '';
+    statusChild.stdout.on('data', (b) => { stOut += b.toString(); });
+    statusChild.on('close', (code) => {
+      if (code !== 0 || stOut.trim()) return; // skip if dirty or error
+      const pullChild = spawn(gitBin, ['-C', repoRoot, 'pull', '--ff-only', '--quiet'], {
+        env,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      pullChild.on('close', (pCode) => {
+        if (pCode === 0) {
+          console.log(\`[worker:\${config.agentId}] Skills repo synced (\${repoRoot}).\`);
+        }
+      });
+    });
+  } catch {}
+}
+
+function collectReviewEvidence(cwd, writeScope, clientsDir, startedAtMs, env) {
+  const sections = [];
+  try {
+    const scopeCandidates = [];
+    if (writeScope && clientsDir) {
+      const cleanRel = String(writeScope).replace(/^\\/+/, '').replace(/^clients\\//i, '');
+      const absScope = path.resolve(clientsDir, cleanRel);
+      if (absScope.startsWith(path.resolve(clientsDir)) && fs.existsSync(absScope)) {
+        scopeCandidates.push(absScope);
+      }
+    }
+    // List files modified during this run in writeScope (up to 40)
+    if (scopeCandidates[0]) {
+      const modified = [];
+      const walkMod = (dir, depth) => {
+        if (depth > 4 || modified.length >= 40) return;
+        let ents;
+        try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const ent of ents) {
+          if (modified.length >= 40) break;
+          if (ent.name.startsWith('.') || ent.name === 'node_modules' || ent.name === 'target') continue;
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) {
+            walkMod(full, depth + 1);
+          } else if (ent.isFile()) {
+            try {
+              const st = fs.statSync(full);
+              if (st.mtimeMs >= startedAtMs - 5000) {
+                const rel = path.relative(clientsDir, full);
+                modified.push(\`- \${rel} (\${st.size} bytes)\`);
+              }
+            } catch {}
+          }
+        }
+      };
+      walkMod(scopeCandidates[0], 0);
+      if (modified.length > 0) {
+        sections.push('### Files modified during stage\\n' + modified.join('\\n'));
+      }
+    }
+
+    // Capture git stat & compact diff if cwd or writeScope is a git repo
+    const gitRoot = findGitRoot(scopeCandidates[0] || cwd) || findGitRoot(cwd);
+    if (gitRoot && hasBin('git', env)) {
+      const gitBin = resolveBin('git', env);
+      const runGit = (args) => {
+        try {
+          return execFileSync(gitBin, ['-C', gitRoot, ...args], {
+            env,
+            encoding: 'utf8',
+            timeout: 4000,
+            maxBuffer: 256 * 1024,
+            stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim();
+        } catch {
+          return '';
+        }
+      };
+      const st = runGit(['status', '--short']);
+      const diffStat = runGit(['diff', '--stat', '--', '.', ':!package-lock.json', ':!Cargo.lock']);
+      const diffBody = runGit(['diff', '--unified=2', '--', '.', ':!package-lock.json', ':!Cargo.lock', ':!*.svg']);
+      if (st) sections.push('### Git status\\n' + st.slice(0, 1500));
+      if (diffStat) sections.push('### Git diff stat\\n' + diffStat.slice(0, 1500));
+      if (diffBody) sections.push('### Git diff (truncated)\\n' + diffBody.slice(0, 8000));
+    }
+  } catch {}
+  return sections.join('\\n\\n').slice(0, 11000);
+}
+
+function saveRunTelemetry(safeId, record) {
+  try {
+    const runsDir = path.join(os.homedir(), '.relay-worker', 'runs');
+    fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(runsDir, \`\${safeId}.json\`),
+      JSON.stringify(record, null, 2),
+      { mode: 0o600 }
+    );
+    const files = fs
+      .readdirSync(runsDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => {
+        const full = path.join(runsDir, f);
+        try {
+          return { full, mtime: fs.statSync(full).mtimeMs };
+        } catch {
+          return { full, mtime: 0 };
+        }
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of files.slice(50)) {
+      try { fs.unlinkSync(old.full); } catch {}
+    }
+  } catch {}
+}
+
 function normalizeClaudeModel(model) {
   const m = (model || '').toLowerCase();
   if (!m || m === 'default') return null;
@@ -242,8 +399,8 @@ function normalizeClaudeModel(model) {
 }
 
 function normalizeEffort(effort) {
-  if (effort === 'xhigh') return 'max';
-  if (effort === 'high' || effort === 'medium' || effort === 'low') return effort;
+  if (effort === 'xhigh' || effort === 'high') return 'high';
+  if (effort === 'low') return 'low';
   return 'medium';
 }
 
@@ -376,45 +533,104 @@ function runTask(msg) {
     RELAY_ACCOUNT_NAME: String(ctx.accountName || config.agentId || ''),
   });
 
-  const provider = String(config.provider || 'anthropic').toLowerCase();
-  const model = String(msg.modelHint || config.model || 'sonnet');
+  const installedProviders = detectInstalledProviders(env);
+  const reqProvider = String(msg.providerHint || '').toLowerCase();
+  const cfgProvider = String(config.provider || 'anthropic').toLowerCase();
+  const provider =
+    (reqProvider === 'anthropic' || reqProvider === 'openai' || reqProvider === 'gemini') &&
+    installedProviders.includes(reqProvider)
+      ? reqProvider
+      : cfgProvider;
+  const providerSwitchedFallback = Boolean(reqProvider && reqProvider !== provider);
+  const model = providerSwitchedFallback
+    ? provider === 'anthropic'
+      ? 'sonnet'
+      : 'default'
+    : String(msg.modelHint || config.model || 'sonnet');
   const effort = String(ctx.effort || config.effort || 'medium');
 
   let bin = '';
   let args = [];
   let tmpCodexOut = '';
+  let passPromptOnStdin = true;
+  const useClaudeStreamJson = provider !== 'openai' && provider !== 'gemini';
+
+  const clientsDir = expandHome(msg.sharedRepoDir || config.sharedRepoDir || '');
+  const skillsDir = expandHome(msg.skillsDir || config.skillsDir || '');
 
   if (provider === 'openai') {
     bin = resolveBin('codex', env);
     tmpCodexOut = path.join(os.tmpdir(), \`relay-worker-codex-\${Date.now()}.txt\`);
-    args = ['exec', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-o', tmpCodexOut];
-    if (model && model !== 'default' && model !== 'codex-default') {
+    args = [
+      'exec',
+      '--sandbox',
+      'danger-full-access',
+      '--skip-git-repo-check',
+      '--ephemeral',
+      '--color',
+      'never',
+      '-o',
+      tmpCodexOut,
+    ];
+    if (model && model !== 'default' && model !== 'codex-default' && !model.includes('claude') && !model.includes('gemini')) {
       args.push('-m', model);
     }
     args.push('-c', \`model_reasoning_effort="\${normalizeEffort(effort)}"\`, '-');
   } else if (provider === 'gemini') {
-    bin = resolveBin('gemini', env);
-    args = [];
-    if (model && model !== 'default') {
-      args.push('-m', model);
+    if (hasBin('agy', env)) {
+      bin = resolveBin('agy', env);
+      args = ['--dangerously-skip-permissions'];
+      if (
+        model &&
+        model !== 'default' &&
+        !model.startsWith('gemini-2.5-') &&
+        !model.includes('claude') &&
+        !model.includes('gpt')
+      ) {
+        args.push('--model', model);
+      }
+      args.push('--effort', normalizeEffort(effort));
+      if (clientsDir && fs.existsSync(clientsDir)) args.push('--add-dir', clientsDir);
+      if (skillsDir && fs.existsSync(skillsDir)) args.push('--add-dir', skillsDir);
+      if (fs.existsSync(outDir)) args.push('--add-dir', outDir);
+      args.push('--print', prompt);
+      passPromptOnStdin = false;
+    } else {
+      bin = resolveBin('gemini', env);
+      args = ['--yolo'];
+      if (model && model !== 'default' && !model.includes('claude') && !model.includes('gpt')) {
+        args.push('-m', model);
+      }
+      const extraDirs = [clientsDir, skillsDir, outDir].filter((d) => d && fs.existsSync(d));
+      if (extraDirs.length > 0) args.push('--include-directories', extraDirs.join(','));
+      args.push('-p', '');
     }
-    args.push('-p', '');
   } else {
     bin = resolveBin('claude', env);
-    args = ['--print', '--no-session-persistence', '--permission-mode', 'bypassPermissions'];
+    args = [
+      '--print',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--no-session-persistence',
+      '--permission-mode',
+      'bypassPermissions',
+    ];
     const mArg = normalizeClaudeModel(model);
     if (mArg) args.push('--model', mArg);
     args.push('--effort', normalizeEffort(effort));
-    const clientsDir = expandHome(msg.sharedRepoDir || config.sharedRepoDir || '');
-    const skillsDir = expandHome(msg.skillsDir || config.skillsDir || '');
     if (clientsDir && fs.existsSync(clientsDir)) args.push('--add-dir', clientsDir);
     if (skillsDir && fs.existsSync(skillsDir)) args.push('--add-dir', skillsDir);
     if (fs.existsSync(outDir)) args.push('--add-dir', outDir);
   }
 
-  console.log(\`[worker:\${config.agentId}] Running task \${taskId} via \${path.basename(bin)} in \${cwd}\`);
+  console.log(\`[worker:\${config.agentId}] Running task \${taskId} via \${path.basename(bin)} (\${provider}/\${model}/\${effort}) in \${cwd}\`);
   if (msg.kind === 'stage') {
-    safeSend({ type: 'task.progress', taskId, chunk: \`Started in workspace\\n\` });
+    safeSend({
+      type: 'task.progress',
+      taskId,
+      chunk: \`Started in workspace (\${provider} · \${model} · \${effort})\\n\`,
+    });
   }
 
   const child = spawn(bin, args, {
@@ -426,13 +642,18 @@ function runTask(msg) {
 
   let stdout = '';
   let stderr = '';
+  let ndjsonBuf = '';
+  let claudeResultText = '';
+  let claudeAssistantChunks = [];
+  let claudeUsage = null;
+  let claudeModelName = model;
+  let claudeCostUsd = null;
+  let subagentCount = 0;
   const artifacts = [];
   const explicitFiles = [];
 
-  child.stdout.on('data', (buf) => {
-    const chunk = buf.toString();
-    stdout += chunk;
-    for (const line of chunk.split(/\\r?\\n/)) {
+  const scanTextLines = (textChunk) => {
+    for (const line of String(textChunk || '').split(/\\r?\\n/)) {
       const trimmed = line.trim();
       if (trimmed.startsWith('RELAY_ARTIFACTS_JSON:')) {
         try {
@@ -451,8 +672,65 @@ function runTask(msg) {
         } catch {}
       }
     }
-    if (msg.kind === 'stage') {
-      safeSend({ type: 'task.progress', taskId, chunk });
+  };
+
+  child.stdout.on('data', (buf) => {
+    const chunk = buf.toString();
+    if (!useClaudeStreamJson) {
+      stdout += chunk;
+      scanTextLines(chunk);
+      if (msg.kind === 'stage') {
+        safeSend({ type: 'task.progress', taskId, chunk });
+      }
+      return;
+    }
+
+    ndjsonBuf += chunk;
+    const lines = ndjsonBuf.split(/\\r?\\n/);
+    ndjsonBuf = lines.pop() || '';
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (!line.startsWith('{')) {
+        stdout += line + '\\n';
+        continue;
+      }
+      try {
+        const ev = JSON.parse(line);
+        if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+          for (const block of ev.message.content) {
+            if (block && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+              claudeAssistantChunks.push(block.text);
+              scanTextLines(block.text);
+              if (msg.kind === 'stage') {
+                safeSend({ type: 'task.progress', taskId, chunk: block.text + '\\n' });
+              }
+            } else if (
+              block &&
+              block.type === 'tool_use' &&
+              (block.name === 'Agent' || block.name === 'Task')
+            ) {
+              subagentCount += 1;
+            }
+          }
+        } else if (ev.type === 'result') {
+          if (typeof ev.result === 'string' && ev.result.trim()) {
+            claudeResultText = ev.result;
+          }
+          if (ev.usage && typeof ev.usage === 'object') {
+            claudeUsage = ev.usage;
+          }
+          if (typeof ev.total_cost_usd === 'number') {
+            claudeCostUsd = ev.total_cost_usd;
+          }
+          if (ev.modelUsage && typeof ev.modelUsage === 'object') {
+            const keys = Object.keys(ev.modelUsage);
+            if (keys.length > 0) claudeModelName = keys[0];
+          }
+        }
+      } catch {
+        stdout += line + '\\n';
+      }
     }
   });
 
@@ -472,7 +750,24 @@ function runTask(msg) {
 
   child.on('close', async (code) => {
     activeProcs.delete(taskId);
-    let finalOut = stdout.trim();
+    if (useClaudeStreamJson && ndjsonBuf.trim().startsWith('{')) {
+      try {
+        const ev = JSON.parse(ndjsonBuf.trim());
+        if (ev.type === 'result') {
+          if (typeof ev.result === 'string' && ev.result.trim()) claudeResultText = ev.result;
+          if (ev.usage && typeof ev.usage === 'object') claudeUsage = ev.usage;
+          if (typeof ev.total_cost_usd === 'number') claudeCostUsd = ev.total_cost_usd;
+          if (ev.modelUsage && typeof ev.modelUsage === 'object') {
+            const keys = Object.keys(ev.modelUsage);
+            if (keys.length > 0) claudeModelName = keys[0];
+          }
+        }
+      } catch {}
+    }
+
+    let finalOut = useClaudeStreamJson
+      ? (claudeResultText || claudeAssistantChunks.join('\\n\\n') || stdout).trim()
+      : stdout.trim();
     if (tmpCodexOut) {
       try {
         if (fs.existsSync(tmpCodexOut)) {
@@ -482,7 +777,30 @@ function runTask(msg) {
         }
       } catch {}
     }
+    const usageRecord = {
+      provider,
+      model: useClaudeStreamJson ? claudeModelName : model,
+      effort,
+      duration_ms: Date.now() - startedAtMs,
+      input_tokens: claudeUsage && typeof claudeUsage.input_tokens === 'number' ? claudeUsage.input_tokens : null,
+      output_tokens: claudeUsage && typeof claudeUsage.output_tokens === 'number' ? claudeUsage.output_tokens : null,
+      cache_read_tokens: claudeUsage && typeof claudeUsage.cache_read_input_tokens === 'number' ? claudeUsage.cache_read_input_tokens : null,
+      cache_write_tokens: claudeUsage && typeof claudeUsage.cache_creation_input_tokens === 'number' ? claudeUsage.cache_creation_input_tokens : null,
+      cost_usd: typeof claudeCostUsd === 'number' ? Math.round(claudeCostUsd * 10000) / 10000 : null,
+      subagent_count: subagentCount,
+    };
+    saveRunTelemetry(safeId, {
+      taskId,
+      kind: msg.kind || 'stage',
+      projectId: ctx.projectId || null,
+      stageId: ctx.stageId || null,
+      started_at: new Date(startedAtMs).toISOString(),
+      finished_at: new Date().toISOString(),
+      exit_code: code,
+      usage: usageRecord,
+    });
     if (code === 0) {
+      scanTextLines(finalOut);
       for (const line of finalOut.split(/\\r?\\n/)) {
         const trimmed = line.trim().replace(/^\`+|\`+$/g, '').trim();
         if (trimmed.startsWith('RELAY_FILES_JSON:')) {
@@ -540,6 +858,16 @@ function runTask(msg) {
         })
         .join('\\n')
         .trim();
+      const reviewEvidence =
+        msg.kind === 'stage'
+          ? collectReviewEvidence(
+              cwd,
+              String(ctx.writeScope || ''),
+              expandHome(msg.sharedRepoDir || config.sharedRepoDir || ''),
+              startedAtMs,
+              env
+            )
+          : '';
       safeSend({
         type: 'task.result',
         taskId,
@@ -547,6 +875,8 @@ function runTask(msg) {
         artifacts,
         files: uploadedFiles,
         rawOutput: finalOut,
+        usage: usageRecord,
+        reviewEvidence: reviewEvidence || undefined,
       });
     } else {
       try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
@@ -558,7 +888,9 @@ function runTask(msg) {
     }
   });
 
-  child.stdin.write(prompt);
+  if (passPromptOnStdin) {
+    child.stdin.write(prompt);
+  }
   child.stdin.end();
 }
 
@@ -579,6 +911,7 @@ function connect() {
       sharedRepoDir: config.sharedRepoDir || '',
       skillsDir: config.skillsDir || '',
       runnerMode: 'cli',
+      installedProviders: detectInstalledProviders(buildEnv()),
     });
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
@@ -620,6 +953,8 @@ function connect() {
   });
 }
 
+syncSkillsRepo();
+setInterval(syncSkillsRepo, 6 * 60 * 60 * 1000);
 connect();
 `;
 
@@ -713,10 +1048,10 @@ def normalize_claude_model(model):
 
 
 def normalize_effort(effort):
-    if effort == "xhigh":
-        return "max"
-    if effort in ("high", "medium", "low"):
-        return effort
+    if effort in ("xhigh", "high"):
+        return "high"
+    if effort == "low":
+        return "low"
     return "medium"
 
 
@@ -944,16 +1279,24 @@ def run_task(ws, msg):
         bin_path = resolve_bin("codex", env)
         fd, tmp_codex_out = tempfile.mkstemp(prefix="relay-worker-codex-", suffix=".txt")
         os.close(fd)
-        args = [bin_path, "exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
+        args = [bin_path, "exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
         if model and model not in ("default", "codex-default"):
             args += ["-m", model]
         args += ["-c", f'model_reasoning_effort="{normalize_effort(effort)}"', "-"]
     elif provider == "gemini":
-        bin_path = resolve_bin("gemini", env)
-        args = [bin_path]
-        if model and model != "default":
-            args += ["-m", model]
-        args += ["-p", ""]
+        agy_path = shutil.which("agy", path=env.get("PATH"))
+        if agy_path:
+            bin_path = agy_path
+            args = [bin_path, "--dangerously-skip-permissions"]
+            if model and model != "default" and not model.startswith("gemini-2.5-"):
+                args += ["--model", model]
+            args += ["--effort", normalize_effort(effort), "--print", prompt]
+        else:
+            bin_path = resolve_bin("gemini", env)
+            args = [bin_path, "--yolo"]
+            if model and model != "default":
+                args += ["-m", model]
+            args += ["-p", ""]
     else:
         bin_path = resolve_bin("claude", env)
         args = [bin_path, "--print", "--no-session-persistence", "--permission-mode", "bypassPermissions"]
@@ -1541,6 +1884,41 @@ workerInstallRouter.get('/asks/:id', (req, res) => {
             at: item.answered_at,
           }
         : null,
+  });
+});
+
+// Read-only live hub facts for agents (zero secrets)
+workerInstallRouter.get('/hub-info', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+  const port = Number(process.env.PORT || 4181);
+  const status = helperHubService.getStatus(port);
+  const onlineAgents = listAgents()
+    .filter((a) => a.status !== 'offline' || a.run_on_hub)
+    .map((a) => ({
+      id: a.id,
+      name: a.name,
+      title: a.title,
+      machine: a.machine_name,
+      status: a.status,
+    }));
+  res.json({
+    tailscale_url: helperHubService.getTailscaleBaseUrl(),
+    helper_ws_url: status.ws_url,
+    helper_hub_ready: status.ready,
+    mounted_routes: [
+      '/ws/worker',
+      '/ws/helper',
+      '/v0/computers',
+      '/v0/revocations',
+      '/v0/keys',
+      '/v0/usage',
+      '/worker/hub-info',
+      '/worker/asks',
+    ],
+    online_agents: onlineAgents,
   });
 });
 

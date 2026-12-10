@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   appendChatTurnEvent,
   appendStageLog,
+  attachHaceReviewToItem,
   createChatTurn,
   createNeedsYouItem,
   createProjectRecord,
@@ -41,6 +42,7 @@ import {
   withdrawWaitingItemsForStage,
 } from '../db/index.js';
 import type {
+  AgentRecord,
   ChatTurn,
   ItemOption,
   ItemOptionInput,
@@ -51,6 +53,7 @@ import type {
   ProjectWithStages,
   StageArtifact,
   StageRecord,
+  StageUsageMetrics,
   YuehStageSummary,
 } from '../../shared/types.js';
 import {
@@ -61,6 +64,8 @@ import {
 import { eventBus } from './event-bus.js';
 import { dispatchWebhookEvent } from './webhooks.js';
 import { workerHub, type WorkerUploadedFile } from './worker-hub.js';
+import { helperHubService } from './helper-hub-service.js';
+import { ensureClientAndProjectWorkspace } from './clients-sync.js';
 import {
   ensureDownloadedIfNeeded,
   extractStageArtifactsFromSummary,
@@ -72,11 +77,112 @@ import {
   cancelHaceReview,
   fetchHaceReviewStatus,
   formatHaceChangesFeedback,
+  hasVisualHaceDeliverables,
   isHaceConfigured,
   openHaceReviewForStage,
   type HaceMode,
 } from './hace.js';
 import type { HaceReviewRecord } from '../../shared/types.js';
+
+function pickStageRoute(params: {
+  role: string;
+  riskTier: 0 | 1 | 2;
+  title: string;
+  agent: AgentRecord | null;
+  teamOverrides?: string;
+}): {
+  provider: 'anthropic' | 'gemini' | 'openai';
+  model: string;
+  effort: StageRecord['effort'];
+} {
+  const role = (params.role || '').toLowerCase();
+  const title = (params.title || '').toLowerCase();
+  const overrides = (params.teamOverrides || '').toLowerCase();
+  const tier = params.riskTier;
+
+  const isStrategyOrTaste =
+    role === 'architect' ||
+    (tier === 2 && /(architecture|scope|strategy|brand|visual direction|creative|design system)/.test(title));
+  const isCopyOrRoutine =
+    role === 'writing_for_people' ||
+    role === 'mechanical' ||
+    tier === 0 ||
+    /(copy|wording|setup guide|docs|documentation|readme|messaging)/.test(title);
+  const isWebOrQa =
+    role === 'multimodal' ||
+    role === 'builder_broad_context' ||
+    role === 'test_qa' ||
+    /(website|landing page|frontend|ui|qa|integration test|smoke test)/.test(title);
+
+  // Studio default split:
+  // - Claude Opus: taste, strategy, Stage 1 architecture & planning
+  // - Claude Sonnet: copy, routine tasks, docs
+  // - Gemini: web/UI builds, broad-context dev, QA & summaries
+  // - Codex (OpenAI): hard backend/systems builds & unit tests
+  let preferred: { provider: 'anthropic' | 'gemini' | 'openai'; model: string; effort: StageRecord['effort'] };
+  if (isStrategyOrTaste) {
+    preferred = { provider: 'anthropic', model: 'opus', effort: 'high' };
+  } else if (isCopyOrRoutine) {
+    preferred = { provider: 'anthropic', model: 'sonnet', effort: tier === 0 ? 'low' : 'medium' };
+  } else if (isWebOrQa) {
+    preferred = {
+      provider: 'gemini',
+      model: 'gemini-4-neon-medium',
+      effort: 'medium',
+    };
+  } else {
+    preferred = {
+      provider: 'openai',
+      model: 'default',
+      effort: tier === 2 ? 'high' : 'medium',
+    };
+  }
+
+  // Respect explicit project Team Overrides
+  if (overrides.includes('no codex') && preferred.provider === 'openai') {
+    preferred = { provider: 'anthropic', model: tier === 2 ? 'opus' : 'sonnet', effort: preferred.effort };
+  }
+  if (overrides.includes('no gemini') && preferred.provider === 'gemini') {
+    preferred = { provider: 'anthropic', model: 'sonnet', effort: preferred.effort };
+  }
+  if (overrides.includes('all building on gemini') && !isStrategyOrTaste && !isCopyOrRoutine) {
+    preferred = { provider: 'gemini', model: 'gemini-4-neon-medium', effort: preferred.effort };
+  }
+
+  // Intersect with CLIs actually installed on the agent's Mac (when reported)
+  const installed = params.agent?.installed_providers || [];
+  if (installed.length > 0 && !installed.includes(preferred.provider)) {
+    const fallbackProvider =
+      (params.agent?.provider === 'anthropic' ||
+        params.agent?.provider === 'gemini' ||
+        params.agent?.provider === 'openai') &&
+      installed.includes(params.agent.provider)
+        ? params.agent.provider
+        : installed[0];
+
+    if (fallbackProvider === 'anthropic') {
+      return {
+        provider: 'anthropic',
+        model: isStrategyOrTaste ? 'opus' : 'sonnet',
+        effort: preferred.effort,
+      };
+    }
+    if (fallbackProvider === 'gemini') {
+      return {
+        provider: 'gemini',
+        model: tier === 0 ? 'gemini-4-carbon-low' : 'gemini-4-neon-medium',
+        effort: preferred.effort,
+      };
+    }
+    return {
+      provider: 'openai',
+      model: 'default',
+      effort: preferred.effort,
+    };
+  }
+
+  return preferred;
+}
 
 function stagesToYuehSummary(stages: StageRecord[]): YuehStageSummary[] {
   return stages.map((s) => ({
@@ -119,11 +225,29 @@ export async function intakeProject(input: {
 
   const settings = getSettings();
   const normalizedAssignees = normalizeAssignees(input.assignees);
-  const project = createProjectRecord({
+  let project = createProjectRecord({
     ...input,
     assignees: normalizedAssignees,
     auto_advance: input.auto_advance ?? settings.auto_advance_default,
   });
+
+  // Auto-scaffold new client folder from _Client-Template + project/ongoing folder + copy attachments into Dropbox Context/
+  if (project.client?.trim()) {
+    const ws = ensureClientAndProjectWorkspace({
+      client: project.client,
+      projectTitle: project.title,
+      projectId: project.id,
+      initiativeType: project.initiative_type === 'ongoing' ? 'ongoing' : 'project',
+      attachments: project.attachments,
+    });
+    if (ws.folderPath || ws.clientName !== project.client) {
+      project =
+        updateProject(project.id, {
+          client: ws.clientName,
+          ...(ws.folderPath ? { folder_path: ws.folderPath } : {}),
+        }) || project;
+    }
+  }
 
   logActivity(
     input.source || 'web',
@@ -231,8 +355,8 @@ Rules:
 4. Assign a risk_tier to the project and each stage:
    - 0 (trivial): internal tweaks, formatting, docs, non-security config.
    - 1 (normal): features, refactors, bug fixes, or ANY client-facing output.
-   - 2 (high-stakes): auth, payments, data loss, sandboxing, secrets, or anything public/irreversible. Tier 2 stages MUST set requires_approval: true.
-5. Set requires_approval: true on ANY stage (even Tier 0 or Tier 1) that asks Luke to confirm, choose, or approve a decision (such as platform, architecture, budget, scope, direction, or external spend) before downstream build stages run.
+   - 2 (high-stakes): auth, payments, data loss, sandboxing, secrets, or anything public/irreversible.
+5. Set requires_approval: true ONLY on real human checkpoints: Stage 1 / decision stages (architecture, scope, direction, concept picks), client-facing visual previews, and final pre-launch / deploy / spend / irreversible stages. Leave mid-project internal build stages as requires_approval: false so they auto-advance once tests and independent review pass.
 6. Assign a role and effort (low | medium | high | xhigh) per stage, keeping the lightest process that keeps risk acceptable.
 7. Write all stage titles in plain sentence case (e.g. "Brand identity and visual direction", "Build and launch the site"), never Title Case.
 8. Return ONLY valid JSON matching this exact schema (no markdown fences):
@@ -294,23 +418,51 @@ Available Agents: ${eligibleIds.join(', ')}${
     : project.risk_tier;
   const projectTier = (Math.max(minTier, plan.risk_tier ?? minTier) as 0 | 1 | 2);
 
-  // Attach model hints & effort from each agent's own settings
+  // Route provider, model, and effort per stage by role + risk tier (not blindly the agent's max model)
   const slug = slugify(project.title);
   const singleOwner =
     project.execution_mode === 'single' && project.single_agent_id ? project.single_agent_id : null;
-  const stagesWithHints = plan.stages.map((s) => {
+  const planSettings = getSettings();
+  const planCadence = planSettings.approval_cadence || 'checkpoints';
+  const totalPlannedStages = plan.stages.length;
+  const stagesWithHints = plan.stages.map((s, idx) => {
     const owner = singleOwner || s.owner;
     const ownerAgent = getAgent(owner);
     const stageTier = (Math.max(minTier, s.risk_tier ?? projectTier) as 0 | 1 | 2);
     const scopeFolder = slugify(ownerAgent?.title || owner || 'work');
-    const defaultScope = `clients/${slug}/${scopeFolder}/`;
+    const defaultScope = project.folder_path
+      ? `Clients/${project.folder_path}/${scopeFolder}/`
+      : `clients/${slug}/${scopeFolder}/`;
+    const stageRole = s.role || scopeFolder;
+    const routed = pickStageRoute({
+      role: stageRole,
+      riskTier: stageTier,
+      title: s.title,
+      agent: ownerAgent,
+      teamOverrides: project.team_overrides,
+    });
+    const isCheckpoint =
+      idx === 0 ||
+      idx === totalPlannedStages - 1 ||
+      /(architecture|scope|decision|concept|direction|design|brief|rollout|launch|deploy|publish|release|pilot|security review|client review)/i.test(
+        s.title
+      );
+    const requiresApproval =
+      planCadence === 'every_stage'
+        ? true
+        : planCadence === 'tier2_and_up'
+          ? Boolean(s.requires_approval || stageTier === 2)
+          : Boolean(s.requires_approval && isCheckpoint) || (stageTier === 2 && isCheckpoint);
     return {
       ...s,
       owner,
       risk_tier: stageTier,
-      requires_approval: s.requires_approval || stageTier === 2,
-      role: s.role || scopeFolder,
-      effort: s.effort || ownerAgent?.effort || (stageTier === 2 ? 'high' : 'medium'),
+      requires_approval: requiresApproval,
+      role: stageRole,
+      effort:
+        s.effort === 'xhigh'
+          ? 'high'
+          : s.effort || routed.effort,
       write_scope: s.write_scope || defaultScope,
       max_attempts: getSettings().max_attempts_default || 3,
       review_status: (stageTier === 2
@@ -318,7 +470,8 @@ Available Agents: ${eligibleIds.join(', ')}${
         : stageTier === 1
           ? 'recommended'
           : 'none') as StageRecord['review_status'],
-      model_hint: s.model_hint || ownerAgent?.model || resolveModelForRole('orchestrator_plan').model,
+      provider_hint: routed.provider,
+      model_hint: s.model_hint || routed.model,
     };
   });
 
@@ -390,6 +543,238 @@ Available Agents: ${eligibleIds.join(', ')}${
   }
 
   return getProjectWithStages(project.id)!;
+}
+
+interface PendingPlanSyncResult {
+  changed: boolean;
+  change_summary?: string;
+  brief?: {
+    summary?: string;
+    requirements?: string[];
+    success_criteria?: string[];
+    out_of_scope?: string[];
+  } | null;
+  stage_updates?: Array<{
+    id: string;
+    title?: string;
+    description?: string;
+    deliverables?: string[];
+    write_scope?: string;
+  }>;
+}
+
+export async function syncPendingPlanFromFeedback(
+  projectId: string,
+  feedback: string,
+  sourceTitle: string,
+  options?: { includeStageId?: string }
+): Promise<{ changed: boolean; updatedStageCount: number; briefUpdated: boolean }> {
+  const cleanFeedback = feedback.trim();
+  if (!cleanFeedback) {
+    return { changed: false, updatedStageCount: 0, briefUpdated: false };
+  }
+
+  const project = getProject(projectId);
+  if (!project) {
+    return { changed: false, updatedStageCount: 0, briefUpdated: false };
+  }
+
+  const allStages = listStages(projectId);
+  const editableStages = allStages.filter(
+    (s) =>
+      s.state === 'pending' ||
+      (options?.includeStageId &&
+        s.id === options.includeStageId &&
+        (s.state === 'needs_approval' || s.state === 'failed'))
+  );
+
+  if (!project.brief && editableStages.length === 0) {
+    return { changed: false, updatedStageCount: 0, briefUpdated: false };
+  }
+
+  const editableIds = new Set(editableStages.map((s) => s.id));
+  const completedContext = allStages
+    .filter((s) => !editableIds.has(s.id))
+    .map((s) => `- Stage ${s.position} [${s.state}] (${s.owner}): ${s.title}`)
+    .join('\n');
+
+  const editablePayload = editableStages.map((s) => ({
+    id: s.id,
+    position: s.position,
+    owner: s.owner,
+    title: s.title,
+    description: s.description,
+    deliverables: s.deliverables,
+    write_scope: s.write_scope,
+  }));
+
+  const systemPrompt = `You are Relay, the studio orchestrator.
+Luke just gave direction or feedback on an in-flight project. Your job is to keep the project brief and ONLY the remaining unstarted stages visibly aligned with Luke's new direction so the project page reflects what changed.
+
+Rules:
+1. Only update fields that are actually affected by Luke's direction (scope, target system/app, naming, architecture, constraints, or deliverables).
+2. If Luke's reply is a routine approval or small note that does NOT change the brief or any remaining stage titles/descriptions, return {"changed":false}.
+3. NEVER invent new stages, drop stages, or touch stages not listed in "Editable stages".
+4. Write any updated stage titles in plain sentence case (not Title Case). Keep descriptions concise and clear.
+5. Return ONLY valid JSON (no markdown fences) matching:
+{
+  "changed": true,
+  "change_summary": "One short plain-English sentence summarizing the adjustment.",
+  "brief": {
+    "summary": "string",
+    "requirements": ["string"],
+    "success_criteria": ["string"],
+    "out_of_scope": ["string"]
+  },
+  "stage_updates": [
+    {
+      "id": "existing stage id from Editable stages",
+      "title": "updated sentence-case title",
+      "description": "updated concise goal and handoff",
+      "deliverables": ["string"],
+      "write_scope": "optional updated write scope"
+    }
+  ]
+}
+Omit "brief" (or set null) if the brief does not need changes. Include in "stage_updates" ONLY stages that actually changed.`;
+
+  const userPrompt = `Project: ${project.title} (Client: ${project.client || 'Internal'})
+Decision / Review card: ${sourceTitle}
+Luke's direction:
+${cleanFeedback}
+
+Current brief:
+${JSON.stringify(
+    project.brief
+      ? {
+          summary: project.brief.summary,
+          requirements: project.brief.requirements,
+          success_criteria: project.brief.success_criteria,
+          out_of_scope: project.brief.out_of_scope,
+        }
+      : null,
+    null,
+    2
+  )}
+
+Completed / active stages (read-only — do NOT modify):
+${completedContext || '(none)'}
+
+Editable stages:
+${JSON.stringify(editablePayload, null, 2)}`;
+
+  try {
+    const completion = await generateCompletion({
+      role: 'orchestrator_plan',
+      system: systemPrompt,
+      prompt: userPrompt,
+      jsonMode: true,
+      maxTokens: 2000,
+    });
+    if (!completion?.text) {
+      return { changed: false, updatedStageCount: 0, briefUpdated: false };
+    }
+
+    const cleaned = completion.text
+      .trim()
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```$/i, '')
+      .trim();
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start === -1 || end === -1) {
+      return { changed: false, updatedStageCount: 0, briefUpdated: false };
+    }
+
+    const parsed = JSON.parse(cleaned.slice(start, end + 1)) as Partial<PendingPlanSyncResult>;
+    if (!parsed || !parsed.changed) {
+      return { changed: false, updatedStageCount: 0, briefUpdated: false };
+    }
+
+    let briefUpdated = false;
+    if (parsed.brief && typeof parsed.brief === 'object' && project.brief) {
+      const nextBrief: ProjectBrief = {
+        ...project.brief,
+        summary:
+          typeof parsed.brief.summary === 'string' && parsed.brief.summary.trim()
+            ? parsed.brief.summary.trim()
+            : project.brief.summary,
+        requirements: Array.isArray(parsed.brief.requirements)
+          ? parsed.brief.requirements.map((x) => String(x).trim()).filter(Boolean)
+          : project.brief.requirements,
+        success_criteria: Array.isArray(parsed.brief.success_criteria)
+          ? parsed.brief.success_criteria.map((x) => String(x).trim()).filter(Boolean)
+          : project.brief.success_criteria,
+        out_of_scope: Array.isArray(parsed.brief.out_of_scope)
+          ? parsed.brief.out_of_scope.map((x) => String(x).trim()).filter(Boolean)
+          : project.brief.out_of_scope,
+        // Clear cached rich HTML when bullets are updated programmatically so UI displays fresh text
+        requirements_html: undefined,
+        success_criteria_html: undefined,
+      };
+      updateProject(project.id, { brief: nextBrief });
+      briefUpdated = true;
+    }
+
+    let updatedStageCount = 0;
+    if (Array.isArray(parsed.stage_updates)) {
+      for (const u of parsed.stage_updates) {
+        if (!u || typeof u.id !== 'string' || !editableIds.has(u.id)) continue;
+        // Re-check live state so we never overwrite a stage that started running or completed
+        const live = getStage(u.id);
+        if (!live) continue;
+        const stillEditable =
+          live.state === 'pending' ||
+          (options?.includeStageId === live.id &&
+            (live.state === 'needs_approval' || live.state === 'failed'));
+        if (!stillEditable) continue;
+
+        const patch: Partial<StageRecord> = {};
+        if (typeof u.title === 'string' && u.title.trim()) {
+          patch.title = toSentenceCase(u.title.trim());
+        }
+        if (typeof u.description === 'string' && u.description.trim()) {
+          patch.description = u.description.trim();
+        }
+        if (Array.isArray(u.deliverables) && u.deliverables.length > 0) {
+          patch.deliverables = u.deliverables.map((d) => String(d).trim()).filter(Boolean);
+        }
+        if (typeof u.write_scope === 'string' && u.write_scope.trim()) {
+          patch.write_scope = u.write_scope.trim();
+        }
+        if (Object.keys(patch).length > 0) {
+          updateStage(live.id, patch);
+          updatedStageCount += 1;
+        }
+      }
+    }
+
+    if (briefUpdated || updatedStageCount > 0) {
+      const parts: string[] = [];
+      if (briefUpdated) parts.push('brief');
+      if (updatedStageCount > 0) {
+        parts.push(`${updatedStageCount} pending stage${updatedStageCount === 1 ? '' : 's'}`);
+      }
+      const note =
+        typeof parsed.change_summary === 'string' && parsed.change_summary.trim()
+          ? ` — ${parsed.change_summary.trim()}`
+          : '';
+      logActivity(
+        'orchestrator',
+        'plan.synced',
+        `Updated ${parts.join(' and ')} from Luke's direction${note}`,
+        project.id,
+        { updatedStageCount, briefUpdated }
+      );
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      return { changed: true, updatedStageCount, briefUpdated };
+    }
+    return { changed: false, updatedStageCount: 0, briefUpdated: false };
+  } catch (err) {
+    console.warn(`[orchestrator] syncPendingPlanFromFeedback skipped for ${projectId}:`, err);
+    return { changed: false, updatedStageCount: 0, briefUpdated: false };
+  }
 }
 
 function parsePlanJson(
@@ -730,6 +1115,8 @@ export async function startProjectPipeline(projectId: string): Promise<ProjectWi
   return getProjectWithStages(project.id)!;
 }
 
+const queuedStageFeedback = new Map<string, string>();
+
 export async function runStage(
   projectId: string,
   stageId: string,
@@ -743,19 +1130,57 @@ export async function runStage(
   if (!agent) throw new Error(`Assigned agent '${stage.owner}' does not exist`);
 
   const allStages = listStages(project.id);
+  if (stage.state === 'running') {
+    return stage;
+  }
+
+  // Never run two stages of the same project concurrently; queue cleanly behind the active stage
+  const otherRunning = allStages.find((s) => s.id !== stage.id && s.state === 'running');
+  if (otherRunning) {
+    if (extraFeedback?.trim()) {
+      queuedStageFeedback.set(stage.id, extraFeedback.trim());
+    }
+    updateStage(stage.id, { state: 'ready' });
+    logActivity(
+      'orchestrator',
+      'stage.queued',
+      `Queued ${stage.title.toLowerCase()} to start once ${otherRunning.title.toLowerCase()} finishes.`,
+      project.id,
+      { stageId: stage.id, waitingForStageId: otherRunning.id }
+    );
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    return getStage(stage.id)!;
+  }
+
+  const effectiveFeedback = extraFeedback?.trim() || queuedStageFeedback.get(stage.id) || undefined;
+  queuedStageFeedback.delete(stage.id);
+
   const priorStages = allStages.filter(
     (s) => s.position < stage.position && (s.state === 'completed' || s.output_summary)
   );
 
   const nextAttempt = stage.attempt_count + 1;
-  const authorProvider =
-    agent.runner_mode === 'cli'
-      ? agent.cli_command.startsWith('gemini')
+  const computedRoute = pickStageRoute({
+    role: stage.role,
+    riskTier: stage.risk_tier,
+    title: stage.title,
+    agent,
+    teamOverrides: project.team_overrides,
+  });
+  const effectiveProvider: 'anthropic' | 'gemini' | 'openai' =
+    stage.provider_hint ||
+    computedRoute.provider ||
+    (agent.runner_mode === 'cli'
+      ? agent.cli_command.startsWith('gemini') || agent.cli_command.startsWith('agy')
         ? 'gemini'
         : agent.cli_command.startsWith('codex')
           ? 'openai'
           : 'anthropic'
-      : agent.provider;
+      : agent.provider === 'gemini' || agent.provider === 'openai'
+        ? agent.provider
+        : 'anthropic');
+  const effectiveModel = stage.model_hint || computedRoute.model || agent.model;
+  const authorProvider = effectiveProvider;
 
   const taskId = makeId('tsk');
   const startStep = { time: shortClock(), text: `Started ${stage.title.toLowerCase()}` };
@@ -774,11 +1199,13 @@ export async function runStage(
     state: 'running',
     attempt_count: nextAttempt,
     author_provider: authorProvider,
+    provider_hint: effectiveProvider,
+    model_hint: effectiveModel,
     error_message: null,
     started_at: nowIso(),
     completed_at: null,
     steps: [startStep],
-    live_log: `[hub] Dispatching "${stage.title}" (Tier ${stage.risk_tier}, effort=${stage.effort}, attempt ${nextAttempt}/${stage.max_attempts}) to ${agent.name} (${agent.machine_name || agent.id})...\n`,
+    live_log: `[hub] Dispatching "${stage.title}" (Tier ${stage.risk_tier}, ${effectiveProvider}/${effectiveModel}, effort=${stage.effort}, attempt ${nextAttempt}/${stage.max_attempts}) to ${agent.name} (${agent.machine_name || agent.id})...\n`,
   });
   const freshStage = getStage(stage.id)!;
 
@@ -789,7 +1216,7 @@ export async function runStage(
     project.callback_url
   );
 
-  const prompt = buildStageHandoffPrompt(project, freshStage, priorStages, extraFeedback);
+  const prompt = buildStageHandoffPrompt(project, freshStage, priorStages, effectiveFeedback);
 
   const callbacks = {
     onProgress: (chunk: string) => {
@@ -811,7 +1238,13 @@ export async function runStage(
     onAsk: (ask: ParsedAgentAsk) => {
       createAgentAskItem(project.id, stage.id, agent, ask);
     },
-    onComplete: (result: { summary: string; artifacts: StageArtifact[]; rawOutput?: string }) => {
+    onComplete: (result: {
+      summary: string;
+      artifacts: StageArtifact[];
+      rawOutput?: string;
+      usage?: StageUsageMetrics | null;
+      reviewEvidence?: string;
+    }) => {
       finishStageExecution(project.id, stage.id, result);
     },
     onError: (errMsg: string) => {
@@ -827,7 +1260,8 @@ export async function runStage(
       projectId: project.id,
       stageId: stage.id,
       prompt,
-      modelHint: stage.model_hint || agent.model,
+      providerHint: effectiveProvider,
+      modelHint: effectiveModel,
       context: {
         projectId: project.id,
         projectTitle: project.title,
@@ -1104,15 +1538,74 @@ function extractInlineAsks(text: string): { cleaned: string; asks: ParsedAgentAs
 function finishStageExecution(
   projectId: string,
   stageId: string,
-  result: { summary: string; artifacts: StageArtifact[]; rawOutput?: string }
+  result: {
+    summary: string;
+    artifacts: StageArtifact[];
+    rawOutput?: string;
+    usage?: StageUsageMetrics | null;
+    reviewEvidence?: string;
+  }
 ): void {
   void finishStageExecutionAsync(projectId, stageId, result);
+}
+
+async function summarizeForDecisionCard(
+  project: ProjectRecord,
+  stage: StageRecord,
+  rawSummary: string,
+  reviewSummary?: string | null
+): Promise<string> {
+  const cleanRaw = rawSummary.trim();
+  if (!cleanRaw) {
+    return `${stage.title} finished and is ready for your sign-off.`;
+  }
+  // If already short and plain, keep it as-is
+  if (cleanRaw.length <= 280 && !cleanRaw.includes('|---') && !cleanRaw.includes('## ')) {
+    return cleanRaw;
+  }
+
+  const systemPrompt = `You write brief, plain-English decision summaries for Luke's Needs-you inbox (read on his phone in 5 seconds).
+Convert the agent's technical stage report into 3 short parts, plain text only (no markdown tables, no bold stars, no code fences, under 650 characters total):
+
+What's done: 1-2 short plain sentences on what was built and verified.
+Open items: 1-2 short bullets ONLY if there are unresolved caveats, security findings, or skipped checks (or "None — all checks passed.").
+Decision: 1 plain sentence stating what Luke is approving and the agent's recommendation (if any).`;
+
+  const userPrompt = `Project: ${project.title}
+Stage ${stage.position}: ${stage.title} (${capitalize(stage.owner)})
+${reviewSummary ? `Independent review note: ${reviewSummary}\n` : ''}
+Agent report (most recent section is at the end):
+${cleanRaw.length > 6000 ? `${cleanRaw.slice(0, 1500)}\n...\n${cleanRaw.slice(-4500)}` : cleanRaw}`;
+
+  try {
+    const res = await generateCompletion({
+      role: 'orchestrator_plan',
+      system: systemPrompt,
+      prompt: userPrompt,
+      maxTokens: 320,
+    });
+    const text = res?.text?.trim();
+    if (text && text.length >= 40) {
+      return text.slice(0, 950);
+    }
+  } catch (err) {
+    console.warn('[orchestrator] summarizeForDecisionCard fallback:', err);
+  }
+
+  // Fallback: prefer the end of the report (where final status & recommendation live) rather than early progress logs
+  return cleanRaw.length > 900 ? `…${cleanRaw.slice(-880).trim()}` : cleanRaw;
 }
 
 async function finishStageExecutionAsync(
   projectId: string,
   stageId: string,
-  result: { summary: string; artifacts: StageArtifact[]; rawOutput?: string }
+  result: {
+    summary: string;
+    artifacts: StageArtifact[];
+    rawOutput?: string;
+    usage?: StageUsageMetrics | null;
+    reviewEvidence?: string;
+  }
 ): Promise<void> {
   const project = getProject(projectId);
   const stage = getStage(stageId);
@@ -1147,6 +1640,8 @@ async function finishStageExecutionAsync(
     output_summary: summary,
     artifacts: autoArtifacts,
     steps,
+    usage: result.usage ?? stage.usage ?? null,
+    author_provider: result.usage?.provider || stage.author_provider,
     completed_at: nowIso(),
   });
 
@@ -1160,7 +1655,7 @@ async function finishStageExecutionAsync(
 
   if (shouldAutoReview) {
     try {
-      await runIndependentReview(project.id, stage.id);
+      await runIndependentReview(project.id, stage.id, result.reviewEvidence);
     } catch {
       // Non-fatal; review can always be re-run from the stage panel
     }
@@ -1177,28 +1672,134 @@ async function finishStageExecutionAsync(
     updateStage(stage.id, { state: 'needs_approval' });
     updateProject(project.id, { state: 'waiting_approval' });
 
+    // If the stage also produced visual/HTML deliverables for Hace (e.g. design concepts + pick-a-direction ask),
+    // open a Hace preview review and attach the link directly to the waiting Needs-you card.
+    const primaryAsk = waitingAsks[0];
+    const isVisualAskStage =
+      primaryAsk.kind === 'agent_ask' &&
+      isHaceConfigured('real') &&
+      hasVisualHaceDeliverables(project, reviewedStage);
+    if (isVisualAskStage) {
+      try {
+        const review = await openHaceReviewForStage({
+          projectId: project.id,
+          stageId: reviewedStage.id,
+          mode: 'real',
+        });
+        updateHaceReview(review.id, { needs_you_item_id: primaryAsk.id });
+        attachHaceReviewToItem({
+          itemId: primaryAsk.id,
+          reviewId: review.id,
+          roundNumber: review.round_number,
+          links: review.links,
+        });
+        eventBus.publish({ type: 'item.updated', itemId: primaryAsk.id });
+        logActivity(
+          'orchestrator',
+          'hace.opened',
+          `Opened Hace preview Round ${review.round_number} alongside ${stage.title.toLowerCase()} decision card.`,
+          project.id,
+          { stageId: stage.id, reviewId: review.id, itemId: primaryAsk.id }
+        );
+      } catch (err) {
+        logActivity(
+          'orchestrator',
+          'hace.error',
+          `Hace preview attach skipped for ${stage.title}: ${(err as Error).message}.`,
+          project.id,
+          { stageId: stage.id }
+        );
+      }
+    }
+
     logActivity(
       stage.owner,
       'stage.needs_approval',
       `Finished ${stage.title.toLowerCase()}, waiting for your answer.`,
       project.id,
-      { stageId: stage.id, itemId: waitingAsks[0].id }
+      { stageId: stage.id, itemId: primaryAsk.id }
     );
     eventBus.publish({ type: 'project.updated', projectId: project.id });
     void dispatchWebhookEvent(
       'approval.requested',
-      { project: getProjectWithStages(project.id), stage: getStage(stage.id), item: waitingAsks[0] },
+      {
+        project: getProjectWithStages(project.id),
+        stage: getStage(stage.id),
+        item: getNeedsYouItem(primaryAsk.id) || primaryAsk,
+      },
       project.callback_url
     );
     return;
   }
 
-  if (reviewedStage.requires_approval) {
-    // Auto-open a Hace review when configured and this stage has deliverable files (or prior Hace rounds)
-    const hasDeliverableFiles =
-      resolveStageDeliverables(project, reviewedStage).some((f) => f.kind !== 'folder') ||
-      listHaceReviewsForStage(reviewedStage.id).length > 0;
-    if (isHaceConfigured('real') && hasDeliverableFiles) {
+  const allStages = listStages(project.id);
+  const reviewNeedsChanges = reviewedStage.review_status === 'blocked';
+  const missingSecondProvider =
+    reviewNeedsChanges &&
+    /no second provider/i.test(reviewedStage.review_summary || '');
+
+  // Auto-fix loop: when independent review asks for changes and retries remain, send findings
+  // straight back to the agent instead of interrupting Luke with a premature Needs-you sign-off card.
+  const latestProject = getProject(project.id);
+  const autoFixRounds = Math.max(0, Math.min(5, settings.auto_fix_review_rounds ?? 2));
+  const maxAutoAttempts = Math.min(reviewedStage.max_attempts || 3, 1 + autoFixRounds);
+  if (
+    reviewNeedsChanges &&
+    !missingSecondProvider &&
+    latestProject?.state !== 'paused' &&
+    reviewedStage.attempt_count < maxAutoAttempts
+  ) {
+    const fixRound = reviewedStage.attempt_count;
+    const conciseReview = (reviewedStage.review_summary || 'Independent review requested changes.')
+      .replace(/\s*VERDICT:\s*CHANGES_REQUESTED\s*$/i, '')
+      .trim()
+      .slice(0, 2200);
+    const autoFeedback = `Independent review did not pass yet (auto-fix round ${fixRound}/${autoFixRounds}). Address ONLY the must-fix issues in this stage's scope, re-run verification checks, and report the exact results:\n\n${conciseReview}`;
+
+    updateStage(stage.id, { state: 'pending' });
+    logActivity(
+      'orchestrator',
+      'review.auto_retry',
+      `Review asked for changes on ${stage.title.toLowerCase()} — auto-retrying with ${agentDisplayName(stage.owner)} (fix round ${fixRound}/${autoFixRounds}).`,
+      project.id,
+      { stageId: stage.id, fixRound, autoFixRounds }
+    );
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    void runStage(project.id, stage.id, autoFeedback).catch((err) => {
+      logActivity(
+        'orchestrator',
+        'stage.error',
+        `Auto-retry failed to start for ${stage.title}: ${(err as Error).message}`,
+        project.id,
+        { stageId: stage.id }
+      );
+    });
+    return;
+  }
+
+  // Decide whether this stage actually requires Luke's sign-off under Settings.approval_cadence
+  const hasVisualDeliverables =
+    hasVisualHaceDeliverables(project, reviewedStage) ||
+    listHaceReviewsForStage(reviewedStage.id).length > 0;
+  const maxPosition = allStages.reduce((m, s) => Math.max(m, s.position), 0);
+  const isHumanCheckpoint =
+    reviewedStage.position === 1 ||
+    reviewedStage.position === maxPosition ||
+    /(architecture|scope|decision|concept|direction|design|brief|rollout|launch|deploy|publish|release|pilot|security review|client review)/i.test(
+      reviewedStage.title
+    );
+  const cadence = settings.approval_cadence || 'checkpoints';
+  const needsHumanSignOff =
+    reviewNeedsChanges ||
+    hasVisualDeliverables ||
+    cadence === 'every_stage' ||
+    (cadence === 'tier2_and_up' &&
+      (reviewedStage.requires_approval || reviewedStage.risk_tier === 2)) ||
+    (cadence === 'checkpoints' && reviewedStage.requires_approval && isHumanCheckpoint);
+
+  if (needsHumanSignOff) {
+    // Auto-open a Hace review ONLY when the stage has visual/previewable deliverables (raster images or HTML) or an existing Hace review chain
+    if (isHaceConfigured('real') && hasVisualDeliverables) {
       try {
         await sendStageToHace({ projectId: project.id, stageId: reviewedStage.id });
         return;
@@ -1216,25 +1817,43 @@ async function finishStageExecutionAsync(
     updateStage(stage.id, { state: 'needs_approval' });
     updateProject(project.id, { state: 'waiting_approval' });
 
-    const allStages = listStages(project.id);
+    const cardBody = await summarizeForDecisionCard(
+      project,
+      reviewedStage,
+      summary,
+      reviewedStage.review_summary
+    );
+    const signOffOptions: ItemOption[] = reviewNeedsChanges
+      ? [
+          {
+            id: 'revise',
+            label: 'Send back to finish / fix',
+            style: 'primary',
+            input: { type: 'text', label: 'Extra direction (optional)', required: false },
+          },
+          { id: 'approve', label: 'Approve anyway', style: 'default' },
+          { id: 'pause', label: 'Pause project', style: 'destructive' },
+        ]
+      : [
+          { id: 'approve', label: 'Approve and continue', style: 'primary' },
+          {
+            id: 'revise',
+            label: 'Ask for changes',
+            style: 'default',
+            input: { type: 'text', label: 'What should change?', required: true },
+          },
+          { id: 'pause', label: 'Pause project', style: 'destructive' },
+        ];
+
     const item = createNeedsYouItem({
       project_id: project.id,
       stage_id: stage.id,
       kind: 'stage_approval',
       title: `Sign off: ${stage.title}`,
-      body: summary.slice(0, 1200),
+      body: cardBody,
       risk: stage.risk_tier === 2 ? 'high' : 'low',
       machine: getAgent(stage.owner)?.machine_name || os.hostname(),
-      options: [
-        { id: 'approve', label: 'Approve and continue', style: 'primary' },
-        {
-          id: 'revise',
-          label: 'Ask for changes',
-          style: 'default',
-          input: { type: 'text', label: 'What should change?', required: true },
-        },
-        { id: 'pause', label: 'Pause project', style: 'destructive' },
-      ],
+      options: signOffOptions,
       answer_mode: 'phone',
       expires_at: hoursFromNowIso(24),
       stages: stagesToYuehSummary(allStages),
@@ -1348,7 +1967,15 @@ export function advanceProjectPipeline(projectId: string): void {
   if (!project) return;
   const stages = listStages(project.id);
 
-  const next = stages.find((s) => s.state === 'ready' || s.state === 'pending');
+  // Never start another stage while one is already running or waiting on sign-off
+  if (stages.some((s) => s.state === 'running' || s.state === 'needs_approval')) {
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    return;
+  }
+
+  // Prioritize explicitly queued ('ready') stages first, then next 'pending' stage in order
+  const next =
+    stages.find((s) => s.state === 'ready') || stages.find((s) => s.state === 'pending');
   if (!next) {
     if (stages.every((s) => s.state === 'completed' || s.state === 'skipped')) {
       completeProject(project.id);
@@ -1461,22 +2088,58 @@ export async function handleNeedsYouAnswer(params: {
         updateProject(project.id, { state: 'paused' });
       }
     } else if (item.kind === 'stage_approval' && item.stage_id) {
+      const targetStageId = item.stage_id;
       if (params.option_id === 'approve') {
-        updateStage(item.stage_id, { state: 'completed' });
+        updateStage(targetStageId, { state: 'completed' });
         updateProject(project.id, { state: 'in_progress' });
-        advanceProjectPipeline(project.id);
+        if (trimmedAnswerText) {
+          void (async () => {
+            await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, item.title);
+            advanceProjectPipeline(project.id);
+          })();
+        } else {
+          advanceProjectPipeline(project.id);
+        }
       } else if (params.option_id === 'revise' || (isCustomOption && trimmedAnswerText)) {
-        void runStage(project.id, item.stage_id, trimmedAnswerText || 'Luke requested revisions.');
+        const targetStage = getStage(targetStageId);
+        const reviewNote = targetStage?.review_summary?.trim() || '';
+        const revisionText = trimmedAnswerText
+          ? reviewNote
+            ? `${trimmedAnswerText}\n\nIndependent review findings to address:\n${reviewNote}`
+            : trimmedAnswerText
+          : reviewNote
+            ? `Address the independent review findings and complete all unfinished work:\n\n${reviewNote}`
+            : 'Luke requested revisions.';
+        if (trimmedAnswerText) {
+          void (async () => {
+            await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, item.title, {
+              includeStageId: targetStageId,
+            });
+            await runStage(project.id, targetStageId, revisionText);
+          })();
+        } else {
+          void runStage(project.id, targetStageId, revisionText);
+        }
       } else {
         updateProject(project.id, { state: 'paused' });
       }
     } else if (item.kind === 'stage_failed' && item.stage_id) {
+      const targetStageId = item.stage_id;
       if (params.option_id === 'retry' || (isCustomOption && trimmedAnswerText)) {
-        void runStage(project.id, item.stage_id, trimmedAnswerText || undefined);
+        if (trimmedAnswerText) {
+          void (async () => {
+            await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, item.title, {
+              includeStageId: targetStageId,
+            });
+            await runStage(project.id, targetStageId, trimmedAnswerText);
+          })();
+        } else {
+          void runStage(project.id, targetStageId, undefined);
+        }
       } else if (params.option_id === 'handoff_provider') {
-        void runStageAlternateProvider(project.id, item.stage_id, trimmedAnswerText || undefined);
+        void runStageAlternateProvider(project.id, targetStageId, trimmedAnswerText || undefined);
       } else if (params.option_id === 'skip') {
-        skipStageManually(project.id, item.stage_id);
+        skipStageManually(project.id, targetStageId);
       } else {
         updateProject(project.id, { state: 'paused' });
       }
@@ -1506,24 +2169,79 @@ export async function handleNeedsYouAnswer(params: {
         : `Luke answered "${item.title}": ${chosenLabel}${trimmedAnswerText ? ` — ${trimmedAnswerText}` : ''}`;
       const stage = item.stage_id ? getStage(item.stage_id) : null;
 
+      const shouldRerunStage =
+        Boolean(stage) &&
+        (params.option_id === 'revise' ||
+          params.option_id === 'redo' ||
+          params.option_id === 'provide' ||
+          params.option_id === 'retry' ||
+          stage?.review_status === 'blocked');
+
       if (params.option_id === 'pause') {
         updateProject(project.id, { state: 'paused' });
-      } else if ((params.option_id === 'revise' || params.option_id === 'redo') && stage) {
-        void runStage(project.id, stage.id, decisionFeedback);
+      } else if (shouldRerunStage && stage) {
+        if (trimmedAnswerText) {
+          void (async () => {
+            await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, item.title, {
+              includeStageId: stage.id,
+            });
+            await runStage(project.id, stage.id, decisionFeedback);
+          })();
+        } else {
+          void runStage(project.id, stage.id, decisionFeedback);
+        }
       } else {
-        const remainingAsks = stage ? listWaitingItemsForStage(stage.id, ['agent_ask']) : [];
+        const remainingAsks = stage
+          ? listWaitingItemsForStage(stage.id, [
+              'agent_ask',
+              'secret_ask',
+              'account_ask',
+              'stage_approval',
+            ])
+          : [];
         if (remainingAsks.length === 0) {
           if (stage && stage.state === 'needs_approval') {
             updateStage(stage.id, { state: 'completed' });
           }
           if (!stage || stage.state !== 'running') {
             updateProject(project.id, { state: 'in_progress' });
-            advanceProjectPipeline(project.id);
+            if (trimmedAnswerText) {
+              void (async () => {
+                await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, item.title);
+                advanceProjectPipeline(project.id);
+              })();
+            } else {
+              advanceProjectPipeline(project.id);
+            }
           }
         }
       }
     }
     eventBus.publish({ type: 'project.updated', projectId: project.id });
+  }
+
+  // Helper computer / agent enrollment approval from Needs you (Relay or Yueh)
+  const helperMeta = (item.meta || {}) as {
+    helper_enroll_type?: 'computer' | 'agent';
+    computer_id?: string;
+    agent_id?: string;
+    fingerprint?: string;
+  };
+  if (
+    helperMeta.helper_enroll_type &&
+    helperMeta.computer_id &&
+    helperMeta.fingerprint &&
+    params.option_id === 'approve'
+  ) {
+    if (helperMeta.helper_enroll_type === 'computer') {
+      helperHubService.approveComputer(helperMeta.computer_id, helperMeta.fingerprint);
+    } else if (helperMeta.helper_enroll_type === 'agent' && helperMeta.agent_id) {
+      helperHubService.approveAgent(
+        helperMeta.computer_id,
+        helperMeta.agent_id,
+        helperMeta.fingerprint
+      );
+    }
   }
 
   // Chat-originated or standalone-routine Needs-you ask: wake the agent with Luke's answer
@@ -1637,11 +2355,27 @@ function buildStageHandoffPrompt(
     parts.push(``, `## Reference Links`, ...project.links.map((l) => `- ${l}`));
   }
 
+  if (project.attachments && project.attachments.length > 0) {
+    parts.push(
+      ``,
+      `## Context Files`,
+      ...project.attachments.map((att) =>
+        project.folder_path
+          ? `- Clients/${project.folder_path}/Context/${att.name}`
+          : `- ${att.name}`
+      )
+    );
+  }
+
   if (priorStages.length > 0) {
-    parts.push(``, `## 4. Upstream Dependencies (Completed)`);
+    parts.push(
+      ``,
+      `## 4. Upstream Dependencies (Completed)`,
+      `(Compact handoffs — read the listed artifact files directly when you need full detail.)`
+    );
     for (const ps of priorStages) {
       parts.push(`### ${ps.position}. ${ps.title} (${capitalize(ps.owner)})`);
-      parts.push(ps.output_summary || '(Completed)');
+      parts.push(compactUpstreamSummary(ps.output_summary));
       if (ps.artifacts.length > 0) {
         parts.push(
           'Artifacts: ' +
@@ -1672,7 +2406,39 @@ function buildStageHandoffPrompt(
     parts.push(``, `## Feedback / Raw Evidence for This Attempt`, extraFeedback);
   }
 
+  const hubPort = Number(process.env.PORT || 4181);
+  const hubTailscaleUrl = helperHubService.getTailscaleBaseUrl();
+  const helperWsUrl = helperHubService.getWsUrl(hubPort);
+  const onlineList = listAgents()
+    .filter((a) => a.status !== 'offline' || a.run_on_hub)
+    .map((a) => `${a.name} (${a.title}${a.machine_name ? `, ${a.machine_name}` : ''})`)
+    .join(', ');
+
+  const isVisualStage =
+    stage.owner === 'adam' ||
+    stage.role === 'multimodal' ||
+    /(design|concept|ui|page|site|website|landing|brand|demo|prototype|visual|banner|layout)/i.test(
+      `${stage.title} ${stage.description}`
+    );
+
   parts.push(
+    ``,
+    `## Studio Hub Facts (live)`,
+    ...(hubTailscaleUrl ? [`- Relay Tailscale HTTPS URL: ${hubTailscaleUrl}`] : []),
+    `- Helper WebSocket endpoint: ${helperWsUrl} (mounted alongside /v0/computers, /v0/revocations, /v0/keys, /v0/usage)`,
+    `- Live hub info JSON: GET /worker/hub-info (with your worker bearer token)`,
+    ...(onlineList ? [`- Online agents: ${onlineList}`] : []),
+    ...(isVisualStage
+      ? [
+          ``,
+          `## Building Visual Work for Hace Review (Path B)`,
+          `- Relay automatically opens a hosted Hace review (review.hace.cloud) when this stage produces an HTML web preview (index.html + local assets) or raster screenshots (.png, .jpg, .webp, .gif).`,
+          `- Make HTML previews 100% self-contained: bundle every CSS, JS, image, and font locally using relative POSIX paths (no external URLs, no CDN scripts, no Google Fonts links, no fetch/XHR/websockets, no <base> tag, no .. paths leaving the preview folder, no %, ?, # in filenames).`,
+          `- Use readable, stable class names and IDs (e.g. .pricing__card) and keep them consistent across revision rounds so pinned reviewer comments stay anchored.`,
+          `- Verify your build and take raster screenshots (not .svg) at Desktop (1440) and Mobile (390) widths with zero console errors. Keep files <= 25 MB each and total <= 50 MB.`,
+          `- Full guide: ~/Developer/skills/skills/hace-for-relay/SKILL.md.`,
+        ]
+      : []),
     ``,
     `## 5. Limits, Approvals & Reply Format`,
     `- Use your own domain expertise, local agent folder, skills repo (~/Developer/skills/skills/), standing rules (~/Developer/skills/rules/RULES.md), and shared Clients folder.`,
@@ -1684,6 +2450,7 @@ function buildStageHandoffPrompt(
     `  RELAY_ASK_JSON:{"kind":"secret","title":"Add Vercel token on ${agent?.machine_name || capitalize(stage.owner)}","body":"Needed to deploy staging previews.","steps":["Screen Share or SSH into ${agent?.machine_name || capitalize(stage.owner)}","Run: vercel login (or place VERCEL_TOKEN in a chmod 600 .env file outside Dropbox)"]}`,
     `  Relay will pause the stage, show Luke an on-machine checklist with no secret text box, and automatically retry this stage once he confirms it is in place.`,
     `- Do not touch files outside your write scope, edit template folders starting with "_", or commit secrets.`,
+    `- Conserve credits: Relay is the orchestrator for this project. Implement this stage directly yourself. Do NOT spawn Opus subagents, do NOT run multi-round internal review loops (Relay handles cross-provider review), and if you ever spawn a helper for an independent non-overlapping task, wait for ALL background work to finish and merge before sending your final reply.`,
     `- Stop and report a blocker if requirements or authorization are missing.`,
     stage.risk_tier === 2
       ? `- Reply with: summary, exact test/check commands and their actual results, checks not run, shortcuts taken, file paths/artifacts, and remaining risks.`
@@ -1757,14 +2524,151 @@ export async function runStageAlternateProvider(
   return getStage(stage.id)!;
 }
 
+function compactUpstreamSummary(raw: string | null | undefined, maxChars = 650): string {
+  const text = String(raw || '').trim();
+  if (!text) return '(Completed)';
+  if (text.length <= maxChars) return text;
+  // Prefer the final conclusion section over early progress chatter
+  const tail = text.slice(-maxChars).trim();
+  const nl = tail.indexOf('\n');
+  return '…' + (nl > 0 && nl < 120 ? tail.slice(nl + 1).trim() : tail);
+}
+
+const REVIEW_TEXT_EXTS = new Set([
+  '.md',
+  '.txt',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.swift',
+  '.py',
+  '.json',
+  '.html',
+  '.htm',
+  '.css',
+  '.sh',
+  '.yml',
+  '.yaml',
+  '.toml',
+]);
+
+function runMechanicalPreChecks(
+  project: ProjectRecord,
+  stage: StageRecord
+): { ok: true } | { ok: false; issues: string[] } {
+  const issues: string[] = [];
+  if (!stage.output_summary?.trim()) {
+    issues.push('Stage produced an empty output summary.');
+  }
+
+  for (const art of stage.artifacts || []) {
+    if (art.kind === 'link' || art.kind === 'note' || !art.path) continue;
+    const rawPath = art.path.trim();
+    if (!/^clients\//i.test(rawPath)) continue;
+    const rel = rawPath.replace(/^clients\//i, '');
+    const resolved = resolveSafeClientsPath(rel);
+    if (!resolved) {
+      issues.push(`Declared artifact missing on disk: ${rawPath}`);
+    } else if (!resolved.stat.isDirectory() && resolved.stat.size <= 0) {
+      issues.push(`Declared artifact is empty (0 bytes): ${rawPath}`);
+    }
+  }
+
+  return issues.length > 0 ? { ok: false, issues } : { ok: true };
+}
+
+function buildDeliverableEvidenceForReview(
+  project: ProjectRecord,
+  stage: StageRecord,
+  workerEvidence?: string
+): string {
+  const sections: string[] = [];
+  if (workerEvidence?.trim()) {
+    sections.push(workerEvidence.trim());
+  }
+
+  const deliverables = resolveStageDeliverables(project, stage).filter((d) => d.kind !== 'folder');
+  if (deliverables.length > 0) {
+    const fileList: string[] = [];
+    const excerpts: string[] = [];
+    let excerptBytes = 0;
+    const MAX_EXCERPT_BYTES = 7500;
+
+    for (const d of deliverables.slice(0, 25)) {
+      const resolved = resolveSafeClientsPath(d.relPath);
+      if (!resolved || resolved.stat.isDirectory()) continue;
+      fileList.push(`- Clients/${d.relPath} (${resolved.stat.size} bytes)`);
+      const ext = path.extname(d.name).toLowerCase();
+      if (REVIEW_TEXT_EXTS.has(ext) && resolved.stat.size > 0 && excerptBytes < MAX_EXCERPT_BYTES) {
+        try {
+          ensureDownloadedIfNeeded(resolved.absPath);
+          const content = fs.readFileSync(resolved.absPath, 'utf8');
+          const budget = Math.min(2000, MAX_EXCERPT_BYTES - excerptBytes);
+          const snippet = content.length > budget ? `${content.slice(0, budget)}\n...[truncated]` : content;
+          excerpts.push(`#### Clients/${d.relPath}\n${snippet}`);
+          excerptBytes += snippet.length;
+        } catch {
+          // skip unreadable file
+        }
+      }
+    }
+    if (fileList.length > 0) {
+      sections.push(`### Verified deliverable files on disk\n${fileList.join('\n')}`);
+    }
+    if (excerpts.length > 0) {
+      sections.push(`### Deliverable excerpts\n${excerpts.join('\n\n')}`);
+    }
+  }
+
+  return sections.join('\n\n').slice(0, 14000);
+}
+
 // Section 4: Independent Cross-Provider Review (scaled to Risk Tier)
 export async function runIndependentReview(
   projectId: string,
-  stageId: string
+  stageId: string,
+  workerReviewEvidence?: string
 ): Promise<ProjectWithStages> {
   const project = getProject(projectId);
   const stage = getStage(stageId);
   if (!project || !stage) throw new Error('Project or stage not found');
+
+  // Zero-token mechanical pre-check gate (catches empty summaries and missing/0-byte declared files before spending LLM tokens)
+  const preCheck = runMechanicalPreChecks(project, stage);
+  if (!preCheck.ok) {
+    const existingReviews = stage.reviews || [];
+    const nextNum = existingReviews.length + 1;
+    const summaryText = `Mechanical pre-check failed before LLM review:\n${preCheck.issues
+      .map((x) => `- ${x}`)
+      .join('\n')}\n\nVERDICT: CHANGES_REQUESTED`;
+    const oneLine = preCheck.issues[0] || 'Mechanical pre-check failed.';
+    updateStage(stage.id, {
+      review_status: 'blocked',
+      reviewer_provider: 'relay-check',
+      review_summary: summaryText,
+      reviews: [
+        ...existingReviews,
+        {
+          number: nextNum,
+          passed: false,
+          summary: oneLine,
+          provider: 'relay-check (0 tokens)',
+          created_at: nowIso(),
+        },
+      ],
+    });
+    logActivity(
+      'orchestrator',
+      'review.blocked',
+      `Pre-check caught issues on ${stage.title.toLowerCase()} (0 tokens): ${oneLine}`,
+      project.id,
+      { stageId: stage.id }
+    );
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    return getProjectWithStages(project.id)!;
+  }
 
   if (stage.risk_tier === 0) {
     updateStage(stage.id, {
@@ -1776,8 +2680,22 @@ export async function runIndependentReview(
     return getProjectWithStages(project.id)!;
   }
 
+  const evidenceBlock = buildDeliverableEvidenceForReview(project, stage, workerReviewEvidence);
+
   const alt = pickIndependentReviewerProvider(stage.author_provider);
-  const effortLabel = stage.risk_tier === 2 ? 'xhigh (adversarial)' : 'medium';
+  const reviewEffort: StageRecord['effort'] = stage.risk_tier === 2 ? 'high' : 'medium';
+  const allProjectStages = listStages(project.id);
+  const roadmapBlock = allProjectStages
+    .map((s) => {
+      const tag =
+        s.id === stage.id
+          ? 'CURRENT STAGE UNDER REVIEW'
+          : s.state === 'completed' || s.state === 'skipped'
+            ? s.state
+            : 'upcoming later stage';
+      return `- Stage ${s.position}: ${s.title} [${tag}]`;
+    })
+    .join('\n');
 
   if (!alt) {
     if (stage.risk_tier === 2) {
@@ -1811,7 +2729,7 @@ export async function runIndependentReview(
     const fallbackRes = await generateCompletion({
       role: 'independent_review',
       system: `You are running an independent review of a completed stage. Check requirements, missing edge cases, clarity, and handoff readiness concisely. Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed." or "One small note on button contrast."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`,
-      prompt: `Project: ${project.title}\nStage: ${stage.title} (${stage.owner})\nWrite Scope: ${stage.write_scope}\nDeliverables: ${stage.deliverables.join(', ')}\n\nStage Output:\n${stage.output_summary || stage.live_log.slice(-2500)}`,
+      prompt: `Project: ${project.title}\nStage: ${stage.title} (${stage.owner})\nWrite Scope: ${stage.write_scope}\nDeliverables: ${stage.deliverables.join(', ')}\n\nStage Output:\n${stage.output_summary || stage.live_log.slice(-2500)}${evidenceBlock ? `\n\nActual Diff & Deliverable Evidence:\n${evidenceBlock}` : ''}`,
       maxTokens: 1200,
     });
 
@@ -1851,11 +2769,14 @@ export async function runIndependentReview(
 
   const reviewSystem =
     stage.risk_tier === 2
-      ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts. Start your first line with a single plain-English sentence summarizing the result. End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`
-      : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff. Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
+      ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work explicitly scheduled in upcoming stages (such as live production deployment, rollout, 24-hour soak tests, or full integration testing). (2) If the author ran on a remote Mac whose local files aren't mounted here, judge the provided git diff evidence, stage summary, and actual test outputs — do NOT fail solely because remote source paths are unreadable from the hub. Start your first line with a single plain-English sentence summarizing the result. End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`
+      : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff inside THIS stage's scope. Do NOT fail a mid-project stage for work scheduled in upcoming stages, and do NOT fail solely because remote machine files aren't mounted locally when diff evidence and test results are present. Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
 
   const reviewPrompt = `Project: ${project.title} (${project.client || 'Internal'})
-Stage: ${stage.position}. ${stage.title} (Owner: ${stage.owner}, Author provider: ${stage.author_provider || 'unknown'})
+Stage Roadmap (judge ONLY the current stage; do not demand work assigned to upcoming stages):
+${roadmapBlock}
+
+Stage Under Review: ${stage.position}. ${stage.title} (Owner: ${stage.owner}, Author provider: ${stage.author_provider || 'unknown'})
 Write Scope: ${stage.write_scope || 'n/a'}
 Expected Deliverables: ${stage.deliverables.join('; ')}
 
@@ -1863,12 +2784,15 @@ Stage Output & Summary:
 ${stage.output_summary || '(No output summary)'}
 
 Artifacts:
-${stage.artifacts.map((a) => `- ${a.name} (${a.path || a.url || a.kind})`).join('\n') || 'None listed'}`;
+${stage.artifacts.map((a) => `- ${a.name} (${a.path || a.url || a.kind})`).join('\n') || 'None listed'}${
+    evidenceBlock ? `\n\nActual Diff & Deliverable Evidence:\n${evidenceBlock}` : ''
+  }`;
 
   const res = await generateCompletion({
     role: 'independent_review',
     system: reviewSystem,
     prompt: reviewPrompt,
+    effort: reviewEffort,
     overrideProvider: alt.provider,
     overrideModel: alt.model,
     maxTokens: 1500,

@@ -251,6 +251,21 @@ export function ProjectsView({
 
   const selectedWaiting = selected ? waitingByProject.get(selected.id) || [] : [];
 
+  const answeredDecisions = useMemo(() => {
+    if (!selected) return [];
+    return items
+      .filter(
+        (it) =>
+          it.project_id === selected.id &&
+          it.state === 'answered' &&
+          (it.kind === 'agent_ask' || it.kind === 'stage_approval' || it.kind === 'brief_approval') &&
+          (Boolean(it.answered_text?.trim()) || it.kind === 'agent_ask')
+      )
+      .sort((a, b) =>
+        String(b.answered_at || b.updated_at).localeCompare(String(a.answered_at || a.updated_at))
+      );
+  }, [items, selected]);
+
   const projectActivity = useMemo(() => {
     if (!selected) return [];
     return activity.filter((a) => a.project_id === selected.id).slice(0, 12);
@@ -1128,6 +1143,89 @@ export function ProjectsView({
               </section>
             )}
 
+            {/* Recorded Decisions & Direction */}
+            {answeredDecisions.length > 0 && (
+              <section
+                aria-label="Decisions"
+                style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+              >
+                <span className="r-mono">DECISIONS APPLIED</span>
+                <div
+                  style={{
+                    border: '1.5px solid var(--rule)',
+                    borderRadius: 20,
+                    overflow: 'hidden',
+                  }}
+                >
+                  {answeredDecisions.map((d, idx) => {
+                    const isCustom =
+                      d.answered_option_id === 'other' || d.answered_option_id === 'own';
+                    const optLabel = isCustom
+                      ? 'Custom'
+                      : d.options.find((o) => o.id === d.answered_option_id)?.label ||
+                        d.answered_option_id ||
+                        'Answered';
+                    const last = idx === answeredDecisions.length - 1;
+                    return (
+                      <div
+                        key={d.id}
+                        style={{
+                          padding: '13px 16px',
+                          borderBottom: last ? 'none' : '1px solid var(--rule)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 12,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                            <span className="r-date">
+                              {formatShortDate(d.answered_at || d.updated_at)}
+                            </span>
+                            <span style={{ fontSize: 14, color: 'var(--text)', fontWeight: 500 }}>
+                              {d.title}
+                            </span>
+                          </div>
+                          <span
+                            className="r-mono"
+                            style={{
+                              color: 'var(--muted)',
+                              border: '1px solid var(--rule)',
+                              borderRadius: 11,
+                              padding: '2px 8px',
+                              flex: 'none',
+                            }}
+                          >
+                            {optLabel}
+                          </span>
+                        </div>
+                        {d.answered_text && (
+                          <div
+                            style={{
+                              fontSize: 13.5,
+                              lineHeight: 1.5,
+                              color: 'var(--muted)',
+                              whiteSpace: 'pre-wrap',
+                            }}
+                          >
+                            {d.answered_text}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             {/* Stages Table */}
             <section
               aria-label="Stages"
@@ -1615,16 +1713,67 @@ export function ProjectsView({
             style={{ padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: 18 }}
           >
             {/* Status + Agent + Time */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <StatusBadge word={stageStateToWord(openStage.state)} />
-              <span style={{ fontSize: 13, color: 'var(--muted)' }}>
-                {agentDisplayName(openStage.owner)}
-                {openStage.completed_at
-                  ? ` · ${formatShortDate(openStage.completed_at)}`
-                  : openStage.started_at
-                    ? ` · started ${formatShortDate(openStage.started_at)}`
-                    : ''}
-              </span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                <StatusBadge word={stageStateToWord(openStage.state)} />
+                <span style={{ fontSize: 13, color: 'var(--muted)' }}>
+                  {agentDisplayName(openStage.owner)}
+                  {openStage.completed_at
+                    ? ` · ${formatShortDate(openStage.completed_at)}`
+                    : openStage.started_at
+                      ? ` · started ${formatShortDate(openStage.started_at)}`
+                      : ''}
+                </span>
+              </div>
+              {(() => {
+                const u = openStage.usage;
+                const prov = u?.provider || openStage.provider_hint || openStage.author_provider;
+                const mod = u?.model || openStage.model_hint;
+                const provLabel =
+                  prov === 'openai'
+                    ? 'Codex'
+                    : prov === 'gemini'
+                      ? 'Gemini'
+                      : prov === 'anthropic'
+                        ? 'Claude'
+                        : prov;
+                const parts: string[] = [];
+                if (provLabel || mod) {
+                  parts.push(
+                    [provLabel, mod && mod !== 'default' ? mod : null, u?.effort || openStage.effort]
+                      .filter(Boolean)
+                      .join(' · ')
+                  );
+                }
+                if (u?.duration_ms) {
+                  const s = Math.round(u.duration_ms / 1000);
+                  parts.push(s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`);
+                }
+                const totalTok =
+                  (u?.input_tokens || 0) +
+                  (u?.output_tokens || 0) +
+                  (u?.cache_read_tokens || 0) +
+                  (u?.cache_write_tokens || 0);
+                if (totalTok > 0) {
+                  parts.push(
+                    totalTok >= 1000
+                      ? `${Math.round(totalTok / 1000)}k tok`
+                      : `${totalTok} tok`
+                  );
+                }
+                if (typeof u?.cost_usd === 'number' && u.cost_usd > 0) {
+                  parts.push(`~$${u.cost_usd.toFixed(2)}`);
+                }
+                if (typeof u?.subagent_count === 'number' && u.subagent_count > 0) {
+                  parts.push(`${u.subagent_count} subagent${u.subagent_count === 1 ? '' : 's'}`);
+                }
+                if (parts.length === 0) return null;
+                return (
+                  <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                    {parts.join(' · ')}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Live running card (Project-StageLive.png) */}

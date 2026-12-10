@@ -63,6 +63,48 @@ const MAX_TOTAL_REVIEW_BYTES = 50 * 1024 * 1024;
 const MAX_INLINE_FILE_BYTES = 256 * 1024;
 const MAX_INLINE_TOTAL_BYTES = 1_800_000; // comfortably under 4 MB JSON body limit after base64 expansion
 const RASTER_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.ico']);
+const HTML_EXTS = new Set(['.html', '.htm']);
+const PREVIEW_EXTS = new Set([
+  '.html',
+  '.htm',
+  '.css',
+  '.js',
+  '.mjs',
+  '.json',
+  '.map',
+  '.txt',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.avif',
+  '.svg',
+  '.ico',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+]);
+const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogv', '.mkv', '.avi']);
+const PREVIEW_SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.cache', 'target', '__pycache__']);
+const MAX_PREVIEW_FILES = 1000;
+
+export function hasVisualHaceDeliverables(project: ProjectRecord, stage: StageRecord): boolean {
+  const deliverables = resolveStageDeliverables(project, stage);
+  return deliverables.some((item) => {
+    if (item.kind === 'folder') return false;
+    const ext = path.extname(item.name).toLowerCase();
+    return RASTER_EXTS.has(ext) || HTML_EXTS.has(ext);
+  });
+}
+
+function isValidPreviewRelPath(relPosix: string): boolean {
+  if (!relPosix || relPosix.length > 512 || relPosix.startsWith('/')) return false;
+  if (/[\x00-\x1f\x7f%?#]/.test(relPosix)) return false;
+  const segments = relPosix.split('/');
+  return segments.every((seg) => seg && seg !== '.' && seg !== '..');
+}
 
 function loadCredStore(): HaceCredStore {
   if (!fs.existsSync(CREDS_PATH)) return {};
@@ -323,6 +365,109 @@ export async function openHaceReviewForStage(params: {
   let totalInlineBytes = 0;
   let attachmentIndex = 1;
 
+  // If the stage produced a static HTML page, bundle its folder into Hace's live `preview`
+  let preview: {
+    commit: string;
+    page: string;
+    files: Array<{ path: string; sha256: string; size: number; base64?: string }>;
+  } | null = null;
+
+  const htmlDeliverables = deliverables.filter((d) =>
+    HTML_EXTS.has(path.extname(d.name).toLowerCase())
+  );
+  // Pick the entry HTML page: prefer the most recently modified HTML file (e.g. a new boards.html from Round 2),
+  // breaking ties (within 10s) in favor of index.html.
+  const rankedHtml = htmlDeliverables
+    .map((d) => {
+      const r = resolveSafeClientsPath(d.relPath);
+      return { d, mtimeMs: r && !r.stat.isDirectory() ? r.stat.mtimeMs : 0 };
+    })
+    .filter((x) => x.mtimeMs > 0);
+  const newestMtime = rankedHtml.reduce((m, x) => Math.max(m, x.mtimeMs), 0);
+  const recentIndex = rankedHtml.find(
+    (x) => x.d.name.toLowerCase() === 'index.html' && newestMtime - x.mtimeMs <= 10_000
+  );
+  const newestHtml = rankedHtml.sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
+  const entryHtml =
+    recentIndex?.d ||
+    newestHtml?.d ||
+    htmlDeliverables.find((d) => d.name.toLowerCase() === 'index.html') ||
+    htmlDeliverables[0];
+  if (entryHtml) {
+    const resolvedEntry = resolveSafeClientsPath(entryHtml.relPath);
+    if (resolvedEntry && !resolvedEntry.stat.isDirectory()) {
+      const rootDir = path.dirname(resolvedEntry.absPath);
+      const entryPage = path.basename(resolvedEntry.absPath);
+      const previewFiles: Array<{ path: string; sha256: string; size: number; base64?: string }> = [];
+      const seenPaths = new Set<string>();
+
+      const walkPreview = (dir: string, depth: number) => {
+        if (depth > 5 || previewFiles.length >= MAX_PREVIEW_FILES) return;
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const ent of entries) {
+          if (previewFiles.length >= MAX_PREVIEW_FILES) break;
+          if (ent.name.startsWith('.') || PREVIEW_SKIP_DIRS.has(ent.name)) continue;
+          const abs = path.join(dir, ent.name);
+          if (ent.isDirectory()) {
+            walkPreview(abs, depth + 1);
+            continue;
+          }
+          if (!ent.isFile()) continue;
+          const fileExt = path.extname(ent.name).toLowerCase();
+          if (!PREVIEW_EXTS.has(fileExt)) continue;
+          const relPosix = path.relative(rootDir, abs).split(path.sep).join('/');
+          if (!isValidPreviewRelPath(relPosix) || seenPaths.has(relPosix)) continue;
+          try {
+            const st = fs.statSync(abs);
+            if (st.size <= 0 || st.size > MAX_SINGLE_FILE_BYTES) continue;
+            ensureDownloadedIfNeeded(abs);
+            const buf = fs.readFileSync(abs);
+            if (buf.length <= 0 || buf.length > MAX_SINGLE_FILE_BYTES) continue;
+
+            const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+            const isNewSha = !fileBuffersBySha.has(sha256);
+            if (isNewSha) {
+              if (totalUniqueBytes + buf.length > MAX_TOTAL_REVIEW_BYTES) continue;
+              totalUniqueBytes += buf.length;
+              fileBuffersBySha.set(sha256, buf);
+            }
+
+            const canInline =
+              buf.length <= MAX_INLINE_FILE_BYTES &&
+              totalInlineBytes + buf.length <= MAX_INLINE_TOTAL_BYTES;
+            const inlineB64 = canInline ? buf.toString('base64') : undefined;
+            if (inlineB64) totalInlineBytes += buf.length;
+
+            seenPaths.add(relPosix);
+            const fEntry: { path: string; sha256: string; size: number; base64?: string } = {
+              path: relPosix,
+              sha256,
+              size: buf.length,
+            };
+            if (inlineB64) fEntry.base64 = inlineB64;
+            previewFiles.push(fEntry);
+          } catch {
+            // Skip unreadable asset cleanly
+          }
+        }
+      };
+
+      walkPreview(rootDir, 0);
+      if (previewFiles.length > 0 && seenPaths.has(entryPage)) {
+        preview = {
+          commit: `${stage.id}-r${roundNumber}`,
+          page: entryPage,
+          files: previewFiles,
+        };
+      }
+    }
+  }
+
   for (const item of deliverables) {
     const resolved = resolveSafeClientsPath(item.relPath);
     if (!resolved || resolved.stat.isDirectory()) continue;
@@ -348,6 +493,8 @@ export async function openHaceReviewForStage(params: {
       if (inlineB64) totalInlineBytes += buf.length;
 
       const ext = path.extname(item.name).toLowerCase();
+      // Skip video files for hosted review.hace.cloud until Phase V ships video review
+      if (VIDEO_EXTS.has(ext)) continue;
       const safeName = cleanOneLine(item.name, 500);
 
       if (RASTER_EXTS.has(ext) && screenshots.length < 100) {
@@ -386,6 +533,12 @@ export async function openHaceReviewForStage(params: {
     } catch {
       // Skip unreadable file cleanly
     }
+  }
+
+  if (screenshots.length === 0 && !preview) {
+    throw new Error(
+      'Hace review needs a web preview (.html) or screenshots (.png, .jpg, .webp, .gif). Review docs, PDFs, and video directly in Relay (or share from the Hace Mac app).'
+    );
   }
 
   const expiresDays = Math.min(Math.max(Number(params.expiresDays) || 14, 1), 89);
@@ -436,6 +589,12 @@ export async function openHaceReviewForStage(params: {
     screenshots,
     files: attachments,
   };
+  if (preview) {
+    body.preview = preview;
+  } else if (screenshots.length === 0) {
+    body.preview_omitted =
+      'No screenshots or static web build in this stage; review the attached files in Details.';
+  }
   if (latestPrior) {
     body.previous_review_id = latestPrior.id;
   }

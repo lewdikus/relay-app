@@ -11,6 +11,7 @@ import {
   type StatusWord,
 } from './RelayPrimitives';
 import { AddAgentDialog, ConnectMacDialog } from './AgentDialogs';
+import { ComputersPanel } from './ComputersPanel';
 
 interface Props {
   agents: AgentRecord[];
@@ -35,6 +36,7 @@ export function AgentsView({
   onNotify,
   onRefresh,
 }: Props) {
+  const [subTab, setSubTab] = useState<'agents' | 'computers'>('agents');
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [addAgentOpen, setAddAgentOpen] = useState(false);
   const [connectAgentId, setConnectAgentId] = useState<string | null>(null);
@@ -172,33 +174,84 @@ export function AgentsView({
       >
         <h1 style={{ margin: 0, fontSize: 15, fontWeight: 500 }}>Agents</h1>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <button
-            type="button"
-            onClick={() =>
-              api.pauseAll().then(() => {
-                onRefresh();
-                onNotify('All running projects paused');
-              })
-            }
-            className="r-btn-secondary"
-          >
-            <Pause size={13} strokeWidth={1.7} />
-            <span className="lbl">Pause all</span>
-          </button>
-          {!selectedRow && (
-            <button
-              type="button"
-              onClick={() => setAddAgentOpen(true)}
-              className="r-btn-primary"
-            >
-              <Plus size={15} strokeWidth={1.8} />
-              <span className="lbl">Add agent</span>
-            </button>
+          {subTab === 'agents' && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  api.pauseAll().then(() => {
+                    onRefresh();
+                    onNotify('All running projects paused');
+                  })
+                }
+                className="r-btn-secondary"
+              >
+                <Pause size={13} strokeWidth={1.7} />
+                <span className="lbl">Pause all</span>
+              </button>
+              {!selectedRow && (
+                <button
+                  type="button"
+                  onClick={() => setAddAgentOpen(true)}
+                  className="r-btn-primary"
+                >
+                  <Plus size={15} strokeWidth={1.8} />
+                  <span className="lbl">Add agent</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </header>
 
-      {/* Body split: table on left, 440px Detail panel starts BELOW header (Item #15) */}
+      {/* Text tabs: Agents | Computers */}
+      <div
+        style={{
+          height: 48,
+          flex: 'none',
+          padding: '0 24px',
+          borderBottom: '1px solid var(--rule)',
+          display: 'flex',
+          alignItems: 'flex-end',
+          gap: 20,
+        }}
+      >
+        {(
+          [
+            ['agents', 'Agents'],
+            ['computers', 'Computers'],
+          ] as const
+        ).map(([id, label]) => {
+          const active = subTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setSubTab(id);
+                if (id === 'computers') setSelectedAgentId(null);
+              }}
+              style={{
+                height: 36,
+                fontSize: 13,
+                fontWeight: active ? 500 : 400,
+                color: active ? 'var(--text)' : 'var(--muted)',
+                borderBottom: active ? '1.5px solid var(--text)' : '1.5px solid transparent',
+                marginBottom: -1,
+              }}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
+
+      {subTab === 'computers' ? (
+        <div className="flex-1 min-h-0 overflow-y-auto" style={{ padding: 24, maxWidth: 960 }}>
+          <ComputersPanel onNotify={onNotify} />
+        </div>
+      ) : (
+      /* Body split: table on left, 440px Detail panel starts BELOW header (Item #15) */
       <div className="flex-1 min-h-0 flex">
         <section
           className="flex-1 min-w-0 overflow-y-auto"
@@ -558,6 +611,7 @@ export function AgentsView({
           </aside>
         )}
       </div>
+      )}
 
       <AddAgentDialog
         open={addAgentOpen}

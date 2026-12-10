@@ -3,6 +3,7 @@ import { Bot, ChevronRight, Cpu, Plug, Plus, SlidersHorizontal, Smartphone, Tras
 import type {
   AgentRecord,
   AppearanceMode,
+  ApprovalCadence,
   CliProviderStatus,
   EffortLevel,
   HaceStatusInfo,
@@ -75,6 +76,12 @@ export function SettingsView({
   const [requireBrief, setRequireBrief] = useState(settings.require_brief_approval);
   const [autoAdvance, setAutoAdvance] = useState(settings.auto_advance_default);
   const [reviewPolicy, setReviewPolicy] = useState<ReviewPolicy>(settings.review_policy || 'normal_and_high');
+  const [approvalCadence, setApprovalCadence] = useState<ApprovalCadence>(
+    settings.approval_cadence || 'checkpoints'
+  );
+  const [autoFixRounds, setAutoFixRounds] = useState(
+    typeof settings.auto_fix_review_rounds === 'number' ? settings.auto_fix_review_rounds : 2
+  );
   const [maxAttempts, setMaxAttempts] = useState(settings.max_attempts_default || 3);
   const [appearance, setAppearance] = useState<AppearanceMode>(settings.appearance || 'dark');
   const [clientFolder, setClientFolder] = useState(settings.client_folder || '~/clients');
@@ -398,6 +405,40 @@ export function SettingsView({
                       <option value="high_only">High risk only</option>
                       <option value="none">Off</option>
                     </select>
+                  </RowBetween>
+
+                  <RowBetween border>
+                    <span>Send to Needs you for sign-off</span>
+                    <select
+                      value={approvalCadence}
+                      onChange={(e) => {
+                        const val = e.target.value as ApprovalCadence;
+                        setApprovalCadence(val);
+                        void saveGeneralPatch({ approval_cadence: val });
+                      }}
+                      className="r-select"
+                    >
+                      <option value="checkpoints">Decisions, previews & final delivery</option>
+                      <option value="tier2_and_up">Every high-risk stage</option>
+                      <option value="every_stage">Every stage</option>
+                    </select>
+                  </RowBetween>
+
+                  <RowBetween border>
+                    <span>Auto-fix rounds before asking you</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5}
+                      value={autoFixRounds}
+                      onChange={(e) => {
+                        const n = Math.max(0, Math.min(5, Number(e.target.value) || 0));
+                        setAutoFixRounds(n);
+                        void saveGeneralPatch({ auto_fix_review_rounds: n });
+                      }}
+                      className="r-field"
+                      style={{ width: 64, height: 34, textAlign: 'center' }}
+                    />
                   </RowBetween>
 
                   <RowBetween>

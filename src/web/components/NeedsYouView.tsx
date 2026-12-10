@@ -1,9 +1,39 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, KeyRound } from 'lucide-react';
+import { ChevronRight, Copy, ExternalLink, KeyRound } from 'lucide-react';
 import type { AgentRecord, NeedsYouItem, ProjectWithStages } from '@shared/types';
 import { api, type DeliverableFile } from '../lib/api';
 import { DeliverableIcon, FilePreviewModal } from './FilePreviewModal';
 import { agentDisplayName, formatShortDate, RelayMark, stripMarkdown } from './RelayPrimitives';
+
+function renderBodyWithLinks(text: string): React.ReactNode {
+  const urlRe = /(https?:\/\/[^\s<>"']+)/g;
+  const parts = text.split(urlRe);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//.test(part)) {
+      const cleaned = part.replace(/[.,);:]+$/, '');
+      const trailing = part.slice(cleaned.length);
+      return (
+        <React.Fragment key={idx}>
+          <a
+            href={cleaned}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              color: 'var(--blue)',
+              textDecoration: 'underline',
+              textUnderlineOffset: 3,
+              wordBreak: 'break-all',
+            }}
+          >
+            {cleaned}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
 
 interface Props {
   items: NeedsYouItem[];
@@ -33,6 +63,7 @@ export function NeedsYouView({
   const [optionTexts, setOptionTexts] = useState<Record<string, string>>({});
   const [otherText, setOtherText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [showFullReport, setShowFullReport] = useState(false);
   const [itemFiles, setItemFiles] = useState<DeliverableFile[]>([]);
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
 
@@ -69,6 +100,7 @@ export function NeedsYouView({
       setChosenOpt(primary?.id || '');
       setOptionTexts({});
       setOtherText('');
+      setShowFullReport(false);
     }
   }, [selectedWaiting?.id]);
 
@@ -463,9 +495,117 @@ export function NeedsYouView({
                     <h2 style={{ margin: 0, fontSize: 22, fontWeight: 500, letterSpacing: '-0.01em' }}>
                       {selectedWaiting.title}
                     </h2>
-                    <p style={{ margin: 0, fontSize: 15, lineHeight: 1.5, color: 'var(--muted)', whiteSpace: 'pre-line' }}>
-                      {selectedWaiting.body}
-                    </p>
+                    {(() => {
+                      const rawLinks = (
+                        selectedWaiting.meta as {
+                          hace_links?: Array<{ email: string; url: string }>;
+                          hace_round?: number;
+                        } | null
+                      )?.hace_links;
+                      const haceLinks = Array.isArray(rawLinks)
+                        ? rawLinks.filter((l) => l && typeof l.url === 'string' && l.url.startsWith('http'))
+                        : [];
+                      const displayBody =
+                        haceLinks.length > 0
+                          ? selectedWaiting.body
+                              .replace(/\n*Review interactive preview in Hace:[\s\S]*$/i, '')
+                              .replace(/\n*Review links \(private[^\n]*\):[\s\S]*?(?=\n\nOnce a reviewer|$)/i, '')
+                              .trim()
+                          : selectedWaiting.body;
+                      return (
+                        <>
+                          <p
+                            style={{
+                              margin: 0,
+                              fontSize: 15,
+                              lineHeight: 1.55,
+                              color: 'var(--muted)',
+                              whiteSpace: 'pre-line',
+                              overflowWrap: 'anywhere',
+                            }}
+                          >
+                            {renderBodyWithLinks(displayBody)}
+                          </p>
+                          {haceLinks.length > 0 && (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                              {haceLinks.map((l) => (
+                                <React.Fragment key={l.url}>
+                                  <a
+                                    href={l.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="r-btn-secondary"
+                                    style={{ textDecoration: 'none' }}
+                                  >
+                                    <ExternalLink size={14} strokeWidth={1.7} />
+                                    <span className="lbl">
+                                      Open in Hace{haceLinks.length > 1 ? ` (${l.email})` : ''}
+                                    </span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void navigator.clipboard?.writeText(l.url).then(() => {
+                                        onNotify('Hace review link copied');
+                                      });
+                                    }}
+                                    className="r-btn-quiet"
+                                  >
+                                    <Copy size={13} strokeWidth={1.7} />
+                                    <span className="lbl">Copy link</span>
+                                  </button>
+                                </React.Fragment>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+
+                    {(() => {
+                      const linkedStage =
+                        selectedWaiting.project_id && selectedWaiting.stage_id
+                          ? projectMap
+                              .get(selectedWaiting.project_id)
+                              ?.stages.find((s) => s.id === selectedWaiting.stage_id)
+                          : null;
+                      const fullReport = linkedStage?.output_summary?.trim() || '';
+                      const hasExtraDetails =
+                        fullReport.length > selectedWaiting.body.trim().length + 40 &&
+                        fullReport !== selectedWaiting.body.trim();
+                      if (!hasExtraDetails) return null;
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() => setShowFullReport((v) => !v)}
+                              className="r-btn-quiet"
+                              style={{ padding: '4px 0', fontSize: 13 }}
+                            >
+                              {showFullReport ? 'Hide full technical details' : 'View full technical details'}
+                            </button>
+                          </div>
+                          {showFullReport && (
+                            <div
+                              style={{
+                                border: '1px solid var(--rule)',
+                                borderRadius: 16,
+                                padding: '14px 16px',
+                                maxHeight: 340,
+                                overflowY: 'auto',
+                                fontSize: 13,
+                                lineHeight: 1.5,
+                                color: 'var(--muted)',
+                                whiteSpace: 'pre-wrap',
+                              }}
+                            >
+                              {fullReport}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {itemFiles.length > 0 && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

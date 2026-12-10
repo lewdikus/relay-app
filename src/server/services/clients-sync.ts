@@ -8,12 +8,14 @@ import {
   logActivity,
   nowIso,
   replaceProjectStages,
+  UPLOADS_DIR,
   updateProject,
   updateStage,
 } from '../db/index.js';
 import { eventBus } from './event-bus.js';
 import type {
   HandoffNoteSummary,
+  ProjectAttachment,
   ProjectWithStages,
   StatusDocSnapshot,
 } from '../../shared/types.js';
@@ -393,5 +395,161 @@ export function syncClientsToRelay(): {
     created,
     updated,
     projects: touched,
+  };
+}
+
+function sanitizeFolderSegment(raw: string): string {
+  return String(raw || '')
+    .replace(/[\/\\:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+/, '');
+}
+
+function slugSegment(raw: string): string {
+  return (
+    String(raw || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 64) || 'project'
+  );
+}
+
+/**
+ * Ensures a client folder exists in the shared Clients directory (duplicating `_Client-Template`
+ * when a brand-new client name is entered), creates the project's folder under `Projects/<slug>`
+ * from `_Project-Template`, and copies any uploaded project attachments into its `Context/` folder.
+ */
+export function ensureClientAndProjectWorkspace(params: {
+  client: string;
+  projectTitle: string;
+  projectId: string;
+  initiativeType?: 'project' | 'ongoing';
+  attachments?: ProjectAttachment[];
+}): {
+  clientName: string;
+  createdClientFolder: boolean;
+  folderPath: string | null;
+  copiedAttachments: string[];
+} {
+  const cleanClient = sanitizeFolderSegment(params.client);
+  const root = resolveClientsRoot();
+  if (!cleanClient || !fs.existsSync(root)) {
+    return {
+      clientName: params.client,
+      createdClientFolder: false,
+      folderPath: null,
+      copiedAttachments: [],
+    };
+  }
+
+  // Match existing client folder case-insensitively before creating a new one
+  const existingClients = listNonTemplateDirs(root);
+  const matched = existingClients.find((c) => c.toLowerCase() === cleanClient.toLowerCase());
+  const clientName = matched || cleanClient;
+  const clientDir = path.join(root, clientName);
+  let createdClientFolder = false;
+
+  if (!matched && !fs.existsSync(clientDir)) {
+    const templateDir = path.join(root, '_Client-Template');
+    try {
+      if (fs.existsSync(templateDir)) {
+        fs.cpSync(templateDir, clientDir, { recursive: true });
+      } else {
+        fs.mkdirSync(path.join(clientDir, 'Context'), { recursive: true });
+        fs.mkdirSync(path.join(clientDir, 'Memory'), { recursive: true });
+        fs.mkdirSync(path.join(clientDir, 'Projects'), { recursive: true });
+        fs.mkdirSync(path.join(clientDir, 'Ongoing'), { recursive: true });
+      }
+      // Stamp the new client's name and date into the copied Client-Brief.md (never touching _Client-Template)
+      const briefPath = path.join(clientDir, 'Context', 'Client-Brief.md');
+      if (fs.existsSync(briefPath)) {
+        const today = new Date().toISOString().slice(0, 10);
+        const orig = fs.readFileSync(briefPath, 'utf8');
+        const stamped = orig
+          .replace(/^#\s*\[Client or business name\]/m, `# ${clientName}`)
+          .replace(/Last confirmed \[date\] by \[person\]/i, `Last confirmed ${today} by Luke`);
+        fs.writeFileSync(briefPath, stamped, 'utf8');
+      }
+      createdClientFolder = true;
+      logActivity(
+        'orchestrator',
+        'client.created',
+        `Created client folder Clients/${clientName} from _Client-Template.`,
+        params.projectId
+      );
+    } catch (err) {
+      console.warn(`[clients-sync] Failed to scaffold Clients/${clientName}:`, err);
+      return {
+        clientName,
+        createdClientFolder: false,
+        folderPath: null,
+        copiedAttachments: [],
+      };
+    }
+  }
+
+  // Scaffold initiative folder under Projects/<slug> or Ongoing/<slug> from the matching template
+  const isOngoing = params.initiativeType === 'ongoing';
+  const bucket = isOngoing ? 'Ongoing' : 'Projects';
+  const templateName = isOngoing ? '_Ongoing-Template' : '_Project-Template';
+  const projSlug = slugSegment(params.projectTitle);
+  const bucketDir = path.join(clientDir, bucket);
+  const projectDir = path.join(bucketDir, projSlug);
+  const folderPath = `${clientName}/${bucket}/${projSlug}`;
+
+  try {
+    if (!fs.existsSync(projectDir)) {
+      const initTemplate = fs.existsSync(path.join(bucketDir, templateName))
+        ? path.join(bucketDir, templateName)
+        : path.join(root, '_Client-Template', bucket, templateName);
+      if (fs.existsSync(initTemplate)) {
+        fs.cpSync(initTemplate, projectDir, { recursive: true });
+      } else {
+        fs.mkdirSync(path.join(projectDir, 'Context'), { recursive: true });
+        fs.mkdirSync(path.join(projectDir, 'Output'), { recursive: true });
+        fs.mkdirSync(path.join(projectDir, 'Assets'), { recursive: true });
+      }
+      const statusPath = path.join(projectDir, 'STATUS.md');
+      if (fs.existsSync(statusPath)) {
+        const origStatus = fs.readFileSync(statusPath, 'utf8');
+        const stampedStatus = origStatus.replace(/^#\s*\[.*\]$/m, `# ${params.projectTitle}`);
+        fs.writeFileSync(statusPath, stampedStatus, 'utf8');
+      }
+    }
+  } catch (err) {
+    console.warn(`[clients-sync] Failed to scaffold ${folderPath}:`, err);
+  }
+
+  // Copy any uploaded project attachments into <projectDir>/Context/ so every Mac sees them in Dropbox
+  const copiedAttachments: string[] = [];
+  const ctxDir = path.join(projectDir, 'Context');
+  if (Array.isArray(params.attachments) && params.attachments.length > 0) {
+    try {
+      fs.mkdirSync(ctxDir, { recursive: true });
+      for (const att of params.attachments) {
+        const urlPath = String(att.url || '');
+        const uploadName = path.basename(urlPath);
+        if (!uploadName || uploadName === '.' || uploadName === '..') continue;
+        const srcPath = path.join(UPLOADS_DIR, uploadName);
+        if (!fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) continue;
+        const safeDestName = sanitizeFolderSegment(att.name || uploadName) || uploadName;
+        const destPath = path.join(ctxDir, safeDestName);
+        if (!fs.existsSync(destPath)) {
+          fs.copyFileSync(srcPath, destPath);
+        }
+        copiedAttachments.push(`Clients/${folderPath}/Context/${safeDestName}`);
+      }
+    } catch (err) {
+      console.warn(`[clients-sync] Failed to copy attachments for ${folderPath}:`, err);
+    }
+  }
+
+  return {
+    clientName,
+    createdClientFolder,
+    folderPath,
+    copiedAttachments,
   };
 }

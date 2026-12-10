@@ -7,6 +7,7 @@ export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh';
 export type ReviewStatus = 'none' | 'recommended' | 'required' | 'passed' | 'blocked';
 export type AppearanceMode = 'auto' | 'light' | 'dark';
 export type ReviewPolicy = 'all' | 'normal_and_high' | 'high_only' | 'none';
+export type ApprovalCadence = 'checkpoints' | 'tier2_and_up' | 'every_stage';
 
 export interface AgentRecord {
   id: string;
@@ -26,6 +27,7 @@ export interface AgentRecord {
   handoffs_dir: string;
   account_name: string;
   provider: 'anthropic' | 'gemini' | 'openai' | 'cli' | 'simulated';
+  installed_providers?: Array<'anthropic' | 'gemini' | 'openai'>;
   model: string;
   effort: EffortLevel;
   system_prompt: string;
@@ -155,6 +157,19 @@ export interface StageReviewEntry {
   created_at: string;
 }
 
+export interface StageUsageMetrics {
+  provider: string;
+  model: string;
+  effort?: string;
+  duration_ms?: number;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  cost_usd?: number | null;
+  subagent_count?: number;
+}
+
 export interface StageRecord {
   id: string;
   project_id: string;
@@ -177,7 +192,9 @@ export interface StageRecord {
   reviewer_provider: string | null;
   reviews: StageReviewEntry[];
   steps: StageStep[];
+  provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
   model_hint: string | null;
+  usage?: StageUsageMetrics | null;
   output_summary: string | null;
   artifacts: StageArtifact[];
   live_log: string;
@@ -305,6 +322,7 @@ export interface ModelRoutingRule {
   role: string;
   label: string;
   provider: 'anthropic' | 'gemini' | 'openai' | 'cli' | 'simulated';
+  installed_providers?: Array<'anthropic' | 'gemini' | 'openai'>;
   model: string;
   effort: EffortLevel;
   preferred_reviewer?: string;
@@ -378,6 +396,8 @@ export interface AppSettings {
   client_folder: string;
   appearance: AppearanceMode;
   review_policy: ReviewPolicy;
+  approval_cadence: ApprovalCadence;
+  auto_fix_review_rounds: number;
   max_attempts_default: number;
   yueh_source_prefix: string;
   worker_token: string;
@@ -405,4 +425,77 @@ export interface ActivityEvent {
   summary: string;
   meta: Record<string, unknown>;
   created_at: string;
+}
+
+export interface HelperComputerHealth {
+  cpu_used_pct: number | null;
+  mem_used_bytes: number | null;
+  mem_total_bytes: number | null;
+  disk_free_bytes: number | null;
+  disk_total_bytes: number | null;
+  helper: Record<string, unknown> | null;
+  at: string;
+}
+
+export interface HelperComputerCheck {
+  name?: string;
+  status?: string;
+  detail?: string;
+  [key: string]: unknown;
+}
+
+export interface HelperComputerView {
+  id: string;
+  name: string;
+  model?: string | null;
+  os_version?: string | null;
+  helper_version: string | null;
+  state: 'pending' | 'enrolled' | 'revoked' | 'damaged' | string;
+  online: boolean;
+  last_contact: string | null;
+  fingerprint?: string | null;
+  key_thumbprint: string | null;
+  pending_offs?: Array<{ switch: string; off_id: string }>;
+  health: HelperComputerHealth | null;
+  agents: Array<{
+    id: string;
+    state: string;
+    fingerprint?: string | null;
+    key_thumbprint: string | null;
+  }>;
+  switches: Record<string, boolean>;
+  policy: {
+    version: number | null;
+    applied: boolean;
+    offs: Array<{ switch: string; off_id: string }>;
+  };
+  checks: HelperComputerCheck[];
+  versions: {
+    helper: Record<string, unknown> | null;
+    runtimes: Array<Record<string, unknown>>;
+    workers: Array<{ agent_id: string; worker: Record<string, unknown> | null }>;
+  } | null;
+}
+
+export interface HelperUsageRow {
+  computer_id?: string;
+  agent_id?: string;
+  runs: number;
+  run_seconds: number;
+  tokens: {
+    input: number;
+    output: number;
+    cache_write: number;
+    cache_read: number;
+  };
+  cost_usd_estimated: number;
+  unpriced_runs: number;
+  sources: string[];
+}
+
+export interface HelperUsageSummary {
+  per_computer: HelperUsageRow[];
+  per_agent: HelperUsageRow[];
+  plans: Array<Record<string, unknown>>;
+  basis_note: string;
 }

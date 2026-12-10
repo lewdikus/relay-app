@@ -374,6 +374,9 @@ function runColumnMigrations(): void {
   ensureColumn('stages', 'reviewer_provider', 'TEXT');
   ensureColumn('stages', 'reviews', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn('stages', 'steps', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('agents', 'installed_providers', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('stages', 'provider_hint', 'TEXT');
+  ensureColumn('stages', 'usage', 'TEXT');
   ensureColumn('chat_turns', 'conversation_id', 'TEXT');
   ensureColumn('uploaded_files', 'sha256', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('needs_you_items', 'meta', "TEXT NOT NULL DEFAULT '{}'");
@@ -450,6 +453,8 @@ function defaultSettings(): AppSettings {
     client_folder: detectedClientsFolder,
     appearance: 'dark',
     review_policy: 'normal_and_high',
+    approval_cadence: 'checkpoints',
+    auto_fix_review_rounds: 2,
     max_attempts_default: 3,
     yueh_source_prefix: process.env.YUEH_SOURCE_PREFIX || 'kynes',
     worker_token: process.env.WORKER_TOKEN || '',
@@ -816,6 +821,14 @@ function mapAgent(row: Record<string, unknown>): AgentRecord {
     handoffs_dir: String(row.handoffs_dir || ''),
     account_name: String(row.account_name || row.id || ''),
     provider: String(row.provider || 'anthropic') as AgentRecord['provider'],
+    installed_providers: (() => {
+      try {
+        const parsed = JSON.parse(String(row.installed_providers || '[]'));
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    })(),
     model: String(row.model || 'claude-sonnet-4-6'),
     effort: String(row.effort || 'medium') as AgentRecord['effort'],
     system_prompt: String(row.system_prompt || ''),
@@ -981,7 +994,7 @@ export function updateAgent(id: string, patch: Partial<AgentRecord>): AgentRecor
       name = ?, title = ?, specialty = ?, capabilities = ?, tools = ?, run_on_hub = ?, auto_assign = ?, runner_mode = ?,
       cli_command = ?, working_dir = ?, shared_repo_dir = ?, skills_dir = ?,
       memory_dir = ?, handoffs_dir = ?, account_name = ?,
-      provider = ?, model = ?, effort = ?, system_prompt = ?, machine_name = ?,
+      provider = ?, installed_providers = ?, model = ?, effort = ?, system_prompt = ?, machine_name = ?,
       status = ?, active_task_id = ?, last_seen_at = ?, updated_at = ?
     WHERE id = ?
   `).run(
@@ -1001,6 +1014,7 @@ export function updateAgent(id: string, patch: Partial<AgentRecord>): AgentRecor
     merged.handoffs_dir || '',
     merged.account_name || merged.id,
     merged.provider,
+    JSON.stringify(merged.installed_providers || []),
     merged.model,
     merged.effort || 'medium',
     merged.system_prompt,
@@ -1074,7 +1088,21 @@ function mapStage(row: Record<string, unknown>): StageRecord {
     reviewer_provider: row.reviewer_provider ? String(row.reviewer_provider) : null,
     reviews: JSON.parse(String(row.reviews || '[]')) as StageReviewEntry[],
     steps: JSON.parse(String(row.steps || '[]')) as StageStep[],
+    provider_hint:
+      row.provider_hint === 'anthropic' ||
+      row.provider_hint === 'gemini' ||
+      row.provider_hint === 'openai'
+        ? row.provider_hint
+        : null,
     model_hint: row.model_hint ? String(row.model_hint) : null,
+    usage: (() => {
+      if (!row.usage) return null;
+      try {
+        return JSON.parse(String(row.usage));
+      } catch {
+        return null;
+      }
+    })(),
     output_summary: row.output_summary ? String(row.output_summary) : null,
     artifacts: JSON.parse(String(row.artifacts || '[]')) as StageArtifact[],
     live_log: String(row.live_log || ''),
@@ -1288,6 +1316,7 @@ export function replaceProjectStages(
     write_scope?: string;
     max_attempts?: number;
     review_status?: StageRecord['review_status'];
+    provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
     model_hint?: string | null;
   }>
 ): StageRecord[] {
@@ -1298,9 +1327,9 @@ export function replaceProjectStages(
       id, project_id, position, title, description, owner, state, deliverables,
       requires_approval, risk_tier, role, effort, write_scope, attempt_count,
       max_attempts, author_provider, review_status, review_summary, reviewer_provider,
-      model_hint, output_summary, artifacts, live_log,
+      provider_hint, model_hint, output_summary, artifacts, live_log,
       error_message, started_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, NULL, NULL, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, NULL, NULL, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
   `);
   stages.forEach((s, idx) => {
     const tier = s.risk_tier ?? 1;
@@ -1322,6 +1351,7 @@ export function replaceProjectStages(
       s.write_scope || '',
       s.max_attempts ?? 3,
       s.review_status || defaultReview,
+      s.provider_hint || null,
       s.model_hint || null,
       now,
       now
@@ -1342,6 +1372,7 @@ export function addStage(
     role?: string;
     effort?: StageRecord['effort'];
     write_scope?: string;
+    provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
     model_hint?: string | null;
   }
 ): StageRecord {
@@ -1357,9 +1388,9 @@ export function addStage(
       id, project_id, position, title, description, owner, state, deliverables,
       requires_approval, risk_tier, role, effort, write_scope, attempt_count,
       max_attempts, author_provider, review_status, review_summary, reviewer_provider,
-      model_hint, output_summary, artifacts, live_log,
+      provider_hint, model_hint, output_summary, artifacts, live_log,
       error_message, started_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
   `).run(
     id,
     projectId,
@@ -1374,6 +1405,7 @@ export function addStage(
     input.effort || 'medium',
     input.write_scope || '',
     reviewStatus,
+    input.provider_hint || null,
     input.model_hint || null,
     now,
     now
@@ -1392,7 +1424,7 @@ export function updateStage(stageId: string, patch: Partial<StageRecord>): Stage
       effort = ?, write_scope = ?, attempt_count = ?, max_attempts = ?,
       author_provider = ?, review_status = ?, review_summary = ?, reviewer_provider = ?,
       reviews = ?, steps = ?,
-      model_hint = ?, output_summary = ?, artifacts = ?, live_log = ?,
+      provider_hint = ?, model_hint = ?, usage = ?, output_summary = ?, artifacts = ?, live_log = ?,
       error_message = ?, started_at = ?, completed_at = ?, updated_at = ?
     WHERE id = ?
   `).run(
@@ -1415,7 +1447,9 @@ export function updateStage(stageId: string, patch: Partial<StageRecord>): Stage
     merged.reviewer_provider,
     JSON.stringify(merged.reviews || []),
     JSON.stringify(merged.steps || []),
+    merged.provider_hint ?? null,
     merged.model_hint,
+    merged.usage ? JSON.stringify(merged.usage) : null,
     merged.output_summary,
     JSON.stringify(merged.artifacts),
     merged.live_log,
@@ -1761,6 +1795,32 @@ export function recordAnswerWithNonce(params: {
   );
 
   return { ok: true, item: getNeedsYouItem(item.id)! };
+}
+
+export function attachHaceReviewToItem(params: {
+  itemId: string;
+  reviewId: string;
+  roundNumber: number;
+  links: Array<{ email: string; url: string }>;
+}): NeedsYouItem | null {
+  const item = getNeedsYouItem(params.itemId);
+  if (!item || item.state !== 'waiting') return item;
+  const linkLines = params.links.map((l) => `- ${l.email}: ${l.url}`).join('\n');
+  const nextBody =
+    linkLines && !item.body.includes('review.hace.cloud')
+      ? `${item.body}\n\nReview interactive preview in Hace:\n${linkLines}`
+      : item.body;
+  const nextMeta = {
+    ...(item.meta || {}),
+    hace_review_id: params.reviewId,
+    hace_round: params.roundNumber,
+    hace_links: params.links,
+  };
+  const now = nowIso();
+  db.prepare(
+    `UPDATE needs_you_items SET body = ?, meta = ?, change_seq = ?, updated_at = ? WHERE id = ?`
+  ).run(nextBody, JSON.stringify(nextMeta), nextNeedsYouChangeSeq(), now, item.id);
+  return getNeedsYouItem(item.id);
 }
 
 export function withdrawItem(itemId: string): NeedsYouItem | null {

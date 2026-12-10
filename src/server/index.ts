@@ -10,6 +10,7 @@ import { yuehRouter } from './routes/yueh.js';
 import { integrationsRouter } from './routes/integrations.js';
 import { workerInstallRouter } from './routes/worker-install.js';
 import { workerHub } from './services/worker-hub.js';
+import { helperHubService } from './services/helper-hub-service.js';
 import { startHacePoller } from './services/orchestrator.js';
 
 // Load .env if present (zero-dependency)
@@ -29,6 +30,7 @@ if (fs.existsSync(envFile)) {
 }
 
 initDb();
+await helperHubService.init();
 startHacePoller(20_000);
 
 const PORT = Number(process.env.PORT || 4181);
@@ -138,6 +140,28 @@ function strictOriginCheck(req: Request, res: Response, next: NextFunction): voi
 
 const app = express();
 app.use(strictOriginCheck);
+
+// HelperHub /v0 API routes (computers, revocations, keys, usage) read raw streams with strict JSON parsing
+app.use((req, res, next) => {
+  if (!helperHubService.isHelperV0Path(req.path)) {
+    next();
+    return;
+  }
+  if (!isLoopbackAddress(req.socket.remoteAddress)) {
+    res.status(403).json({ error: 'Local access only (127.0.0.1).' });
+    return;
+  }
+  void helperHubService
+    .handleV0Api(req, res)
+    .then((handled) => {
+      if (!handled && !res.headersSent) next();
+    })
+    .catch((err) => {
+      console.error('[helper-hub] /v0 error:', err);
+      if (!res.headersSent) res.status(500).json({ error: 'internal' });
+    });
+});
+
 app.use(express.json({ limit: '30mb' }));
 app.use(express.urlencoded({ extended: true }));
 
@@ -184,10 +208,29 @@ if (fs.existsSync(webDist)) {
 }
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws/worker' });
+const wss = new WebSocketServer({ noServer: true });
 
 wss.on('connection', (ws) => {
   workerHub.handleSocket(ws);
+});
+
+server.on('upgrade', (req, socket, head) => {
+  let pathname = '/';
+  try {
+    pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+  } catch {
+    socket.destroy();
+    return;
+  }
+  if (pathname === '/ws/worker') {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  } else if (pathname === '/ws/helper') {
+    helperHubService.handleUpgrade(req, socket, head);
+  } else {
+    socket.destroy();
+  }
 });
 
 server.listen(PORT, HOST, () => {
@@ -195,5 +238,6 @@ server.listen(PORT, HOST, () => {
   console.log(`  - Web UI / API:       http://127.0.0.1:${PORT} (loopback only)`);
   console.log(`  - Yueh v0 API:        http://127.0.0.1:${PORT}/v0 (loopback only)`);
   console.log(`  - External CRM API:   http://${HOST}:${PORT}/integrations/v1/projects (Bearer auth)`);
-  console.log(`  - Worker WebSocket:   ws://${HOST}:${PORT}/ws/worker (token auth)\n`);
+  console.log(`  - Worker WebSocket:   ws://${HOST}:${PORT}/ws/worker (token auth)`);
+  console.log(`  - Helper WebSocket:   ${helperHubService.getWsUrl(PORT)} (HelperHub)\n`);
 });

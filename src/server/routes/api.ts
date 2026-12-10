@@ -62,6 +62,7 @@ import {
 import { eventBus } from '../services/event-bus.js';
 import { detectCliProviders, testCliProvider } from '../services/ai.js';
 import { workerHub } from '../services/worker-hub.js';
+import { helperHubService } from '../services/helper-hub-service.js';
 import { dispatchWebhookEvent } from '../services/webhooks.js';
 import { scanClientsFolder } from '../services/clients-sync.js';
 import {
@@ -837,4 +838,58 @@ apiRouter.patch('/settings', (req, res) => {
     settings: sanitizeSettingsForUi(updated),
     cliProviders: detectCliProviders(updated, true),
   });
+});
+
+// ---------- Agent Computer Helpers (HelperHub) ----------
+
+apiRouter.get('/computers', (_req, res) => {
+  const port = Number(process.env.PORT || 4181);
+  res.json({
+    computers: helperHubService.listComputers(),
+    usage_summary: helperHubService.getUsageSummary(),
+    status: helperHubService.getStatus(port),
+  });
+});
+
+apiRouter.get('/computers/:id', (req, res) => {
+  const comp = helperHubService.getComputer(String(req.params.id));
+  if (!comp) {
+    res.status(404).json({ error: 'Computer not found' });
+    return;
+  }
+  res.json({ computer: comp });
+});
+
+apiRouter.post('/computers/enrollment-codes', (_req, res) => {
+  try {
+    const port = Number(process.env.PORT || 4181);
+    const created = helperHubService.createEnrollmentCode();
+    res.status(201).json({
+      ...created,
+      ws_url: helperHubService.getWsUrl(port),
+    });
+  } catch (err) {
+    res.status(503).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.post('/computers/:id/approve', (req, res) => {
+  const fp = String(req.body?.fingerprint || '').trim();
+  const [code, payload] = helperHubService.approveComputer(String(req.params.id), fp);
+  res.status(code).json(payload);
+});
+
+apiRouter.post('/computers/:id/agents/approve', (req, res) => {
+  const agentId = String(req.body?.agent_id || '').trim();
+  const fp = String(req.body?.fingerprint || '').trim();
+  const [code, payload] = helperHubService.approveAgent(String(req.params.id), agentId, fp);
+  res.status(code).json(payload);
+});
+
+apiRouter.post('/computers/:id/switches/off', (req, res) => {
+  const switches = Array.isArray(req.body?.switches)
+    ? req.body.switches.map(String)
+    : [];
+  const [code, payload] = helperHubService.switchesOff(String(req.params.id), switches);
+  res.status(code).json(payload);
 });
