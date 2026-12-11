@@ -1065,11 +1065,14 @@ function helperCliBin(env) {
   return hasBin('yueh-helper', env) ? resolveBin('yueh-helper', env) : '';
 }
 
-function runHelperCliAsync(cliPath, args, env, timeoutMs) {
+function runHelperCliAsync(cliPath, args, env, timeoutMs, stdinText = null) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
-    const child = spawn(cliPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cliPath, args, {
+      env,
+      stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
     const timer = setTimeout(() => {
       try { child.kill('SIGTERM'); } catch {}
       setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 2000);
@@ -1083,7 +1086,18 @@ function runHelperCliAsync(cliPath, args, env, timeoutMs) {
         resolve({ error: 'no_answer', raw: (stdout + stderr).slice(0, 200) });
       }
     });
+    if (stdinText !== null && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(String(stdinText));
+    }
   });
+}
+
+function sanitizeMessageBody(text) {
+  return String(text || '')
+    .replace(/[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]/g, '')
+    .trim()
+    .slice(0, 30000);
 }
 
 function procStartTime(pid) {
@@ -1150,6 +1164,8 @@ function runHelperMessageTask(m, env) {
       RELAY_SKILLS_DIR: skillsDir,
     };
 
+    const access = messageAccess(config);
+    const readOnly = access === 'read-only';
     const installed = detectInstalledProviders(msgEnv);
     const cfgProvider = String(config.provider || 'anthropic').toLowerCase();
     // Always feed untrusted inter-agent message text over stdin (never shell arguments),
@@ -1176,7 +1192,10 @@ function runHelperMessageTask(m, env) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    child.stdout.on('data', () => {});
+    let msgOut = '';
+    child.stdout.on('data', (d) => {
+      if (msgOut.length < 65536) msgOut += d.toString();
+    });
     let msgErrTail = '';
     child.stderr.on('data', (d) => { msgErrTail = (msgErrTail + d.toString()).slice(-2000); });
     if (child.pid) {
@@ -1193,7 +1212,7 @@ function runHelperMessageTask(m, env) {
 
     child.on('error', () => {
       clearTimeout(timer);
-      resolve(false);
+      resolve({ ok: false, output: '', readOnly });
     });
     child.on('close', (code) => {
       clearTimeout(timer);
@@ -1201,10 +1220,13 @@ function runHelperMessageTask(m, env) {
       if (code !== 0 && msgErrTail) {
         console.error(\`[worker:\${config.agentId}] message task \${m.msg_id} ended with \${code}: \${msgErrTail.slice(-300)}\`);
       }
-      resolve(code === 0);
+      resolve({ ok: code === 0, output: msgOut.trim(), readOnly });
     });
     child.stdin.on('error', () => {});
-    child.stdin.end(String(m.prompt || ''));
+    const promptBody = readOnly && !m.reply_to
+      ? \`\${String(m.prompt || '')}\\n\\n[Note: You are running in read-only mode without shell tools. Write your direct reply text as your response — the worker will automatically send it back to \${m.from_agent || 'the sender'}.]\`
+      : String(m.prompt || '');
+    child.stdin.end(promptBody);
   });
 }
 
@@ -1233,7 +1255,25 @@ async function startHelperMessagePump() {
         fs.mkdirSync(path.dirname(MSG_STATE_FILE), { recursive: true, mode: 0o700 });
         fs.writeFileSync(MSG_STATE_FILE, String(r.message.msg_id), { mode: 0o600 });
         console.log(\`[worker:\${config.agentId}] Running helper message \${r.message.msg_id} from \${r.message.from_agent || 'agent'}\`);
-        const ok = await runHelperMessageTask(r.message, env);
+        const res = await runHelperMessageTask(r.message, env);
+        const ok = Boolean(res && res.ok);
+        if (ok && res.readOnly && !r.message.reply_to && r.message.from_agent && r.message.thread_id) {
+          const replyBody = sanitizeMessageBody(res.output);
+          if (replyBody) {
+            const sent = await runHelperCliAsync(
+              cliPath,
+              ['msg', 'send', '--to', String(r.message.from_agent), '--thread', String(r.message.thread_id), '--reply-to', String(r.message.msg_id), '-'],
+              env,
+              30_000,
+              replyBody
+            );
+            if (sent && sent.error) {
+              console.error(\`[worker:\${config.agentId}] auto-reply for \${r.message.msg_id} failed: \${sent.error}\`);
+            } else {
+              console.log(\`[worker:\${config.agentId}] Sent auto-reply for \${r.message.msg_id} to \${r.message.from_agent}\`);
+            }
+          }
+        }
         const f = await runHelperCliAsync(cliPath, ['msg', 'finish', String(r.message.msg_id), ok ? 'done' : 'failed'], env, 30_000);
         if (f && f.error) {
           console.error(\`[worker:\${config.agentId}] msg finish \${r.message.msg_id}: \${f.error}\`);
@@ -1268,6 +1308,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -1537,6 +1578,11 @@ def upload_file_to_hub(file_path):
 
 
 def run_task(ws, msg):
+    with EXEC_SLOT_LOCK:
+        _run_task_locked(ws, msg)
+
+
+def _run_task_locked(ws, msg):
     task_id = str(msg.get("taskId") or "")
     prompt = str(msg.get("prompt") or "")
     ctx = msg.get("context") or {}
@@ -1759,10 +1805,217 @@ def run_task(ws, msg):
         })
 
 
+EXEC_SLOT_LOCK = threading.Lock()
+MSG_STATE_FILE = os.path.join(os.path.expanduser("~"), ".relay-worker", ".msg-in-flight")
+MSG_ID_RE = re.compile(r"^msg_[0-9A-Za-z]{20,40}$")
+MSG_MAX_TIMEOUT_S = int(3.5 * 3600)
+
+
+def helper_cli_bin(env):
+    for cand in (
+        "/Applications/Yueh Helper.app/Contents/MacOS/yueh-helper",
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "yueh-helper"),
+        "/usr/local/bin/yueh-helper",
+        "/opt/homebrew/bin/yueh-helper",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("yueh-helper", path=env.get("PATH"))
+    return found or ""
+
+
+def run_helper_cli(cli_path, args, env, timeout_s=30, stdin_text=None):
+    try:
+        r = subprocess.run(
+            [cli_path] + list(args),
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout_s,
+        )
+        try:
+            return json.loads(r.stdout)
+        except Exception:
+            return {"error": "no_answer", "raw": (r.stdout + r.stderr)[:200]}
+    except Exception:
+        return {"error": "no_helper"}
+
+
+def sanitize_msg_body(text):
+    cleaned = re.sub(r"[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]", "", str(text or ""))
+    return cleaned.strip()[:30000]
+
+
+def recover_inflight_helper_message(cli_path, env):
+    try:
+        with open(MSG_STATE_FILE, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except Exception:
+        return
+    if not raw:
+        try:
+            os.remove(MSG_STATE_FILE)
+        except Exception:
+            pass
+        return
+    parts = raw.split()
+    left = parts[0] if parts else ""
+    if MSG_ID_RE.match(left) and cli_path:
+        f = run_helper_cli(cli_path, ["msg", "finish", left, "failed"], env, timeout_s=30)
+        print(f"[worker:{CONFIG.get('agentId', 'agent')}] Recovered interrupted message {left}: {f.get('error') or 'finished as failed'}", flush=True)
+    try:
+        os.remove(MSG_STATE_FILE)
+    except Exception:
+        pass
+
+
+def run_helper_message_task(m, env):
+    cwd = expand_home(CONFIG.get("workingDir") or "")
+    if not os.path.isdir(cwd):
+        cwd = os.path.expanduser("~")
+    clients_dir = expand_home(CONFIG.get("sharedRepoDir") or "")
+    skills_dir = expand_home(CONFIG.get("skillsDir") or "")
+    access = "workspace-write" if CONFIG.get("msgAccess") == "workspace-write" else "read-only"
+    read_only = (access == "read-only")
+    try:
+        asked_ms = float(CONFIG.get("msgTimeoutMs") or 1800000)
+        timeout_s = min(max(asked_ms / 1000.0, 30.0), float(MSG_MAX_TIMEOUT_S))
+    except Exception:
+        timeout_s = 1800.0
+
+    msg_env = dict(env)
+    msg_env.update({
+        "MSG_ID": str(m.get("msg_id") or ""),
+        "MSG_FROM": str(m.get("from_agent") or ""),
+        "MSG_THREAD": str(m.get("thread_id") or ""),
+        "MSG_REPLY_TO": str(m.get("reply_to") or ""),
+        "RELAY_AGENT_ID": str(CONFIG.get("agentId") or ""),
+        "RELAY_CLIENTS_DIR": clients_dir,
+        "RELAY_SKILLS_DIR": skills_dir,
+    })
+
+    provider = str(CONFIG.get("provider") or "anthropic").lower()
+    if provider == "openai" and shutil.which("codex", path=msg_env.get("PATH")):
+        bin_path = resolve_bin("codex", msg_env)
+        args = [bin_path, "exec", "--sandbox", access, "--skip-git-repo-check", "--ephemeral", "--color", "never", "-"]
+    else:
+        bin_path = resolve_bin("claude", msg_env)
+        if read_only:
+            args = [
+                bin_path, "--print", "--no-session-persistence",
+                "--tools", "Read,Grep,Glob",
+                "--disallowedTools", "Bash,WebFetch,WebSearch,Edit,Write,NotebookEdit",
+            ]
+        else:
+            args = [bin_path, "--print", "--no-session-persistence", "--permission-mode", "acceptEdits"]
+        if clients_dir and os.path.isdir(clients_dir):
+            args += ["--add-dir", clients_dir]
+        if skills_dir and os.path.isdir(skills_dir):
+            args += ["--add-dir", skills_dir]
+
+    prompt_body = str(m.get("prompt") or "")
+    if read_only and not m.get("reply_to"):
+        sender = str(m.get("from_agent") or "the sender")
+        prompt_body += f"\\n\\n[Note: You are running in read-only mode without shell tools. Write your direct reply text as your response — the worker will automatically send it back to {sender}.]"
+
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=msg_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except Exception:
+        return False, "", read_only
+
+    try:
+        out, err = proc.communicate(input=prompt_body, timeout=timeout_s)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(2)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        return False, "", read_only
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+    if code != 0 and err:
+        print(f"[worker:{CONFIG.get('agentId', 'agent')}] message task {m.get('msg_id')} ended with {code}: {err[-300:]}", file=sys.stderr, flush=True)
+    return (code == 0), (out or "").strip()[:65536], read_only
+
+
+def start_helper_message_pump():
+    recovered = False
+    agent_id = CONFIG.get("agentId", "agent")
+    while True:
+        env = build_env()
+        cli_path = helper_cli_bin(env)
+        if not cli_path:
+            time.sleep(15.0)
+            continue
+        if not recovered:
+            recover_inflight_helper_message(cli_path, env)
+            recovered = True
+        if not EXEC_SLOT_LOCK.acquire(blocking=False):
+            time.sleep(2.0)
+            continue
+        try:
+            r = run_helper_cli(cli_path, ["msg", "take", "--wait", "3"], env, timeout_s=15)
+            msg = r.get("message") if isinstance(r, dict) else None
+            msg_id = str((msg or {}).get("msg_id") or "")
+            if msg and MSG_ID_RE.match(msg_id):
+                try:
+                    os.makedirs(os.path.dirname(MSG_STATE_FILE), mode=0o700, exist_ok=True)
+                    with open(MSG_STATE_FILE, "w", encoding="utf-8") as fh:
+                        fh.write(msg_id)
+                    os.chmod(MSG_STATE_FILE, 0o600)
+                except Exception:
+                    pass
+                print(f"[worker:{agent_id}] Running helper message {msg_id} from {msg.get('from_agent') or 'agent'}", flush=True)
+                ok, output, read_only = run_helper_message_task(msg, env)
+                if ok and read_only and not msg.get("reply_to") and msg.get("from_agent") and msg.get("thread_id"):
+                    reply_body = sanitize_msg_body(output)
+                    if reply_body:
+                        sent = run_helper_cli(
+                            cli_path,
+                            ["msg", "send", "--to", str(msg["from_agent"]), "--thread", str(msg["thread_id"]), "--reply-to", msg_id, "-"],
+                            env,
+                            timeout_s=30,
+                            stdin_text=reply_body,
+                        )
+                        if isinstance(sent, dict) and sent.get("error"):
+                            print(f"[worker:{agent_id}] auto-reply for {msg_id} failed: {sent.get('error')}", file=sys.stderr, flush=True)
+                        else:
+                            print(f"[worker:{agent_id}] Sent auto-reply for {msg_id} to {msg['from_agent']}", flush=True)
+                f = run_helper_cli(cli_path, ["msg", "finish", msg_id, "done" if ok else "failed"], env, timeout_s=30)
+                if isinstance(f, dict) and f.get("error"):
+                    print(f"[worker:{agent_id}] msg finish {msg_id}: {f.get('error')}", file=sys.stderr, flush=True)
+                try:
+                    os.remove(MSG_STATE_FILE)
+                except Exception:
+                    pass
+                continue
+        finally:
+            EXEC_SLOT_LOCK.release()
+        time.sleep(5.0 if isinstance(r, dict) and r.get("error") else 0.5)
+
+
 def main():
     agent_id = CONFIG.get("agentId", "agent")
     ws_url = to_ws_url(CONFIG.get("hubUrl", ""))
     retry = 1.5
+    threading.Thread(target=start_helper_message_pump, daemon=True).start()
 
     while True:
         ws = None
