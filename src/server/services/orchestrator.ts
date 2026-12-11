@@ -12,6 +12,7 @@ import {
   findChatTurnByIdempotencyKey,
   findProjectByIdempotencyKey,
   getAgent,
+  getChatTurn,
   getNeedsYouItem,
   getProject,
   getProjectWithStages,
@@ -215,6 +216,7 @@ export async function intakeProject(input: {
   callback_url?: string | null;
   idempotency_key?: string | null;
   skip_planning?: boolean;
+  async_planning?: boolean;
 }): Promise<{ project: ProjectWithStages; deduplicated: boolean }> {
   if (input.idempotency_key) {
     const existing = findProjectByIdempotencyKey(input.idempotency_key);
@@ -259,9 +261,26 @@ export async function intakeProject(input: {
   void dispatchWebhookEvent('project.created', { project }, project.callback_url);
 
   if (!input.skip_planning) {
-    // Run brief generation asynchronously or inline — inline is fast (<1s simulated, 3-6s LLM)
-    // and guarantees Yueh/API callers immediately get planned stages or planning state.
-    await planProject(project.id);
+    if (input.async_planning) {
+      updateProject(project.id, { state: 'planning' });
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      setImmediate(() => {
+        void planProject(project.id).catch((err) => {
+          const msg = (err as Error)?.message || String(err);
+          console.error(`[orchestrator] async planProject failed for ${project.id}:`, err);
+          logActivity(
+            'orchestrator',
+            'project.plan_failed',
+            `Planning failed: ${msg}`,
+            project.id
+          );
+          updateProject(project.id, { state: 'failed' });
+          eventBus.publish({ type: 'project.updated', projectId: project.id });
+        });
+      });
+    } else {
+      await planProject(project.id);
+    }
   }
 
   return {
@@ -2981,6 +3000,57 @@ function publishTurnEvent(turn: ChatTurn, ev: ReturnType<typeof appendChatTurnEv
   });
 }
 
+const activeConversationTurn = new Map<string, string>();
+const queuedConversationTurns = new Map<string, string[]>();
+
+function conversationQueueKey(agentId: string, conversationId: string | null): string {
+  return `${agentId}::${conversationId || '__default__'}`;
+}
+
+function beginChatTurnExecution(turn: ChatTurn): void {
+  const queueKey = conversationQueueKey(turn.agent_id, turn.conversation_id);
+  activeConversationTurn.set(queueKey, turn.id);
+  const runningTurn =
+    turn.status === 'running'
+      ? turn
+      : updateChatTurn(turn.id, { status: 'running' }) || { ...turn, status: 'running' as const };
+
+  const startedEv = appendChatTurnEvent(runningTurn.id, 'started', {
+    agent_id: runningTurn.agent_id,
+    turn_id: runningTurn.id,
+  });
+  publishTurnEvent(runningTurn, startedEv);
+
+  if (runningTurn.agent_id === 'orchestrator') {
+    void executeOrchestratorChatTurn(runningTurn);
+  } else {
+    void executeAgentChatTurn(runningTurn);
+  }
+}
+
+function finishChatTurnAndDrainQueue(
+  agentId: string,
+  conversationId: string | null,
+  turnId: string
+): void {
+  const queueKey = conversationQueueKey(agentId, conversationId);
+  if (activeConversationTurn.get(queueKey) !== turnId) return;
+  activeConversationTurn.delete(queueKey);
+
+  const queue = queuedConversationTurns.get(queueKey);
+  if (!queue || queue.length === 0) return;
+
+  while (queue.length > 0) {
+    const nextId = queue.shift()!;
+    if (queue.length === 0) queuedConversationTurns.delete(queueKey);
+    const nextTurn = getChatTurn(nextId);
+    if (nextTurn && nextTurn.status === 'queued') {
+      beginChatTurnExecution(nextTurn);
+      return;
+    }
+  }
+}
+
 export async function startChatTurn(input: {
   agent_id: string;
   conversation_id?: string | null;
@@ -2999,39 +3069,58 @@ export async function startChatTurn(input: {
       ? 'orchestrator'
       : input.agent_id.toLowerCase();
 
+  const conversationId = input.conversation_id || null;
+  const queueKey = conversationQueueKey(normalizedAgent, conversationId);
+  const isBusy = activeConversationTurn.has(queueKey);
+
   const turn = createChatTurn({
     agent_id: normalizedAgent,
-    conversation_id: input.conversation_id || null,
+    conversation_id: conversationId,
     project_id: input.project_id || null,
     prompt: input.prompt,
     files: input.files || [],
+    status: isBusy ? 'queued' : 'running',
     idempotency_key: input.idempotency_key || null,
   });
 
-  const startedEv = appendChatTurnEvent(turn.id, 'started', {
-    agent_id: normalizedAgent,
-    turn_id: turn.id,
-  });
-  publishTurnEvent(turn, startedEv);
-
-  if (normalizedAgent === 'orchestrator') {
-    void executeOrchestratorChatTurn(turn);
-  } else {
-    void executeAgentChatTurn(turn);
+  if (isBusy) {
+    const queue = queuedConversationTurns.get(queueKey) || [];
+    queue.push(turn.id);
+    queuedConversationTurns.set(queueKey, queue);
+    return { turn, deduplicated: false };
   }
 
+  beginChatTurnExecution(turn);
   return { turn, deduplicated: false };
 }
 
 export function cancelChatTurn(turnId: string): ChatTurn | null {
-  const turn = updateChatTurn(turnId, { status: 'cancelled' });
-  if (!turn) return null;
+  const existing = getChatTurn(turnId);
+  if (!existing) return null;
+  if (
+    existing.status === 'completed' ||
+    existing.status === 'failed' ||
+    existing.status === 'cancelled'
+  ) {
+    return existing;
+  }
+
+  const queueKey = conversationQueueKey(existing.agent_id, existing.conversation_id);
+  const queue = queuedConversationTurns.get(queueKey);
+  if (queue) {
+    const idx = queue.indexOf(turnId);
+    if (idx >= 0) queue.splice(idx, 1);
+    if (queue.length === 0) queuedConversationTurns.delete(queueKey);
+  }
+
+  const turn = updateChatTurn(turnId, { status: 'cancelled' })!;
   workerHub.cancel(turnId);
   const ev = appendChatTurnEvent(turnId, 'failed', {
     reason: 'cancelled',
     message: 'Turn cancelled by user.',
   });
   publishTurnEvent(turn, ev);
+  finishChatTurnAndDrainQueue(existing.agent_id, existing.conversation_id, existing.id);
   return turn;
 }
 
@@ -3117,14 +3206,18 @@ ${waiting.length ? waiting.map((w) => `- ${w.external_id}: ${w.title}`).join('\n
       completion?.text ||
       buildLocalOrchestratorReply(turn.prompt, projects, waiting, agents);
 
+    if (getChatTurn(turn.id)?.status === 'cancelled') return;
     updateChatTurn(turn.id, { status: 'completed', reply: replyText });
     const replyEv = appendChatTurnEvent(turn.id, 'reply', { text: replyText, files: [] });
     publishTurnEvent(turn, replyEv);
   } catch (err) {
+    if (getChatTurn(turn.id)?.status === 'cancelled') return;
     const msg = (err as Error).message || 'Orchestrator chat error';
     updateChatTurn(turn.id, { status: 'failed' });
     const ev = appendChatTurnEvent(turn.id, 'failed', { message: msg });
     publishTurnEvent(turn, ev);
+  } finally {
+    finishChatTurnAndDrainQueue(turn.agent_id, turn.conversation_id, turn.id);
   }
 }
 
@@ -3169,7 +3262,12 @@ function buildChatPromptWithHistory(
       const h = history[i];
       const userText = (h.prompt || '').trim().slice(0, 1800);
       const replyText = (h.reply || '').trim().slice(0, 1800);
-      const block = [`Luke: ${userText}`, replyText ? `${agentName}: ${replyText}` : '']
+      const assistantLine = replyText
+        ? `${agentName}: ${replyText}`
+        : h.status === 'running' || h.status === 'queued'
+          ? `${agentName}: (still in progress)`
+          : '';
+      const block = [`Luke: ${userText}`, assistantLine]
         .filter(Boolean)
         .join('\n');
       if (budget - block.length < 0 && lines.length > 0) break;
@@ -3401,6 +3499,7 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
     updateChatTurn(turn.id, { status: 'failed' });
     const ev = appendChatTurnEvent(turn.id, 'failed', { message: `Unknown agent '${turn.agent_id}'` });
     publishTurnEvent(turn, ev);
+    finishChatTurnAndDrainQueue(turn.agent_id, turn.conversation_id, turn.id);
     return;
   }
 
@@ -3425,6 +3524,7 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
         // Do not leak raw runner log lines (e.g. "[cami] Started in /Users/...") into Yueh chat progress
       },
       onAsk: (ask) => {
+        if (getChatTurn(turn.id)?.status === 'cancelled') return;
         const item = createStandaloneAgentAsk({
           agentId: agent.id,
           ask,
@@ -3443,42 +3543,52 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
         publishTurnEvent(turn, ev);
       },
       onComplete: (result) => {
-        const rawExtracted = extractInlineAsks(result.rawOutput || result.summary || '');
-        const summaryExtracted = extractInlineAsks(result.summary || '');
-        const allAsks = rawExtracted.asks.length > 0 ? rawExtracted.asks : summaryExtracted.asks;
-        for (const ask of allAsks) {
-          const item = createStandaloneAgentAsk({
-            agentId: agent.id,
-            ask,
-            conversationId: turn.conversation_id,
-            projectId: turn.project_id,
-            sourceTurnId: turn.id,
-            wakeAgent: true,
-          });
-          const askEv = appendChatTurnEvent(turn.id, 'ask', {
-            item_id: item.external_id,
-            needs_you_id: item.id,
-            title: item.title,
-            body: item.body,
-            options: item.options,
-          });
-          publishTurnEvent(turn, askEv);
-        }
+        try {
+          if (getChatTurn(turn.id)?.status === 'cancelled') return;
+          const rawExtracted = extractInlineAsks(result.rawOutput || result.summary || '');
+          const summaryExtracted = extractInlineAsks(result.summary || '');
+          const allAsks = rawExtracted.asks.length > 0 ? rawExtracted.asks : summaryExtracted.asks;
+          for (const ask of allAsks) {
+            const item = createStandaloneAgentAsk({
+              agentId: agent.id,
+              ask,
+              conversationId: turn.conversation_id,
+              projectId: turn.project_id,
+              sourceTurnId: turn.id,
+              wakeAgent: true,
+            });
+            const askEv = appendChatTurnEvent(turn.id, 'ask', {
+              item_id: item.external_id,
+              needs_you_id: item.id,
+              title: item.title,
+              body: item.body,
+              options: item.options,
+            });
+            publishTurnEvent(turn, askEv);
+          }
 
-        const cleanReply = summaryExtracted.cleaned || result.summary;
-        const replyFiles = collectReplyFilesForYueh(cleanReply, result.files);
-        updateChatTurn(turn.id, { status: 'completed', reply: cleanReply });
-        const ev = appendChatTurnEvent(turn.id, 'reply', {
-          text: cleanReply,
-          files: replyFiles,
-          artifacts: result.artifacts,
-        });
-        publishTurnEvent(turn, ev);
+          const cleanReply = summaryExtracted.cleaned || result.summary;
+          const replyFiles = collectReplyFilesForYueh(cleanReply, result.files);
+          updateChatTurn(turn.id, { status: 'completed', reply: cleanReply });
+          const ev = appendChatTurnEvent(turn.id, 'reply', {
+            text: cleanReply,
+            files: replyFiles,
+            artifacts: result.artifacts,
+          });
+          publishTurnEvent(turn, ev);
+        } finally {
+          finishChatTurnAndDrainQueue(turn.agent_id, turn.conversation_id, turn.id);
+        }
       },
       onError: (errMsg) => {
-        updateChatTurn(turn.id, { status: 'failed' });
-        const ev = appendChatTurnEvent(turn.id, 'failed', { message: errMsg });
-        publishTurnEvent(turn, ev);
+        try {
+          if (getChatTurn(turn.id)?.status === 'cancelled') return;
+          updateChatTurn(turn.id, { status: 'failed' });
+          const ev = appendChatTurnEvent(turn.id, 'failed', { message: errMsg });
+          publishTurnEvent(turn, ev);
+        } finally {
+          finishChatTurnAndDrainQueue(turn.agent_id, turn.conversation_id, turn.id);
+        }
       },
     }
   );
@@ -3491,7 +3601,7 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
     return;
   }
 
-  if (!dispatched) {
+  try {
     const workingEv = appendChatTurnEvent(turn.id, 'progress', {
       text: `${agent.name} is working on it`,
     });
@@ -3505,6 +3615,8 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
       overrideProvider: agent.provider === 'cli' ? 'anthropic' : agent.provider,
       overrideModel: agent.model,
     });
+
+    if (getChatTurn(turn.id)?.status === 'cancelled') return;
 
     if (completion?.text) {
       const replyFiles = collectReplyFilesForYueh(completion.text);
@@ -3520,6 +3632,14 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
       const ev = appendChatTurnEvent(turn.id, 'failed', { message: offlineMsg });
       publishTurnEvent(turn, ev);
     }
+  } catch (err) {
+    if (getChatTurn(turn.id)?.status === 'cancelled') return;
+    const msg = (err as Error)?.message || 'Agent chat error';
+    updateChatTurn(turn.id, { status: 'failed' });
+    const ev = appendChatTurnEvent(turn.id, 'failed', { message: msg });
+    publishTurnEvent(turn, ev);
+  } finally {
+    finishChatTurnAndDrainQueue(turn.agent_id, turn.conversation_id, turn.id);
   }
 }
 

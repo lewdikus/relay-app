@@ -683,6 +683,7 @@ yuehRouter.post('/projects', requireYuehAuth, async (req, res) => {
     attachments,
     assignees,
     idempotency_key,
+    async_planning: true,
   });
 
   const body: Record<string, unknown> = {

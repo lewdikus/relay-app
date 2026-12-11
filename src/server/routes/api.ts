@@ -315,6 +315,7 @@ apiRouter.post('/projects', async (req, res) => {
     team_overrides: typeof req.body?.team_overrides === 'string' ? req.body.team_overrides : '',
     auto_advance:
       typeof req.body?.auto_advance === 'boolean' ? req.body.auto_advance : undefined,
+    async_planning: true,
   });
   res.status(201).json({ project });
 });

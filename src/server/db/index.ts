@@ -27,6 +27,7 @@ import type {
   StageReviewEntry,
   StageStep,
   StatusDocSnapshot,
+  TurnStatus,
   YuehStageSummary,
 } from '../../shared/types.js';
 
@@ -384,6 +385,7 @@ function runColumnMigrations(): void {
   db.exec(`
     UPDATE needs_you_items SET change_seq = seq WHERE change_seq = 0;
     CREATE INDEX IF NOT EXISTS idx_items_change_seq ON needs_you_items(change_seq);
+    UPDATE chat_turns SET status = 'failed', updated_at = '${nowIso()}' WHERE status IN ('running', 'queued');
   `);
 }
 
@@ -2241,13 +2243,15 @@ export function createChatTurn(input: {
   project_id?: string | null;
   prompt: string;
   files?: ProjectAttachment[];
+  status?: TurnStatus;
   idempotency_key?: string | null;
 }): ChatTurn {
   const id = makeId('trn');
   const now = nowIso();
+  const status: TurnStatus = input.status || 'running';
   db.prepare(`
     INSERT INTO chat_turns (id, agent_id, conversation_id, project_id, prompt, files, status, reply, idempotency_key, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
   `).run(
     id,
     input.agent_id,
@@ -2255,6 +2259,7 @@ export function createChatTurn(input: {
     input.project_id || null,
     input.prompt,
     JSON.stringify(input.files || []),
+    status,
     input.idempotency_key || null,
     now,
     now
@@ -2286,21 +2291,49 @@ export function listConversationHistory(
   excludeTurnId: string,
   limit = 16
 ): ChatTurn[] {
+  const current = db
+    .prepare('SELECT rowid FROM chat_turns WHERE id = ?')
+    .get(excludeTurnId) as { rowid: number } | undefined;
+  const maxRowId = current?.rowid;
+
   const rows = conversationId
-    ? (db
-        .prepare(
-          `SELECT * FROM chat_turns
-           WHERE agent_id = ? AND conversation_id = ? AND id != ? AND status = 'completed'
-           ORDER BY created_at DESC LIMIT ?`
-        )
-        .all(agentId, conversationId, excludeTurnId, limit) as Record<string, unknown>[])
-    : (db
-        .prepare(
-          `SELECT * FROM chat_turns
-           WHERE agent_id = ? AND conversation_id IS NULL AND id != ? AND status = 'completed'
-           ORDER BY created_at DESC LIMIT ?`
-        )
-        .all(agentId, excludeTurnId, limit) as Record<string, unknown>[]);
+    ? maxRowId !== undefined
+      ? (db
+          .prepare(
+            `SELECT * FROM chat_turns
+             WHERE agent_id = ? AND conversation_id = ? AND id != ? AND rowid < ?
+               AND status IN ('completed', 'running', 'queued')
+             ORDER BY rowid DESC LIMIT ?`
+          )
+          .all(agentId, conversationId, excludeTurnId, maxRowId, limit) as Record<
+          string,
+          unknown
+        >[])
+      : (db
+          .prepare(
+            `SELECT * FROM chat_turns
+             WHERE agent_id = ? AND conversation_id = ? AND id != ?
+               AND status IN ('completed', 'running', 'queued')
+             ORDER BY rowid DESC LIMIT ?`
+          )
+          .all(agentId, conversationId, excludeTurnId, limit) as Record<string, unknown>[])
+    : maxRowId !== undefined
+      ? (db
+          .prepare(
+            `SELECT * FROM chat_turns
+             WHERE agent_id = ? AND conversation_id IS NULL AND id != ? AND rowid < ?
+               AND status IN ('completed', 'running', 'queued')
+             ORDER BY rowid DESC LIMIT ?`
+          )
+          .all(agentId, excludeTurnId, maxRowId, limit) as Record<string, unknown>[])
+      : (db
+          .prepare(
+            `SELECT * FROM chat_turns
+             WHERE agent_id = ? AND conversation_id IS NULL AND id != ?
+               AND status IN ('completed', 'running', 'queued')
+             ORDER BY rowid DESC LIMIT ?`
+          )
+          .all(agentId, excludeTurnId, limit) as Record<string, unknown>[]);
   return rows.map(mapTurn).reverse();
 }
 
@@ -2412,11 +2445,11 @@ export function hasRunningTurnInConversation(
   const row = conversationId
     ? db
         .prepare(
-          `SELECT id FROM chat_turns WHERE agent_id = ? AND conversation_id = ? AND status = 'running' LIMIT 1`
+          `SELECT id FROM chat_turns WHERE agent_id = ? AND conversation_id = ? AND status IN ('queued', 'running') LIMIT 1`
         )
         .get(agentId, conversationId)
     : db
-        .prepare(`SELECT id FROM chat_turns WHERE agent_id = ? AND status = 'running' LIMIT 1`)
+        .prepare(`SELECT id FROM chat_turns WHERE agent_id = ? AND status IN ('queued', 'running') LIMIT 1`)
         .get(agentId);
   return Boolean(row);
 }

@@ -259,10 +259,10 @@ export function ChatView({
 
                     {/* Agent reply */}
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      {turn.status === 'running' ? (
+                      {turn.status === 'running' || turn.status === 'queued' ? (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 14, color: 'var(--muted)' }}>
                           <RelayMark size={14} flip />
-                          <span>Thinking…</span>
+                          <span>{turn.status === 'queued' ? 'Queued…' : 'Thinking…'}</span>
                           <button
                             type="button"
                             onClick={() =>

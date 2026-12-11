@@ -271,7 +271,7 @@ export interface NeedsYouItem {
   updated_at: string;
 }
 
-export type TurnStatus = 'running' | 'completed' | 'failed' | 'cancelled';
+export type TurnStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type TurnEventType = 'started' | 'progress' | 'reply' | 'ask' | 'failed';
 
 export interface ChatTurn {
