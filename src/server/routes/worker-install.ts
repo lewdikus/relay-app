@@ -1248,7 +1248,7 @@ async function startHelperMessagePump() {
       await sleepMs(2000);
       continue;
     }
-    const r = await runHelperCliAsync(cliPath, ['msg', 'take', '--wait', '3'], env, 15_000);
+    const r = await runHelperCliAsync(cliPath, ['msg', 'take'], env, 15_000);
     if (r && r.message && MSG_ID_RE.test(String(r.message.msg_id || ''))) {
       msgPumpBusy = true;
       try {
@@ -1285,7 +1285,7 @@ async function startHelperMessagePump() {
       }
     } else {
       releaseSlot();
-      await sleepMs(r && r.error ? 5000 : 500);
+      await sleepMs(r && r.error ? 5000 : 3000);
     }
   }
 }
@@ -1971,7 +1971,7 @@ def start_helper_message_pump():
             time.sleep(2.0)
             continue
         try:
-            r = run_helper_cli(cli_path, ["msg", "take", "--wait", "3"], env, timeout_s=15)
+            r = run_helper_cli(cli_path, ["msg", "take"], env, timeout_s=15)
             msg = r.get("message") if isinstance(r, dict) else None
             msg_id = str((msg or {}).get("msg_id") or "")
             if msg and MSG_ID_RE.match(msg_id):
@@ -2008,7 +2008,7 @@ def start_helper_message_pump():
                 continue
         finally:
             EXEC_SLOT_LOCK.release()
-        time.sleep(5.0 if isinstance(r, dict) and r.get("error") else 0.5)
+        time.sleep(5.0 if isinstance(r, dict) and r.get("error") else 3.0)
 
 
 def main():
