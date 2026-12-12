@@ -390,6 +390,8 @@ async function callGeminiCli(
 
     if (isAgy) {
       args.push('--dangerously-skip-permissions');
+      const eff = effort ? normalizeEffort(effort) : null;
+      let agyModel = '';
       if (
         cleanModel &&
         cleanModel !== 'default' &&
@@ -397,10 +399,14 @@ async function callGeminiCli(
         !cleanModel.includes('claude') &&
         !cleanModel.includes('gpt')
       ) {
-        args.push('--model', cleanModel);
+        agyModel =
+          eff && /-(low|medium|high|xhigh)$/i.test(cleanModel)
+            ? cleanModel.replace(/-(low|medium|high|xhigh)$/i, `-${eff}`)
+            : cleanModel;
+        args.push('--model', agyModel);
       }
-      if (effort) {
-        args.push('--effort', normalizeEffort(effort));
+      if (eff && (!agyModel || !/-(low|medium|high|xhigh)$/i.test(agyModel))) {
+        args.push('--effort', eff);
       }
       args.push('--print', combined);
     } else {

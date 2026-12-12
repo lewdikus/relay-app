@@ -589,6 +589,8 @@ function runTask(msg) {
     if (hasBin('agy', env)) {
       bin = resolveBin('agy', env);
       args = ['--dangerously-skip-permissions'];
+      const eff = normalizeEffort(effort);
+      let agyModel = '';
       if (
         model &&
         model !== 'default' &&
@@ -596,9 +598,14 @@ function runTask(msg) {
         !model.includes('claude') &&
         !model.includes('gpt')
       ) {
-        args.push('--model', model);
+        agyModel = /-(low|medium|high|xhigh)$/i.test(model)
+          ? model.replace(/-(low|medium|high|xhigh)$/i, '-' + eff)
+          : model;
+        args.push('--model', agyModel);
       }
-      args.push('--effort', normalizeEffort(effort));
+      if (!agyModel || !/-(low|medium|high|xhigh)$/i.test(agyModel)) {
+        args.push('--effort', eff);
+      }
       if (clientsDir && fs.existsSync(clientsDir)) args.push('--add-dir', clientsDir);
       if (skillsDir && fs.existsSync(skillsDir)) args.push('--add-dir', skillsDir);
       if (fs.existsSync(outDir)) args.push('--add-dir', outDir);
@@ -1710,9 +1717,14 @@ def _run_task_locked(ws, msg):
         if agy_path:
             bin_path = agy_path
             args = [bin_path, "--dangerously-skip-permissions"]
-            if model and model != "default" and not model.startswith("gemini-2.5-"):
-                args += ["--model", model]
-            args += ["--effort", normalize_effort(effort), "--print", prompt]
+            eff = normalize_effort(effort)
+            agy_model = ""
+            if model and model != "default" and not model.startswith("gemini-2.5-") and "claude" not in model and "gpt" not in model:
+                agy_model = re.sub(r"-(low|medium|high|xhigh)$", f"-{eff}", model, flags=re.I) if re.search(r"-(low|medium|high|xhigh)$", model, re.I) else model
+                args += ["--model", agy_model]
+            if not agy_model or not re.search(r"-(low|medium|high|xhigh)$", agy_model, re.I):
+                args += ["--effort", eff]
+            args += ["--print", prompt]
         else:
             bin_path = resolve_bin("gemini", env)
             args = [bin_path, "--yolo"]
