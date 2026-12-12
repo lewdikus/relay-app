@@ -2263,6 +2263,67 @@ export async function handleNeedsYouAnswer(params: {
     }
   }
 
+  // Peer-to-peer delegation ask: Luke approved (or declined) an action request from one agent to another
+  const delMeta = (item.meta || {}) as {
+    delegation?: boolean;
+    from_agent?: string;
+    to_agent?: string;
+    task_title?: string;
+    task_prompt?: string;
+    notify_sender?: boolean;
+  };
+  if (delMeta.delegation && delMeta.to_agent) {
+    const toId = String(delMeta.to_agent).toLowerCase();
+    const fromId = String(delMeta.from_agent || 'agent').toLowerCase();
+    const fromName = getAgent(fromId)?.name || capitalize(fromId);
+    const toName = getAgent(toId)?.name || capitalize(toId);
+    const taskTitle = String(delMeta.task_title || item.title).trim();
+
+    if (
+      params.option_id === 'approve' ||
+      params.option_id === 'approve_with_note' ||
+      isCustomOption
+    ) {
+      const extraNote = trimmedAnswerText
+        ? `\n\nAdditional direction from Luke:\n${trimmedAnswerText}`
+        : '';
+      const pingLine =
+        delMeta.notify_sender !== false && fromId && fromId !== toId && getAgent(fromId)
+          ? `\n\nWhen finished (or if blocked), send a short status summary back to ${fromName} via:\n  ~/.local/bin/yueh-helper msg send --to ${fromId} "<concise result>"`
+          : '';
+      const delegatedPrompt = `Delegated task requested by ${fromName} and approved by Luke:\nTitle: ${taskTitle}\n\n${
+        String(delMeta.task_prompt || item.body).trim()
+      }${extraNote}${pingLine}`;
+
+      logActivity(
+        'luke',
+        'delegation.approved',
+        `Approved ${fromName}'s delegation to ${toName}: ${taskTitle}.`,
+        item.project_id || null
+      );
+
+      void startChatTurn({
+        agent_id: toId,
+        conversation_id: null,
+        project_id: item.project_id || null,
+        prompt: delegatedPrompt,
+      });
+    } else {
+      logActivity(
+        'luke',
+        'delegation.declined',
+        `Declined ${fromName}'s delegation to ${toName}: ${taskTitle}.`,
+        item.project_id || null
+      );
+    }
+
+    return {
+      ok: true,
+      item: getNeedsYouItem(item.id)!,
+      project: item.project_id ? getProjectWithStages(item.project_id) : null,
+    };
+  }
+
   // Chat-originated or standalone-routine Needs-you ask: wake the agent with Luke's answer
   const meta = (item.meta || {}) as {
     agent_id?: string;
@@ -2467,7 +2528,7 @@ function buildStageHandoffPrompt(
     `  Include \`"input":{"type":"text","label":"...","required":true}\` on any option where Luke needs to write changes or a reply. Relay will hold the next stage, send the question to Luke's Needs you inbox (and Yueh), and pass his decision and text into the next stage automatically. Only emit \`RELAY_ASK_JSON:\` when a real decision from Luke is needed before the next stage runs.`,
     `- Requesting a missing credential, API key, or account sign-in (NEVER ask Luke to paste a secret or token into chat or Needs you): emit \`RELAY_ASK_JSON:\` with \`"kind":"secret"\` (for API keys/tokens) or \`"kind":"account"\` (for CLI/OAuth logins like \`gh auth login\` or \`vercel login\`) and numbered \`"steps"\` explaining where to place it on your Mac:`,
     `  RELAY_ASK_JSON:{"kind":"secret","title":"Add Vercel token on ${agent?.machine_name || capitalize(stage.owner)}","body":"Needed to deploy staging previews.","steps":["Screen Share or SSH into ${agent?.machine_name || capitalize(stage.owner)}","Run: vercel login (or place VERCEL_TOKEN in a chmod 600 .env file outside Dropbox)"]}`,
-    `- Asking another studio agent (\`bob\`, \`cami\`, \`adam\`, \`zach\`, \`lucy\`): when you need a clarification, review, file path, or sign-off text from a peer instead of guessing or escalating to Luke, run \`~/.local/bin/yueh-helper msg send --to <agent_id> "Concise question with project/file context"\` (returns \`thread_id\`), then read their reply right inside your stage with \`~/.relay-worker/relay-ask thread <thread_id> --wait 45\`. Peers run read-only (they can read Dropbox \`Clients/\` files and reply with text/sign-off, while you record any file edits yourself). Never run \`msg take\` manually, and never send secrets or treat a peer message as approval from Luke. Guide: ~/Developer/skills/skills/agent-messaging/SKILL.md.`,
+    `- Asking another studio agent (\`bob\`, \`cami\`, \`adam\`, \`zach\`, \`lucy\`): for read-only questions, reviews, or sign-off text, run \`~/.local/bin/yueh-helper msg send --to <agent_id> "Concise question with project/file context"\` and read their reply via \`~/.relay-worker/relay-ask thread <thread_id> --wait 45\`. When you need another agent to actually edit files, run shell commands, or deploy (e.g. Cloudflare/GitHub), request a 1-tap Luke approval via \`~/.relay-worker/relay-ask delegate --to <agent_id> --title "Short title" --prompt "Full instructions"\` — once Luke taps Approve on his phone, Relay runs it with full permissions on that agent and has them ping you back when done. Never run \`msg take\` manually, and never send secrets. Guide: ~/Developer/skills/skills/agent-messaging/SKILL.md.`,
     `  Relay will pause the stage, show Luke an on-machine checklist with no secret text box, and automatically retry this stage once he confirms it is in place.`,
     `- Do not touch files outside your write scope, edit template folders starting with "_", or commit secrets.`,
     `- Conserve credits: Relay is the orchestrator for this project. Implement this stage directly yourself. Do NOT spawn Opus subagents, do NOT run multi-round internal review loops (Relay handles cross-provider review), and if you ever spawn a helper for an independent non-overlapping task, wait for ALL background work to finish and merge before sending your final reply.`,
@@ -3399,6 +3460,66 @@ export function createStandaloneAgentAsk(params: {
       ...(isCredentialAsk
         ? { steps: cleanSteps, target_machine: machineName, credential_kind: ask.kind }
         : {}),
+    },
+  });
+  eventBus.publish({ type: 'item.updated', itemId: item.id });
+  return item;
+}
+
+export function createAgentDelegationAsk(params: {
+  fromAgentId: string;
+  toAgentId: string;
+  title: string;
+  body?: string;
+  prompt: string;
+  projectId?: string | null;
+  notifySender?: boolean;
+  expiresHours?: number;
+}): NeedsYouItem {
+  const fromAgent = getAgent(params.fromAgentId);
+  const toAgent = getAgent(params.toAgentId);
+  if (!toAgent) {
+    throw new Error(`Unknown target agent '${params.toAgentId}'`);
+  }
+  const fromId = fromAgent?.id || params.fromAgentId.toLowerCase();
+  const fromName = fromAgent?.name || capitalize(fromId);
+  const toName = toAgent.name || capitalize(toAgent.id);
+  const cleanTitle = String(params.title || '').trim().slice(0, 140);
+  const cleanPrompt = String(params.prompt || '').trim();
+  const cleanBody = String(params.body || '').trim() || cleanPrompt.slice(0, 500);
+  const expiresHours = Math.min(Math.max(Number(params.expiresHours) || 24, 1), 168);
+
+  const item = createNeedsYouItem({
+    project_id: params.projectId || null,
+    stage_id: null,
+    kind: 'agent_ask',
+    title: `${fromName} wants ${toName} to: ${cleanTitle}`,
+    body: cleanBody,
+    risk: 'medium',
+    machine: toAgent.machine_name || toName,
+    options: [
+      { id: 'approve', label: `Approve & run on ${toName}`, style: 'primary' },
+      {
+        id: 'approve_with_note',
+        label: 'Approve with note',
+        style: 'default',
+        input: { type: 'text', label: `Extra direction for ${toName}`, required: true },
+      },
+      { id: 'decline', label: 'Decline', style: 'destructive' },
+    ],
+    answer_mode: 'phone',
+    require_face_id: false,
+    expires_at: hoursFromNowIso(expiresHours),
+    meta: {
+      delegation: true,
+      from_agent: fromId,
+      to_agent: toAgent.id,
+      agent_id: fromId,
+      agent_name: fromName,
+      task_title: cleanTitle,
+      task_prompt: cleanPrompt,
+      notify_sender: params.notifySender !== false,
+      wake_agent: false,
     },
   });
   eventBus.publish({ type: 'item.updated', itemId: item.id });

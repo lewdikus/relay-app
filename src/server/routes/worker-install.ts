@@ -11,7 +11,7 @@ import {
   UPLOADS_DIR,
 } from '../db/index.js';
 import { getMimeType } from '../services/dropbox-preview.js';
-import { createStandaloneAgentAsk } from '../services/orchestrator.js';
+import { createAgentDelegationAsk, createStandaloneAgentAsk } from '../services/orchestrator.js';
 import { helperHubService } from '../services/helper-hub-service.js';
 import type { ItemOptionInput } from '../../shared/types.js';
 
@@ -2709,12 +2709,91 @@ def run_thread_cmd(argv):
         print(resp.read().decode("utf-8"))
 
 
+def run_delegate_cmd(argv):
+    dp = argparse.ArgumentParser(
+        prog="relay-ask delegate",
+        description="Ask Luke for 1-tap phone approval to run a full-access task on another studio agent.",
+    )
+    dp.add_argument("--to", required=True, help="Target agent id (bob, cami, adam, zach, lucy)")
+    dp.add_argument("--title", required=True, help="Short task title for Luke's approval card")
+    dp.add_argument("--body", default="", help="Concise summary shown on Luke's approval card")
+    dp.add_argument("--prompt", default="", help="Full task instructions for the target agent (defaults to --body)")
+    dp.add_argument("--prompt-file", default="", help="Read full task instructions from a file")
+    dp.add_argument("--project-id", default=None, help="Optional Relay project_id")
+    dp.add_argument("--expires-hours", type=int, default=24)
+    dp.add_argument("--no-notify", action="store_true", help="Do not ask the target agent to ping you when done")
+    dp.add_argument("--wait", action="store_true", help="Poll until Luke approves or declines and print JSON result")
+    dp.add_argument("--poll-seconds", type=int, default=5)
+    dargs = dp.parse_args(argv)
+
+    if not os.path.exists(CFG_PATH):
+        print("Missing ~/.relay-worker/config.json", file=sys.stderr)
+        sys.exit(1)
+    with open(CFG_PATH, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    hub = str(cfg.get("hubUrl") or "").rstrip("/")
+    token = str(cfg.get("token") or cfg.get("workerToken") or "")
+    from_agent = str(cfg.get("agentId") or "agent")
+
+    prompt_text = dargs.prompt.replace("\\\\n", "\\n")
+    if dargs.prompt_file:
+        with open(os.path.expanduser(dargs.prompt_file), "r", encoding="utf-8") as pfh:
+            prompt_text = pfh.read()
+    body_text = dargs.body.replace("\\\\n", "\\n")
+    if not prompt_text:
+        prompt_text = body_text
+    if not prompt_text:
+        print("Provide --prompt, --prompt-file, or --body", file=sys.stderr)
+        sys.exit(2)
+
+    payload = {
+        "from_agent": from_agent,
+        "to_agent": dargs.to.strip().lower(),
+        "title": dargs.title.strip(),
+        "body": body_text,
+        "prompt": prompt_text,
+        "project_id": dargs.project_id,
+        "notify_sender": not bool(dargs.no_notify),
+        "expires_hours": dargs.expires_hours,
+    }
+
+    req = urllib.request.Request(
+        hub + "/worker/delegate",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        created = json.loads(resp.read().decode("utf-8"))
+
+    if not dargs.wait:
+        print(json.dumps(created))
+        return
+
+    poll_url = hub + created["poll_url"]
+    while True:
+        time.sleep(max(2, dargs.poll_seconds))
+        preq = urllib.request.Request(poll_url, headers={"Authorization": "Bearer " + token})
+        with urllib.request.urlopen(preq, timeout=20) as presp:
+            status = json.loads(presp.read().decode("utf-8"))
+        if status.get("state") != "waiting":
+            print(json.dumps(status))
+            return
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "thread":
         run_thread_cmd(sys.argv[2:])
         return
+    if len(sys.argv) >= 2 and sys.argv[1] == "delegate":
+        run_delegate_cmd(sys.argv[2:])
+        return
 
-    p = argparse.ArgumentParser(description="Raise a Relay Needs-you ask to Luke's phone (Yueh), or read an agent message thread via: relay-ask thread <thr_...> [--wait 45].")
+    p = argparse.ArgumentParser(description="Raise a Relay Needs-you ask to Luke's phone (Yueh), read an agent message thread via: relay-ask thread <thr_...> [--wait 45], or delegate a full-access task via: relay-ask delegate --to <agent> --title ... --prompt ...")
     p.add_argument("--title", required=True, help="Short decision title")
     p.add_argument("--body", default="", help="Context for Luke")
     p.add_argument("--kind", choices=["question", "secret", "account"], default="question")
@@ -2784,6 +2863,47 @@ def main():
 if __name__ == "__main__":
     main()
 `;
+
+workerInstallRouter.post('/delegate', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+  const fromAgent = String(req.body?.from_agent || req.body?.agent_id || '').trim().toLowerCase();
+  const toAgent = String(req.body?.to_agent || '').trim().toLowerCase();
+  const title = String(req.body?.title || '').trim();
+  const prompt = String(req.body?.prompt || req.body?.body || '').trim();
+  const body = String(req.body?.body || '').trim();
+  if (!fromAgent || !toAgent || !title || !prompt) {
+    res.status(400).json({ error: 'from_agent, to_agent, title, and prompt are required.' });
+    return;
+  }
+  if (fromAgent === toAgent) {
+    res.status(400).json({ error: 'from_agent and to_agent must be different agents.' });
+    return;
+  }
+  try {
+    const item = createAgentDelegationAsk({
+      fromAgentId: fromAgent,
+      toAgentId: toAgent,
+      title,
+      body: body || undefined,
+      prompt,
+      projectId: typeof req.body?.project_id === 'string' ? req.body.project_id : null,
+      notifySender: req.body?.notify_sender !== false,
+      expiresHours: Number(req.body?.expires_hours) || 24,
+    });
+    res.status(201).json({
+      item_id: item.id,
+      external_id: item.external_id,
+      state: item.state,
+      to_agent: toAgent,
+      poll_url: `/worker/asks/${item.id}`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
 
 workerInstallRouter.get('/threads/:threadId', async (req, res) => {
   if (!isValidWorkerBearer(req.headers.authorization)) {
