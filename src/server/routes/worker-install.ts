@@ -1007,6 +1007,8 @@ function messageCommandArgs({ provider, access, clientsDir = '', skillsDir = '',
     'default',
     '--tools',
     tools,
+    '--allowedTools',
+    tools,
     '--disallowedTools',
     'Bash',
     'WebFetch',
@@ -1143,11 +1145,87 @@ async function recoverInflightHelperMessage(cliPath, env) {
   try { fs.rmSync(MSG_STATE_FILE, { force: true }); } catch {}
 }
 
+function hydrateClientsFile(absPath) {
+  try {
+    const fd = fs.openSync(absPath, 'r');
+    try {
+      const buf = Buffer.alloc(1);
+      fs.readSync(fd, buf, 0, 1, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return;
+  } catch (err) {
+    const code = err && err.code;
+    if (code === 'EDEADLK' || code === 'EAGAIN' || code === 'ETIMEDOUT') {
+      try {
+        spawnSync('/usr/bin/brctl', ['download', absPath], { timeout: 15000, stdio: 'ignore' });
+      } catch {}
+      for (let i = 0; i < 10; i++) {
+        try {
+          const fd = fs.openSync(absPath, 'r');
+          try {
+            const buf = Buffer.alloc(1);
+            fs.readSync(fd, buf, 0, 1, 0);
+          } finally {
+            fs.closeSync(fd);
+          }
+          return;
+        } catch {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+        }
+      }
+    }
+  }
+}
+
+function hydrateMentionedClientsFiles(promptText, clientsDir) {
+  if (!clientsDir || !fs.existsSync(clientsDir)) return;
+  const root = path.resolve(clientsDir);
+  const candidates = new Set();
+  const dirsToScan = new Set();
+  const re = /(?:Clients\/)?([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)/g;
+  let m;
+  while ((m = re.exec(String(promptText || ''))) !== null) {
+    const rel = m[1].replace(/^\/+/, '');
+    const resolved = path.resolve(root, rel);
+    if (resolved !== root && resolved.startsWith(root + path.sep)) {
+      candidates.add(resolved);
+      dirsToScan.add(path.dirname(resolved));
+    }
+  }
+  const files = new Set();
+  for (const p of candidates) {
+    if (files.size >= 20) break;
+    try {
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) continue;
+      if (st.isFile() && st.size <= 5 * 1024 * 1024) files.add(p);
+      else if (st.isDirectory()) dirsToScan.add(p);
+    } catch {}
+  }
+  for (const dir of dirsToScan) {
+    if (files.size >= 20) break;
+    if (dir !== root && !dir.startsWith(root + path.sep)) continue;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (files.size >= 20) break;
+        if (!/\\.(md|txt|json|csv|yml|yaml)$/i.test(name)) continue;
+        const p = path.join(dir, name);
+        const st = fs.lstatSync(p);
+        if (!st.isSymbolicLink() && st.isFile() && st.size <= 5 * 1024 * 1024) files.add(p);
+      }
+    } catch {}
+  }
+  for (const f of files) hydrateClientsFile(f);
+}
+
 function runHelperMessageTask(m, env) {
   return new Promise((resolve) => {
     const cwd = expandHome(config.workingDir) || process.cwd();
     const clientsDir = expandHome(config.sharedRepoDir || '');
     const skillsDir = expandHome(config.skillsDir || '');
+    hydrateMentionedClientsFiles(m.prompt, clientsDir);
     const askedTimeout = Number(config.msgTimeoutMs || 1800_000);
     const timeoutMs = Number.isFinite(askedTimeout) && askedTimeout > 0
       ? Math.min(askedTimeout, MSG_MAX_TIMEOUT_MS)
@@ -1870,12 +1948,81 @@ def recover_inflight_helper_message(cli_path, env):
         pass
 
 
+def hydrate_clients_file(abs_path):
+    try:
+        with open(abs_path, "rb") as fh:
+            fh.read(1)
+        return
+    except OSError:
+        pass
+    try:
+        subprocess.run(["/usr/bin/brctl", "download", abs_path], timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+    for _ in range(10):
+        try:
+            with open(abs_path, "rb") as fh:
+                fh.read(1)
+            return
+        except OSError:
+            time.sleep(0.3)
+
+
+def hydrate_mentioned_clients_files(prompt_text, clients_dir):
+    if not clients_dir or not os.path.isdir(clients_dir):
+        return
+    root = os.path.realpath(clients_dir)
+    candidates = set()
+    dirs_to_scan = set()
+    for m in re.finditer(r"(?:Clients/)?([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)", str(prompt_text or "")):
+        rel = m.group(1).lstrip("/")
+        resolved = os.path.abspath(os.path.join(root, rel))
+        if resolved != root and resolved.startswith(root + os.sep):
+            candidates.add(resolved)
+            dirs_to_scan.add(os.path.dirname(resolved))
+    files = []
+    seen = set()
+    for p in candidates:
+        if len(files) >= 20:
+            break
+        try:
+            if os.path.islink(p):
+                continue
+            if os.path.isfile(p) and os.path.getsize(p) <= 5 * 1024 * 1024 and p not in seen:
+                seen.add(p)
+                files.append(p)
+            elif os.path.isdir(p):
+                dirs_to_scan.add(p)
+        except OSError:
+            pass
+    for d in dirs_to_scan:
+        if len(files) >= 20:
+            break
+        if d != root and not d.startswith(root + os.sep):
+            continue
+        try:
+            for name in os.listdir(d):
+                if len(files) >= 20:
+                    break
+                if not re.search(r"\\.(md|txt|json|csv|yml|yaml)$", name, re.I):
+                    continue
+                p = os.path.join(d, name)
+                if not os.path.islink(p) and os.path.isfile(p) and os.path.getsize(p) <= 5 * 1024 * 1024 and p not in seen:
+                    seen.add(p)
+                    files.append(p)
+        except OSError:
+            pass
+    for f in files:
+        hydrate_clients_file(f)
+
+
 def run_helper_message_task(m, env):
     cwd = expand_home(CONFIG.get("workingDir") or "")
     if not os.path.isdir(cwd):
         cwd = os.path.expanduser("~")
     clients_dir = expand_home(CONFIG.get("sharedRepoDir") or "")
     skills_dir = expand_home(CONFIG.get("skillsDir") or "")
+    hydrate_mentioned_clients_files(m.get("prompt"), clients_dir)
     access = "workspace-write" if CONFIG.get("msgAccess") == "workspace-write" else "read-only"
     read_only = (access == "read-only")
     try:
@@ -1904,11 +2051,23 @@ def run_helper_message_task(m, env):
         if read_only:
             args = [
                 bin_path, "--print", "--no-session-persistence",
+                "--permission-mode", "default",
                 "--tools", "Read,Grep,Glob",
-                "--disallowedTools", "Bash,WebFetch,WebSearch,Edit,Write,NotebookEdit",
+                "--allowedTools", "Read,Grep,Glob",
+                "--disallowedTools", "Bash", "WebFetch", "WebSearch", "Edit", "Write", "NotebookEdit",
+                "--model", "sonnet",
+                "--effort", "medium",
             ]
         else:
-            args = [bin_path, "--print", "--no-session-persistence", "--permission-mode", "acceptEdits"]
+            args = [
+                bin_path, "--print", "--no-session-persistence",
+                "--permission-mode", "default",
+                "--tools", "Read,Grep,Glob,Edit,Write",
+                "--allowedTools", "Read,Grep,Glob,Edit,Write",
+                "--disallowedTools", "Bash", "WebFetch", "WebSearch",
+                "--model", "sonnet",
+                "--effort", "medium",
+            ]
         if clients_dir and os.path.isdir(clients_dir):
             args += ["--add-dir", clients_dir]
         if skills_dir and os.path.isdir(skills_dir):
@@ -2511,8 +2670,39 @@ def parse_option(raw):
     return {"id": opt_id, "label": label, "style": style}
 
 
+def run_thread_cmd(argv):
+    tp = argparse.ArgumentParser(
+        prog="relay-ask thread",
+        description="Read an agent-to-agent message thread (and optionally wait for a reply).",
+    )
+    tp.add_argument("thread_id", help="Thread id (thr_...)")
+    tp.add_argument("--wait", type=int, default=0, help="Seconds to wait for a reply (0-60)")
+    tp.add_argument("--min-messages", type=int, default=2, help="Wait until at least N messages exist")
+    targs = tp.parse_args(argv)
+
+    if not os.path.exists(CFG_PATH):
+        print("Missing ~/.relay-worker/config.json", file=sys.stderr)
+        sys.exit(1)
+    with open(CFG_PATH, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    hub = str(cfg.get("hubUrl") or "").rstrip("/")
+    token = str(cfg.get("token") or cfg.get("workerToken") or "")
+    agent_id = str(cfg.get("agentId") or "agent")
+    wait_s = max(0, min(int(targs.wait or 0), 60))
+    min_m = max(1, min(int(targs.min_messages or 2), 50))
+    url = f"{hub}/worker/threads/{targs.thread_id}?agent={agent_id}&wait={wait_s}&min_messages={min_m}"
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(req, timeout=wait_s + 25) as resp:
+        print(resp.read().decode("utf-8"))
+
+
 def main():
-    p = argparse.ArgumentParser(description="Raise a Relay Needs-you ask to Luke's phone (Yueh).")
+    if len(sys.argv) >= 2 and sys.argv[1] == "thread":
+        run_thread_cmd(sys.argv[2:])
+        return
+
+    p = argparse.ArgumentParser(description="Raise a Relay Needs-you ask to Luke's phone (Yueh), or read an agent message thread via: relay-ask thread <thr_...> [--wait 45].")
     p.add_argument("--title", required=True, help="Short decision title")
     p.add_argument("--body", default="", help="Context for Luke")
     p.add_argument("--kind", choices=["question", "secret", "account"], default="question")
@@ -2582,6 +2772,52 @@ def main():
 if __name__ == "__main__":
     main()
 `;
+
+workerInstallRouter.get('/threads/:threadId', async (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+  const threadId = String(req.params.threadId || '').trim();
+  if (!/^thr_[0-9A-Za-z]{20,40}$/.test(threadId)) {
+    res.status(400).json({ error: 'Invalid thread_id.' });
+    return;
+  }
+  const agent = String(req.query.agent || '').trim().toLowerCase();
+  const waitSec = Math.min(Math.max(Number(req.query.wait) || 0, 0), 60);
+  const minMessages = Math.min(Math.max(Number(req.query.min_messages) || 2, 1), 50);
+  const deadline = Date.now() + waitSec * 1000;
+  const terminalErrors = new Set(['failed', 'rejected', 'expired', 'revoked', 'interrupted', 'paused']);
+
+  for (;;) {
+    const th = helperHubService.getThread(threadId);
+    if (!th) {
+      if (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      res.status(404).json({ error: 'Thread not found.' });
+      return;
+    }
+    if (agent && th.messages.length > 0) {
+      const participates = th.messages.some(
+        (m) => m.from?.agent_id === agent || m.to?.agent_id === agent
+      );
+      if (!participates) {
+        res.status(403).json({ error: 'Agent is not a participant in this thread.' });
+        return;
+      }
+    }
+    const hasEnough = th.messages.length >= minMessages;
+    const allFailed =
+      th.messages.length > 0 && th.messages.every((m) => terminalErrors.has(m.state));
+    if (hasEnough || allFailed || Date.now() >= deadline) {
+      res.json(th);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+});
 
 workerInstallRouter.get('/relay-ask', (_req, res) => {
   res.setHeader('Content-Type', 'text/x-python; charset=utf-8');

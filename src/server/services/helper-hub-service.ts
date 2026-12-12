@@ -133,6 +133,13 @@ function ensureApiToken(): string {
 class HelperHubService {
   private hub: HelperHubInstance | null = null;
   private usageStore: UsageStoreInstance | null = null;
+  private messageStore: {
+    data: {
+      messages: Record<string, Record<string, unknown> & { seq: number; thread_id: string }>;
+      threads: Record<string, { thread_id: string; paused?: boolean; paused_reason?: string }>;
+    };
+    view(m: Record<string, unknown>): Record<string, unknown>;
+  } | null = null;
   private releaseStore: ReleaseStoreInstance | null = null;
   private approvalScreen: ApprovalScreenHandle | null = null;
   private approvalOrigin: string | null = null;
@@ -187,6 +194,7 @@ class HelperHubService {
       this.usageStore = usageStore;
 
       const messageStore = new MessageStore({ file: MESSAGES_STORE_FILE });
+      this.messageStore = messageStore;
       const dialogStore = new DialogStore({
         file: DIALOGS_STORE_FILE,
         // Never allow unsigned dev approvals on the production M2 hub
@@ -519,6 +527,49 @@ class HelperHubService {
   getUsageSummary(): HelperUsageSummary | null {
     if (!this.usageStore) return null;
     return this.usageStore.summary({});
+  }
+
+  getThread(threadId: string): {
+    thread_id: string;
+    paused: boolean;
+    paused_reason: string | null;
+    messages: Array<{
+      msg_id: string;
+      from: { agent_id: string; computer_id: string };
+      to: { agent_id: string };
+      thread_id: string;
+      reply_to: string | null;
+      body: string;
+      created_at: string;
+      state: string;
+      state_at: string;
+      reason: string | null;
+    }>;
+  } | null {
+    if (!this.messageStore) return null;
+    const th = this.messageStore.data.threads[threadId];
+    const msgs = Object.values(this.messageStore.data.messages)
+      .filter((m) => m.thread_id === threadId)
+      .sort((a, b) => a.seq - b.seq)
+      .map((m) => this.messageStore!.view(m)) as Array<{
+      msg_id: string;
+      from: { agent_id: string; computer_id: string };
+      to: { agent_id: string };
+      thread_id: string;
+      reply_to: string | null;
+      body: string;
+      created_at: string;
+      state: string;
+      state_at: string;
+      reason: string | null;
+    }>;
+    if (!th && msgs.length === 0) return null;
+    return {
+      thread_id: threadId,
+      paused: Boolean(th?.paused),
+      paused_reason: th?.paused_reason || null,
+      messages: msgs,
+    };
   }
 
   getStatus(port: number): {
