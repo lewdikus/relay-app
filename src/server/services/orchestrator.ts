@@ -36,6 +36,7 @@ import {
   UPLOADS_DIR,
   updateChatTurn,
   updateHaceReview,
+  updateNeedsYouBody,
   updateProject,
   updateStage,
   withdrawItem,
@@ -1513,7 +1514,74 @@ function createAgentAskItem(
       : {},
   });
   eventBus.publish({ type: 'item.updated', itemId: item.id });
+  if (!isCredentialAsk) {
+    void rewriteAskCardToPlainEnglish(item.id);
+  }
   return item;
+}
+
+function needsPlainEnglishRewrite(body: string): boolean {
+  const text = (body || '').trim();
+  if (!text) return false;
+  if (text.length > 180) return true;
+  if (/\b(?:option\s+[a-c]|[a-c]\s*\(recommended\)|npm\s+|brew\s+|~\/|\/Users\/|\.[a-z]{2,4}\b)/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+export async function rewriteAskCardToPlainEnglish(itemId: string): Promise<void> {
+  const item = getNeedsYouItem(itemId);
+  if (!item || item.state !== 'waiting') return;
+  if (item.kind === 'secret_ask' || item.kind === 'account_ask') return;
+  const rawBody = (item.body || '').trim();
+  if (!needsPlainEnglishRewrite(rawBody)) return;
+
+  const optionLabels = (item.options || [])
+    .map((o) => `- ${o.label}`)
+    .join('\n');
+
+  const systemPrompt = `You rewrite dense or technical agent questions into a super-scannable plain-English summary for Luke's Needs-you inbox (read on his phone in 5 seconds).
+
+Rules:
+- Plain text only: NO markdown bold (**), NO code backticks, NO file paths, NO CLI commands (like npm/brew/rm) — those stay tucked inside "View full technical details".
+- Keep the total under 560 characters so nothing ever truncates on Luke's phone.
+- Use clean blank lines and short bullets so Luke can hold the choices in his head effortlessly:
+  1. Start with 1 short plain sentence explaining what decision is needed and why.
+  2. If there are multiple choices (A/B/C or distinct paths), put each choice on its own bullet line (e.g. "• Option A (recommended): plain-English outcome and effort.").
+  3. End with a 1-line "Why:" giving the bottom-line reason for the recommendation in plain words.
+- Never invent facts, options, or recommendations not present in the original text.`;
+
+  const userPrompt = `Title: ${item.title}
+Buttons Luke can tap:
+${optionLabels || '(default)'}
+
+Agent's original technical text:
+${rawBody.slice(0, 3500)}`;
+
+  try {
+    const res = await generateCompletion({
+      role: 'fast_summary',
+      system: systemPrompt,
+      prompt: userPrompt,
+      maxTokens: 260,
+    });
+    const clean = res?.text
+      ?.replace(/\*\*/g, '')
+      .replace(/`/g, '')
+      .trim();
+    if (!clean || clean.length < 30) return;
+
+    // Preserve any Hace preview links if already attached while rewriting
+    const latest = getNeedsYouItem(itemId);
+    if (!latest || latest.state !== 'waiting') return;
+    const haceBlockMatch = latest.body.match(/\n\nReview interactive preview in Hace:[\s\S]*$/i);
+    const finalBody = `${clean.slice(0, 580)}${haceBlockMatch ? haceBlockMatch[0] : ''}`;
+    updateNeedsYouBody(itemId, finalBody, { raw_body: rawBody });
+    eventBus.publish({ type: 'item.updated', itemId });
+  } catch (err) {
+    console.warn('[orchestrator] rewriteAskCardToPlainEnglish fallback:', err);
+  }
 }
 
 function extractInlineAsks(text: string): { cleaned: string; asks: ParsedAgentAsk[] } {
@@ -1584,11 +1652,14 @@ async function summarizeForDecisionCard(
   }
 
   const systemPrompt = `You write brief, plain-English decision summaries for Luke's Needs-you inbox (read on his phone in 5 seconds).
-Convert the agent's technical stage report into 3 short parts, plain text only (no markdown tables, no bold stars, no code fences, under 650 characters total):
+Convert the agent's technical stage report into a clean, scannable layout — plain text only (NO markdown bold **, NO backticks, NO CLI commands or file paths, under 560 characters total):
 
-What's done: 1-2 short plain sentences on what was built and verified.
-Open items: 1-2 short bullets ONLY if there are unresolved caveats, security findings, or skipped checks (or "None — all checks passed.").
-Decision: 1 plain sentence stating what Luke is approving and the agent's recommendation (if any).`;
+What's done: 1 short plain sentence on what was built and verified.
+
+Open items:
+• 1-2 short plain bullets ONLY if there are unresolved caveats, skipped checks, or choices (or "None — all checks passed.").
+
+Recommendation: 1 plain sentence stating what Luke is approving and why.`;
 
   const userPrompt = `Project: ${project.title}
 Stage ${stage.position}: ${stage.title} (${capitalize(stage.owner)})
@@ -1598,14 +1669,17 @@ ${cleanRaw.length > 6000 ? `${cleanRaw.slice(0, 1500)}\n...\n${cleanRaw.slice(-4
 
   try {
     const res = await generateCompletion({
-      role: 'orchestrator_plan',
+      role: 'fast_summary',
       system: systemPrompt,
       prompt: userPrompt,
-      maxTokens: 320,
+      maxTokens: 280,
     });
-    const text = res?.text?.trim();
+    const text = res?.text
+      ?.replace(/\*\*/g, '')
+      .replace(/`/g, '')
+      .trim();
     if (text && text.length >= 40) {
-      return text.slice(0, 950);
+      return text.slice(0, 580);
     }
   } catch (err) {
     console.warn('[orchestrator] summarizeForDecisionCard fallback:', err);
@@ -3463,6 +3537,9 @@ export function createStandaloneAgentAsk(params: {
     },
   });
   eventBus.publish({ type: 'item.updated', itemId: item.id });
+  if (!isCredentialAsk) {
+    void rewriteAskCardToPlainEnglish(item.id);
+  }
   return item;
 }
 
@@ -3523,6 +3600,7 @@ export function createAgentDelegationAsk(params: {
     },
   });
   eventBus.publish({ type: 'item.updated', itemId: item.id });
+  void rewriteAskCardToPlainEnglish(item.id);
   return item;
 }
 

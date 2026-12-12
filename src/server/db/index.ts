@@ -1825,6 +1825,21 @@ export function attachHaceReviewToItem(params: {
   return getNeedsYouItem(item.id);
 }
 
+export function updateNeedsYouBody(
+  itemId: string,
+  nextBody: string,
+  metaPatch?: Record<string, unknown>
+): NeedsYouItem | null {
+  const item = getNeedsYouItem(itemId);
+  if (!item || item.state !== 'waiting') return item;
+  const nextMeta = metaPatch ? { ...(item.meta || {}), ...metaPatch } : item.meta || {};
+  const now = nowIso();
+  db.prepare(
+    `UPDATE needs_you_items SET body = ?, meta = ?, change_seq = ?, updated_at = ? WHERE id = ?`
+  ).run(nextBody, JSON.stringify(nextMeta), nextNeedsYouChangeSeq(), now, item.id);
+  return getNeedsYouItem(item.id);
+}
+
 export function withdrawItem(itemId: string): NeedsYouItem | null {
   const item = getNeedsYouItem(itemId);
   if (!item) return null;

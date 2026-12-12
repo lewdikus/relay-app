@@ -569,10 +569,21 @@ export function NeedsYouView({
                               .get(selectedWaiting.project_id)
                               ?.stages.find((s) => s.id === selectedWaiting.stage_id)
                           : null;
-                      const fullReport = linkedStage?.output_summary?.trim() || '';
+                      const rawBody =
+                        typeof (selectedWaiting.meta as { raw_body?: unknown } | null)?.raw_body ===
+                        'string'
+                          ? String((selectedWaiting.meta as { raw_body?: string }).raw_body).trim()
+                          : '';
+                      const stageReport = linkedStage?.output_summary?.trim() || '';
+                      const fullReport =
+                        rawBody && stageReport && rawBody !== stageReport
+                          ? `${rawBody}\n\n---\n\n${stageReport}`
+                          : rawBody || stageReport;
                       const hasExtraDetails =
-                        fullReport.length > selectedWaiting.body.trim().length + 40 &&
-                        fullReport !== selectedWaiting.body.trim();
+                        Boolean(fullReport) &&
+                        fullReport !== selectedWaiting.body.trim() &&
+                        (Boolean(rawBody) ||
+                          fullReport.length > selectedWaiting.body.trim().length + 40);
                       if (!hasExtraDetails) return null;
                       return (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
