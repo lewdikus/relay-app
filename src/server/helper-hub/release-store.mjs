@@ -11,7 +11,7 @@ import path from 'node:path';
 import { checkJwk, thumbprint, verifyJws } from './helper-hub.mjs';
 
 export const RELEASE_TYP = 'yueh-release+jws';
-const COMPONENTS = ['helper', 'relay-worker', 'relay-ask', 'claude-code'];
+const COMPONENTS = ['helper', 'relay-worker', 'relay-ask', 'claude-code', 'codex', 'agy'];
 const MAX_LIFE_MS = 14 * 86400_000;
 const MAX_FILE = 200 * 1024 * 1024;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -35,7 +35,7 @@ export function checkManifest(m, now) {
   // Every release names its computers; there is no "all" (a null list is refused here and on the Mac).
   if (!(Array.isArray(m.computers) && m.computers.length >= 1 && m.computers.length <= 100
     && m.computers.every((c) => CMP.test(c)) && new Set(m.computers).size === m.computers.length)) return 'manifest_invalid';
-  if (!Array.isArray(m.components) || m.components.length < 1 || m.components.length > 4) return 'manifest_invalid';
+  if (!Array.isArray(m.components) || m.components.length < 1 || m.components.length > COMPONENTS.length) return 'manifest_invalid';
   const names = m.components.map((c) => c?.name);
   if (names.some((n) => !COMPONENTS.includes(n)) || new Set(names).size !== names.length) return 'manifest_invalid';
   if (m.components.some((c) => typeof c.version !== 'string' || !/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/.test(c.version))) return 'manifest_invalid';
@@ -80,7 +80,7 @@ export class ReleaseStore {
     // Files served from this Relay must already be uploaded, with the size the manifest names.
     for (const f of this._files(m)) {
       const local = this._localName(f.url);
-      if (local === null) continue;   // a vendor address (Claude Code from Anthropic)
+      if (local === null) continue;   // a vendor address
       const st = local && fs.statSync(path.join(this.filesDir, local), { throwIfNoEntry: false });
       if (!st || st.size !== f.size) return [422, { error: 'file_missing', file: local || f.url }];
     }
@@ -164,6 +164,7 @@ export class ReleaseStore {
     })) : [];
     this.data.versions[c.id] = {
       at: new Date(this.now()).toISOString(), helper: short(f.helper, 40), claude_code: short(f.claude_code, 40), relay_worker: rw,
+      codex: short(f.codex, 40), agy: short(f.agy, 40),
       relay_ask: short(f.relay_ask, 60), manifest_sequence: Number.isSafeInteger(f.manifest_sequence) ? f.manifest_sequence : null, items,
     };
     // A helper reports a state change only while signed in. A change made while it was offline (for example a
@@ -186,7 +187,10 @@ export class ReleaseStore {
       const v = this.data.versions[c.id] || null;
       const r = this.offerFor(c.id);
       const target = r ? Object.fromEntries(r.manifest.components.map((x) => [x.name, x.version])) : {};
-      const installed = v ? { helper: v.helper, 'claude-code': v.claude_code, 'relay-ask': v.relay_ask, 'relay-worker': v.relay_worker } : null;
+      const installed = v ? {
+        helper: v.helper, 'relay-worker': v.relay_worker, 'relay-ask': v.relay_ask,
+        'claude-code': v.claude_code, codex: v.codex ?? null, agy: v.agy ?? null,
+      } : null;
       const behind = [];
       if (installed) {
         for (const [name, want] of Object.entries(target)) {
