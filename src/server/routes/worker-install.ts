@@ -1184,10 +1184,10 @@ function hydrateMentionedClientsFiles(promptText, clientsDir) {
   const root = path.resolve(clientsDir);
   const candidates = new Set();
   const dirsToScan = new Set();
-  const re = /(?:Clients\/)?([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)/g;
+  const re = /(?:Clients\\/)?([A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)+)/g;
   let m;
   while ((m = re.exec(String(promptText || ''))) !== null) {
-    const rel = m[1].replace(/^\/+/, '');
+    const rel = m[1].replace(/^\\/+/, '');
     const resolved = path.resolve(root, rel);
     if (resolved !== root && resolved.startsWith(root + path.sep)) {
       candidates.add(resolved);
