@@ -85,6 +85,8 @@ const PREVIEW_EXTS = new Set([
   '.woff2',
   '.ttf',
   '.otf',
+  '.mp4',
+  '.webm',
 ]);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogv', '.mkv', '.avi']);
 const PREVIEW_SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.cache', 'target', '__pycache__']);
