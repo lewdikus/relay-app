@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <title>Relay App Icon (1024px)</title>
+  <defs>
+    <filter id="relay-icon-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="5" flood-color="#000000" flood-opacity="0.3"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185.4" fill="#000000" filter="url(#relay-icon-shadow)"/>
+  <rect x="102" y="102" width="820" height="820" rx="183.4" fill="none" stroke="#26262A" stroke-width="4"/>
+  <svg x="374.06" y="320.42" width="275.88" height="383.16" viewBox="4.368 1.400 15.264 21.200" overflow="visible">
+    <path d="M4.84 1.67Q12 2.27 19.16 1.67A0.19 0.19 0 0 1 19.32 1.98Q15.32 6.66 12.16 11.95A0.19 0.19 0 0 1 11.84 11.95Q8.68 6.66 4.68 1.98A0.19 0.19 0 0 1 4.84 1.67ZM4.68 22.02Q8.68 17.34 11.84 12.05A0.19 0.19 0 0 1 12.16 12.05Q15.32 17.34 19.32 22.02A0.19 0.19 0 0 1 19.16 22.33Q12 21.73 4.84 22.33A0.19 0.19 0 0 1 4.68 22.02Z" fill="#F2F2F2"/>
+  </svg>
+</svg>
