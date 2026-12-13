@@ -351,10 +351,31 @@ export interface HaceReviewLink {
   url: string;
 }
 
+export interface HaceVideoDrawingShape {
+  tool: string;
+  color?: string;
+  points?: Array<{ x: number; y: number }>;
+  from?: { x: number; y: number };
+  to?: { x: number; y: number };
+  rect?: { x: number; y: number; w: number; h: number };
+  at?: { x: number; y: number };
+  text?: string;
+}
+
+export interface HaceVideoCommentAnchor {
+  frame: number;
+  frameEnd?: number;
+  fps: string;
+  point?: { x: number; y: number };
+  rect?: { x: number; y: number; w: number; h: number };
+  drawing?: HaceVideoDrawingShape[];
+}
+
 export interface HaceReviewComment {
   text: string;
   author: string;
-  pin: { element: string } | { x: number; y: number; width?: number };
+  pin?: { element: string } | { x: number; y: number; width?: number };
+  anchor?: HaceVideoCommentAnchor;
   version: string;
 }
 

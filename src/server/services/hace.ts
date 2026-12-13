@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   createHaceReviewRecord,
@@ -60,6 +62,7 @@ const SIGN_PREFIX = 'hace-review-result-v1\n';
 const TERMINAL_STATUSES = new Set(['completed', 'expired', 'canceled']);
 const MAX_SINGLE_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_REVIEW_BYTES = 50 * 1024 * 1024;
+const MAX_VIDEO_FILE_BYTES = 50 * 1024 * 1024 * 1024; // 50 GiB native video cap (Phase V)
 const MAX_INLINE_FILE_BYTES = 256 * 1024;
 const MAX_INLINE_TOTAL_BYTES = 1_800_000; // comfortably under 4 MB JSON body limit after base64 expansion
 const RASTER_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.ico']);
@@ -88,16 +91,205 @@ const PREVIEW_EXTS = new Set([
   '.mp4',
   '.webm',
 ]);
+const NATIVE_VIDEO_EXTS = new Set(['.mp4', '.webm']);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogv', '.mkv', '.avi']);
 const PREVIEW_SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.cache', 'target', '__pycache__']);
 const MAX_PREVIEW_FILES = 1000;
+
+export interface HaceVideoMetadata {
+  fps: string;
+  frameCount: number;
+  durationSeconds: number;
+  startTimecode: string;
+  width: number;
+  height: number;
+  codec: 'h264' | 'vp9' | 'av1';
+  container: 'mp4' | 'webm';
+  mediaStartSeconds?: number;
+}
+
+export function resolveFfprobeBin(): string {
+  const candidates = [
+    process.env.FFPROBE_BIN || '',
+    '/opt/homebrew/bin/ffprobe',
+    '/usr/local/bin/ffprobe',
+    path.join(os.homedir(), '.hace', 'install', 'ffmpeg', 'bin', 'ffprobe'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'ffprobe';
+}
+
+export function parseRationalFps(raw: string): number {
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  if (s.includes('/')) {
+    const [numStr, denStr] = s.split('/');
+    const num = Number(numStr);
+    const den = Number(denStr);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0 || num <= 0) return 0;
+    return num / den;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function normalizeRationalFps(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.includes('/')) {
+    const [numStr, denStr] = s.split('/');
+    const num = Number(numStr);
+    const den = Number(denStr);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0 || num <= 0) return '';
+    if (den === 1) return String(Math.round(num));
+    if (num % den === 0) return String(Math.round(num / den));
+    return `${Math.round(num)}/${Math.round(den)}`;
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return Number.isInteger(n) ? String(n) : String(n);
+}
+
+function normalizeStartTimecode(raw: unknown): string {
+  const s = String(raw || '').trim();
+  const m = s.match(/^(\d{2}):(\d{2}):(\d{2})[:;](\d{2})$/);
+  return m ? `${m[1]}:${m[2]}:${m[3]}:${m[4]}` : '00:00:00:00';
+}
+
+export function probeHaceVideoMetadata(absPath: string): HaceVideoMetadata {
+  const ext = path.extname(absPath).toLowerCase();
+  if (!NATIVE_VIDEO_EXTS.has(ext)) {
+    throw new Error(`Unsupported native video container '${ext}'. Hace native video review accepts .mp4 (H.264/VP9/AV1) or .webm (VP9/AV1).`);
+  }
+  const container: 'mp4' | 'webm' = ext === '.webm' ? 'webm' : 'mp4';
+  const ffprobe = resolveFfprobeBin();
+  let stdout = '';
+  try {
+    stdout = execFileSync(
+      ffprobe,
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,start_time:stream_tags=timecode:format=duration,start_time:format_tags=timecode',
+        '-of',
+        'json',
+        absPath,
+      ],
+      { encoding: 'utf8', timeout: 20_000, maxBuffer: 2 * 1024 * 1024 }
+    );
+  } catch (err) {
+    throw new Error(
+      `Failed to probe video metadata with ffprobe (${ffprobe}): ${(err as Error).message}`
+    );
+  }
+
+  const parsed = JSON.parse(stdout) as {
+    streams?: Array<{
+      codec_name?: string;
+      width?: number;
+      height?: number;
+      avg_frame_rate?: string;
+      r_frame_rate?: string;
+      nb_frames?: string | number;
+      duration?: string | number;
+      start_time?: string | number;
+      tags?: Record<string, string>;
+    }>;
+    format?: {
+      duration?: string | number;
+      start_time?: string | number;
+      tags?: Record<string, string>;
+    };
+  };
+
+  const stream = parsed.streams?.[0];
+  if (!stream) {
+    throw new Error(`No video stream found in ${path.basename(absPath)}.`);
+  }
+
+  const rawCodec = String(stream.codec_name || '').toLowerCase();
+  let codec: 'h264' | 'vp9' | 'av1';
+  if (rawCodec === 'h264' || rawCodec === 'avc1') {
+    codec = 'h264';
+  } else if (rawCodec === 'vp9') {
+    codec = 'vp9';
+  } else if (rawCodec === 'av1' || rawCodec === 'av01') {
+    codec = 'av1';
+  } else {
+    throw new Error(
+      `Unsupported video codec '${rawCodec}' in ${path.basename(absPath)}. Hace requires H.264 (MP4) or VP9/AV1 (MP4/WebM).`
+    );
+  }
+  if (codec === 'h264' && container !== 'mp4') {
+    throw new Error(`Codec h264 is only allowed in .mp4 containers (got .${container}).`);
+  }
+
+  const width = Number(stream.width || 0);
+  const height = Number(stream.height || 0);
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    throw new Error(`Invalid video dimensions (${width}x${height}) in ${path.basename(absPath)}.`);
+  }
+
+  const fps =
+    normalizeRationalFps(stream.avg_frame_rate || '') ||
+    normalizeRationalFps(stream.r_frame_rate || '');
+  const fpsVal = parseRationalFps(fps);
+  if (!fps || fpsVal <= 0) {
+    throw new Error(`Could not determine frame rate for ${path.basename(absPath)}.`);
+  }
+
+  const durationSeconds = Number(stream.duration ?? parsed.format?.duration ?? 0);
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    throw new Error(`Could not determine duration for ${path.basename(absPath)}.`);
+  }
+
+  const nbFrames = Number(stream.nb_frames);
+  const frameCount =
+    Number.isInteger(nbFrames) && nbFrames > 0
+      ? nbFrames
+      : Math.max(1, Math.round(durationSeconds * fpsVal));
+
+  const startTimecode = normalizeStartTimecode(
+    stream.tags?.timecode ?? parsed.format?.tags?.timecode
+  );
+  const rawStart = Number(stream.start_time ?? parsed.format?.start_time ?? 0);
+  const meta: HaceVideoMetadata = {
+    fps,
+    frameCount,
+    durationSeconds: Number(durationSeconds.toFixed(6)),
+    startTimecode,
+    width,
+    height,
+    codec,
+    container,
+  };
+  if (Number.isFinite(rawStart) && rawStart > 0) {
+    meta.mediaStartSeconds = Number(rawStart.toFixed(6));
+  }
+  return meta;
+}
+
+export async function sha256FileStreaming(absPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(absPath, { highWaterMark: 4 * 1024 * 1024 });
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
 
 export function hasVisualHaceDeliverables(project: ProjectRecord, stage: StageRecord): boolean {
   const deliverables = resolveStageDeliverables(project, stage);
   return deliverables.some((item) => {
     if (item.kind === 'folder') return false;
     const ext = path.extname(item.name).toLowerCase();
-    return RASTER_EXTS.has(ext) || HTML_EXTS.has(ext);
+    return RASTER_EXTS.has(ext) || HTML_EXTS.has(ext) || NATIVE_VIDEO_EXTS.has(ext);
   });
 }
 
@@ -361,11 +553,13 @@ export async function openHaceReviewForStage(params: {
     sha256: string;
     size: number;
     base64?: string;
+    video?: HaceVideoMetadata;
   }> = [];
   const fileBuffersBySha = new Map<string, Buffer>();
   let totalUniqueBytes = 0;
   let totalInlineBytes = 0;
   let attachmentIndex = 1;
+  let nativeVideoUpload: { absPath: string; size: number; name: string } | null = null;
 
   // If the stage produced a static HTML page, bundle its folder into Hace's live `preview`
   let preview: {
@@ -470,7 +664,46 @@ export async function openHaceReviewForStage(params: {
     }
   }
 
+  // Phase V native frame-accurate video review: when there is no HTML showcase preview,
+  // pick the newest .mp4/.webm deliverable (one video per review, up to 50 GiB, streamed via chunked upload).
+  if (!preview) {
+    const videoCandidates = deliverables
+      .filter((d) => NATIVE_VIDEO_EXTS.has(path.extname(d.name).toLowerCase()))
+      .map((d) => {
+        const resolved = resolveSafeClientsPath(d.relPath);
+        return resolved && !resolved.stat.isDirectory()
+          ? { d, absPath: resolved.absPath, size: resolved.stat.size, mtimeMs: resolved.stat.mtimeMs }
+          : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x && x.size > 0 && x.size <= MAX_VIDEO_FILE_BYTES))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    const primaryVideo = videoCandidates[0];
+    if (primaryVideo) {
+      ensureDownloadedIfNeeded(primaryVideo.absPath);
+      const stat = fs.statSync(primaryVideo.absPath);
+      if (stat.size > 0 && stat.size <= MAX_VIDEO_FILE_BYTES) {
+        const videoMeta = probeHaceVideoMetadata(primaryVideo.absPath);
+        const videoSha256 = await sha256FileStreaming(primaryVideo.absPath);
+        const safeName = cleanOneLine(primaryVideo.d.name, 500);
+        attachments.push({
+          n: attachmentIndex++,
+          name: safeName,
+          mime: videoMeta.container === 'mp4' ? 'video/mp4' : 'video/webm',
+          sha256: videoSha256,
+          size: stat.size,
+          video: videoMeta,
+        });
+        nativeVideoUpload = { absPath: primaryVideo.absPath, size: stat.size, name: safeName };
+      }
+    }
+  }
+
   for (const item of deliverables) {
+    const ext = path.extname(item.name).toLowerCase();
+    // Skip video files in the ordinary attachment loop (handled above as native video or inside HTML preview.files)
+    if (VIDEO_EXTS.has(ext)) continue;
+
     const resolved = resolveSafeClientsPath(item.relPath);
     if (!resolved || resolved.stat.isDirectory()) continue;
     if (resolved.stat.size <= 0 || resolved.stat.size > MAX_SINGLE_FILE_BYTES) continue;
@@ -494,9 +727,6 @@ export async function openHaceReviewForStage(params: {
       const inlineB64 = canInline ? buf.toString('base64') : undefined;
       if (inlineB64) totalInlineBytes += buf.length;
 
-      const ext = path.extname(item.name).toLowerCase();
-      // Skip video files for hosted review.hace.cloud until Phase V ships video review
-      if (VIDEO_EXTS.has(ext)) continue;
       const safeName = cleanOneLine(item.name, 500);
 
       if (RASTER_EXTS.has(ext) && screenshots.length < 100) {
@@ -537,9 +767,9 @@ export async function openHaceReviewForStage(params: {
     }
   }
 
-  if (screenshots.length === 0 && !preview) {
+  if (screenshots.length === 0 && !preview && !nativeVideoUpload) {
     throw new Error(
-      'Hace review needs a web preview (.html) or screenshots (.png, .jpg, .webp, .gif). Review docs, PDFs, and video directly in Relay (or share from the Hace Mac app).'
+      'Hace review needs a web preview (.html), screenshots (.png, .jpg, .webp, .gif), or a native video (.mp4 H.264/VP9/AV1 or .webm VP9/AV1).'
     );
   }
 
@@ -618,6 +848,14 @@ export async function openHaceReviewForStage(params: {
 
   const createText = await createRes.text();
   if (!createRes.ok) {
+    if (createRes.status === 402 && createText.includes('video_required')) {
+      throw new Error(
+        `Hace video review requires the Video review add-on (or a plan-exempt account): ${createText.slice(0, 240)}`
+      );
+    }
+    if (createRes.status === 402 && createText.includes('storage_full')) {
+      throw new Error(`Hace account storage is full for this video upload: ${createText.slice(0, 240)}`);
+    }
     throw new Error(`Hace create failed (HTTP ${createRes.status}): ${createText.slice(0, 300)}`);
   }
 
@@ -625,10 +863,18 @@ export async function openHaceReviewForStage(params: {
     review_id: string;
     links: HaceReviewLink[];
     upload_urls: Array<{ sha256: string; url: string }>;
+    upload?: {
+      uploadId: string;
+      partSize: number;
+      partCount: number;
+      received?: number[];
+    };
   };
 
   let status: HaceReviewRecord['status'] =
-    created.upload_urls && created.upload_urls.length > 0 ? 'uploading' : 'open';
+    (created.upload_urls && created.upload_urls.length > 0) || created.upload
+      ? 'uploading'
+      : 'open';
 
   // Upload any non-inline files via PUT /v1/reviews/{id}/files/{sha256}
   for (const up of created.upload_urls || []) {
@@ -653,12 +899,23 @@ export async function openHaceReviewForStage(params: {
     }
     try {
       const putJson = JSON.parse(putText) as { files_complete?: boolean };
-      if (putJson.files_complete) {
+      if (putJson.files_complete && !created.upload) {
         status = 'open';
       }
     } catch {
       // ignore
     }
+  }
+
+  // Upload Phase V native video in chunked parts (64 MiB default) and finalize via /complete
+  if (created.upload && nativeVideoUpload) {
+    status = await uploadHaceVideoParts({
+      baseUrl: creds.base_url,
+      token: creds.token,
+      upload: created.upload,
+      absPath: nativeVideoUpload.absPath,
+      fileSize: nativeVideoUpload.size,
+    });
   }
 
   // If there was a still-open prior review in the same mode, cancel it with replaced_by pointing to this new round
@@ -798,10 +1055,136 @@ export async function cancelHaceReview(
   })!;
 }
 
+export async function uploadHaceVideoParts(params: {
+  baseUrl: string;
+  token: string;
+  upload: {
+    uploadId: string;
+    partSize: number;
+    partCount: number;
+    received?: number[];
+  };
+  absPath: string;
+  fileSize: number;
+  fetchImpl?: typeof fetch;
+}): Promise<HaceReviewRecord['status']> {
+  const doFetch = params.fetchImpl || fetch;
+  const { uploadId, partSize, partCount } = params.upload;
+  const received = new Set<number>(params.upload.received || []);
+  const fd = fs.openSync(params.absPath, 'r');
+  try {
+    for (let partNum = 1; partNum <= partCount; partNum++) {
+      if (received.has(partNum)) continue;
+      const offset = (partNum - 1) * partSize;
+      const remaining = Math.max(0, params.fileSize - offset);
+      const len = Math.min(partSize, remaining);
+      if (len <= 0) break;
+
+      const chunk = Buffer.allocUnsafe(len);
+      let bytesReadTotal = 0;
+      while (bytesReadTotal < len) {
+        const n = fs.readSync(fd, chunk, bytesReadTotal, len - bytesReadTotal, offset + bytesReadTotal);
+        if (n <= 0) break;
+        bytesReadTotal += n;
+      }
+      const slice = bytesReadTotal === len ? chunk : chunk.subarray(0, bytesReadTotal);
+      const partSha256 = crypto.createHash('sha256').update(slice).digest('hex');
+
+      const partRes = await doFetch(`${params.baseUrl}/v1/uploads/${uploadId}/parts/${partNum}`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${params.token}`,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(slice.length),
+          'X-Hace-Part-Sha256': partSha256,
+          'User-Agent': USER_AGENT,
+        },
+        body: new Uint8Array(slice),
+      });
+      const partText = await partRes.text();
+      if (!partRes.ok) {
+        throw new Error(
+          `Hace video part ${partNum}/${partCount} upload failed (HTTP ${partRes.status}): ${partText.slice(0, 220)}`
+        );
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const completeRes = await doFetch(`${params.baseUrl}/v1/uploads/${uploadId}/complete`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.token}`,
+      'User-Agent': USER_AGENT,
+    },
+  });
+  const completeText = await completeRes.text();
+  if (!completeRes.ok) {
+    throw new Error(
+      `Hace video upload complete failed (HTTP ${completeRes.status}): ${completeText.slice(0, 220)}`
+    );
+  }
+  try {
+    const json = JSON.parse(completeText) as { status?: string; files_complete?: boolean };
+    if (json.status === 'open' || json.files_complete) return 'open';
+  } catch {
+    // Default to open once complete succeeds
+  }
+  return 'open';
+}
+
 export function formatHacePin(pin: HaceReviewComment['pin']): string {
+  if (!pin) return 'general';
   if ('element' in pin) return `element "${pin.element}"`;
   if (typeof pin.width === 'number') return `region (${pin.x}, ${pin.y}, width ${pin.width})`;
   return `point (${pin.x}, ${pin.y})`;
+}
+
+export function formatHaceCommentLocation(comment: HaceReviewComment): string {
+  if (comment.anchor) {
+    const a = comment.anchor;
+    const fpsVal = parseRationalFps(a.fps);
+    const fmtSec = (frame: number) => (fpsVal > 0 ? `${(frame / fpsVal).toFixed(2)}s` : '');
+    const framePart =
+      typeof a.frameEnd === 'number' && a.frameEnd > a.frame
+        ? fpsVal > 0
+          ? `frames ${a.frame}–${a.frameEnd} (${fmtSec(a.frame)}–${fmtSec(a.frameEnd)} @ ${a.fps} fps)`
+          : `frames ${a.frame}–${a.frameEnd}`
+        : fpsVal > 0
+          ? `frame ${a.frame} (${fmtSec(a.frame)} @ ${a.fps} fps)`
+          : `frame ${a.frame}`;
+
+    const extras: string[] = [framePart];
+    if (a.point) {
+      extras.push(`point (${a.point.x}, ${a.point.y})`);
+    }
+    if (a.rect) {
+      extras.push(`rect (${a.rect.x}, ${a.rect.y}, ${a.rect.w}×${a.rect.h})`);
+    }
+    if (Array.isArray(a.drawing) && a.drawing.length > 0) {
+      const shapes = a.drawing.map((d) => {
+        const prefix = d.color ? `${d.color} ${d.tool}` : d.tool;
+        if (d.tool === 'label' && d.text) {
+          const at = d.at ? ` at (${d.at.x}, ${d.at.y})` : '';
+          return `${prefix} "${d.text}"${at}`;
+        }
+        if ((d.tool === 'arrow' || d.tool === 'line') && d.from && d.to) {
+          return `${prefix} (${d.from.x},${d.from.y})->(${d.to.x},${d.to.y})`;
+        }
+        if ((d.tool === 'box' || d.tool === 'ellipse') && d.rect) {
+          return `${prefix} (${d.rect.x},${d.rect.y},${d.rect.w}×${d.rect.h})`;
+        }
+        if (d.tool === 'pen' && Array.isArray(d.points)) {
+          return `${prefix} (${d.points.length} pts)`;
+        }
+        return prefix;
+      });
+      extras.push(`drawings: ${shapes.join('; ')}`);
+    }
+    return extras.join(' · ');
+  }
+  return formatHacePin(comment.pin);
 }
 
 export function formatHaceChangesFeedback(review: HaceReviewRecord): string {
@@ -813,9 +1196,10 @@ export function formatHaceChangesFeedback(review: HaceReviewRecord): string {
     lines.push('', `Reviewer summary: ${review.summary}`);
   }
   if (review.comments && review.comments.length > 0) {
-    lines.push('', 'Pinned comments to address:');
+    const hasVideo = review.comments.some((c) => Boolean(c.anchor));
+    lines.push('', hasVideo ? 'Frame-accurate video comments to address:' : 'Pinned comments to address:');
     review.comments.forEach((c, idx) => {
-      lines.push(`${idx + 1}. [${formatHacePin(c.pin)}] ${c.text}`);
+      lines.push(`${idx + 1}. [${formatHaceCommentLocation(c)}] ${c.text}`);
     });
   }
   lines.push(
