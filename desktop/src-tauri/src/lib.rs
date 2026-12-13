@@ -189,6 +189,82 @@ fn read_line_capped<R: BufRead>(r: &mut R) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+const TRAY_IDLE_BYTES: &[u8] = include_bytes!("../icons/tray.png");
+const TRAY_WORKING_BYTES: &[u8] = include_bytes!("../icons/tray-working.png");
+const TRAY_ATTENTION_BYTES: &[u8] = include_bytes!("../icons/tray-attention.png");
+const TRAY_OFFLINE_BYTES: &[u8] = include_bytes!("../icons/tray-offline.png");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayState {
+    Idle,
+    Working,
+    Attention,
+    Offline,
+}
+
+impl TrayState {
+    fn icon_bytes(self) -> &'static [u8] {
+        match self {
+            TrayState::Idle => TRAY_IDLE_BYTES,
+            TrayState::Working => TRAY_WORKING_BYTES,
+            TrayState::Attention => TRAY_ATTENTION_BYTES,
+            TrayState::Offline => TRAY_OFFLINE_BYTES,
+        }
+    }
+}
+
+struct TrayHandles {
+    status_item: MenuItem<Wry>,
+    needs_item: MenuItem<Wry>,
+}
+
+fn update_tray_status(
+    app: &AppHandle,
+    handles: &TrayHandles,
+    last_state: &mut Option<TrayState>,
+    state: TrayState,
+    waiting: usize,
+    running: usize,
+) {
+    let summary = match state {
+        TrayState::Offline => "Offline".to_string(),
+        TrayState::Idle => "Idle".to_string(),
+        TrayState::Working => {
+            if running == 1 {
+                "1 stage running".to_string()
+            } else {
+                format!("{running} stages running")
+            }
+        }
+        TrayState::Attention => {
+            let wait_txt = format!("{waiting} waiting on you");
+            if running > 0 {
+                format!("{wait_txt} · {running} running")
+            } else {
+                wait_txt
+            }
+        }
+    };
+
+    let _ = handles.status_item.set_text(format!("Relay · {summary}"));
+    let _ = handles.needs_item.set_text(if waiting > 0 {
+        format!("Needs You ({waiting})")
+    } else {
+        "Needs You".to_string()
+    });
+
+    if let Some(tray) = app.tray_by_id("relay") {
+        let _ = tray.set_tooltip(Some(&format!("Relay — {summary}")));
+        if *last_state != Some(state) {
+            if let Ok(img) = tauri::image::Image::from_bytes(state.icon_bytes()) {
+                let _ = tray.set_icon(Some(img));
+                let _ = tray.set_icon_as_template(true);
+            }
+            *last_state = Some(state);
+        }
+    }
+}
+
 fn stream_events() {
     let base = engine_url();
     let mut tries: u32 = 0;
@@ -204,7 +280,11 @@ fn stream_events() {
                 wake();
                 let mut reader = BufReader::new(resp.into_reader());
                 while let Some(line) = read_line_capped(&mut reader) {
-                    if line.starts_with("data:") && line.contains("item.updated") {
+                    if line.starts_with("data:")
+                        && (line.contains("item.updated")
+                            || line.contains("project.updated")
+                            || line.contains("stage.updated"))
+                    {
                         wake();
                     }
                 }
@@ -213,18 +293,22 @@ fn stream_events() {
                 tries = tries.saturating_add(1);
             }
         }
-        STREAM_LIVE.store(false, Ordering::SeqCst);
+        let was_live = STREAM_LIVE.swap(false, Ordering::SeqCst);
+        if was_live {
+            wake();
+        }
         thread::sleep(Duration::from_secs((1u64 << tries.min(4)).min(20)));
     }
 }
 
-fn poll_needs_you(app: AppHandle) {
+fn poll_needs_you(app: AppHandle, handles: TrayHandles) {
     let base = engine_url();
     let mut seen: HashSet<String> = HashSet::new();
     let mut first = true;
+    let mut last_tray_state: Option<TrayState> = None;
     loop {
         let secs = if first {
-            3
+            1
         } else if STREAM_LIVE.load(Ordering::SeqCst) {
             POLL_SECS_LIVE
         } else {
@@ -237,18 +321,66 @@ fn poll_needs_you(app: AppHandle) {
             .timeout_read(Duration::from_secs(5))
             .build();
         let Ok(resp) = ag.get(&format!("{base}/api/items?state=waiting")).call() else {
+            update_tray_status(&app, &handles, &mut last_tray_state, TrayState::Offline, 0, 0);
+            first = false;
             continue;
         };
         let Ok(v) = resp.into_json::<Value>() else {
+            update_tray_status(&app, &handles, &mut last_tray_state, TrayState::Offline, 0, 0);
+            first = false;
             continue;
         };
         let items = v["items"].as_array().cloned().unwrap_or_default();
 
+        // Also check active stages & briefs awaiting approval for the menu bar status indicator.
+        let mut running_stages: usize = 0;
+        let mut brief_reviews: usize = 0;
+        if let Ok(pr) = ag.get(&format!("{base}/api/projects")).call() {
+            if let Ok(pv) = pr.into_json::<Value>() {
+                let projs = pv["projects"]
+                    .as_array()
+                    .or_else(|| pv.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for p in &projs {
+                    match p["state"].as_str().unwrap_or("") {
+                        "brief_review" => brief_reviews += 1,
+                        "planning" => running_stages += 1,
+                        _ => {}
+                    }
+                    if let Some(stages) = p["stages"].as_array() {
+                        for s in stages {
+                            if s["state"].as_str() == Some("running") {
+                                running_stages += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let waiting_total = items.len() + brief_reviews;
+        let next_state = if waiting_total > 0 {
+            TrayState::Attention
+        } else if running_stages > 0 {
+            TrayState::Working
+        } else {
+            TrayState::Idle
+        };
+        update_tray_status(
+            &app,
+            &handles,
+            &mut last_tray_state,
+            next_state,
+            waiting_total,
+            running_stages,
+        );
+
         if let Some(w) = app.get_webview_window("main") {
-            let count = if items.is_empty() {
+            let count = if waiting_total == 0 {
                 None
             } else {
-                Some(items.len() as i64)
+                Some(waiting_total as i64)
             };
             let _ = w.set_badge_count(count);
         }
@@ -416,27 +548,33 @@ pub fn run() {
         .on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()))
         .setup(|app| {
             build_window(app.handle())?;
+            let status_item = MenuItem::with_id(app, "status", "Relay · Connecting…", false, None::<&str>)?;
+            let needs_item = MenuItem::with_id(app, "needs", "Needs You", true, None::<&str>)?;
             let tray_menu = Menu::with_items(
                 app,
                 &[
+                    &status_item,
+                    &PredefinedMenuItem::separator(app)?,
                     &MenuItem::with_id(app, "open", "Open Relay", true, None::<&str>)?,
                     &MenuItem::with_id(app, "new", "New Project", true, None::<&str>)?,
-                    &MenuItem::with_id(app, "needs", "Needs You", true, None::<&str>)?,
+                    &needs_item,
                     &PredefinedMenuItem::separator(app)?,
                     &MenuItem::with_id(app, "quit", "Quit Relay", true, None::<&str>)?,
                 ],
             )?;
             TrayIconBuilder::with_id("relay")
-                .icon(tauri::image::Image::from_bytes(include_bytes!(
-                    "../icons/tray.png"
-                ))?)
+                .icon(tauri::image::Image::from_bytes(TRAY_IDLE_BYTES)?)
                 .icon_as_template(true)
                 .tooltip("Relay")
                 .menu(&tray_menu)
                 .build(app)?;
 
             let handle = app.handle().clone();
-            thread::spawn(move || poll_needs_you(handle));
+            let tray_handles = TrayHandles {
+                status_item,
+                needs_item,
+            };
+            thread::spawn(move || poll_needs_you(handle, tray_handles));
             thread::spawn(stream_events);
             Ok(())
         })
