@@ -1718,6 +1718,11 @@ async function finishStageExecutionAsync(
   const stage = getStage(stageId);
   if (!project || !stage) return;
 
+  // Withdraw any earlier false-alarm silent/failed alerts now that the stage finished cleanly
+  for (const wid of withdrawWaitingItemsForStage(stage.id, ['stage_failed'])) {
+    eventBus.publish({ type: 'item.updated', itemId: wid });
+  }
+
   const rawExtracted = extractInlineAsks(result.rawOutput || result.summary || '');
   const summaryExtracted = extractInlineAsks(result.summary || '');
   const allInlineAsks = rawExtracted.asks.length > 0 ? rawExtracted.asks : summaryExtracted.asks;
@@ -2129,6 +2134,7 @@ export function approveStageManually(projectId: string, stageId: string): Projec
     eventBus.publish({ type: 'item.updated', itemId: wid });
   }
   updateStage(stage.id, { state: 'completed', completed_at: stage.completed_at || nowIso() });
+  void closeOpenHaceReviewsForStage(stage.id, 'Approved directly in Relay');
   createStageDecisionInfoItem(projectId, stage, 'approved', 'relay');
   logActivity('luke', 'stage.approved', `Approved ${stage.title.toLowerCase()}.`, projectId);
   eventBus.publish({ type: 'project.updated', projectId });
@@ -2143,6 +2149,7 @@ export function skipStageManually(projectId: string, stageId: string): ProjectWi
     eventBus.publish({ type: 'item.updated', itemId: wid });
   }
   updateStage(stage.id, { state: 'skipped', completed_at: nowIso() });
+  void closeOpenHaceReviewsForStage(stage.id, 'Skipped in Relay');
   logActivity('luke', 'stage.skipped', `Skipped ${stage.title.toLowerCase()}.`, projectId);
   eventBus.publish({ type: 'project.updated', projectId });
   advanceProjectPipeline(projectId);
@@ -2197,7 +2204,11 @@ export async function handleNeedsYouAnswer(params: {
     } else if (item.kind === 'stage_approval' && item.stage_id) {
       const targetStageId = item.stage_id;
       if (params.option_id === 'approve') {
-        updateStage(targetStageId, { state: 'completed' });
+        for (const wid of withdrawWaitingItemsForStage(targetStageId)) {
+          eventBus.publish({ type: 'item.updated', itemId: wid });
+        }
+        updateStage(targetStageId, { state: 'completed', completed_at: nowIso() });
+        void closeOpenHaceReviewsForStage(targetStageId, 'Approved directly in Relay');
         updateProject(project.id, { state: 'in_progress' });
         if (trimmedAnswerText) {
           void (async () => {
@@ -4092,6 +4103,25 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
 let hacePollTimer: ReturnType<typeof setInterval> | null = null;
 let hacePollInFlight = false;
 
+async function closeOpenHaceReviewsForStage(stageId: string, reason: string): Promise<number> {
+  const open = listHaceReviewsForStage(stageId).filter(
+    (r) => r.status === 'open' || r.status === 'uploading'
+  );
+  let closed = 0;
+  for (const rev of open) {
+    try {
+      await cancelHaceReview(rev.id, reason);
+    } catch {
+      updateHaceReview(rev.id, {
+        status: 'canceled',
+        decided_at: nowIso(),
+      });
+    }
+    closed++;
+  }
+  return closed;
+}
+
 export async function pollAllActiveHaceReviews(): Promise<void> {
   if (hacePollInFlight) return;
   const active = listActiveHaceReviews();
@@ -4099,6 +4129,21 @@ export async function pollAllActiveHaceReviews(): Promise<void> {
   hacePollInFlight = true;
   try {
     for (const rev of active) {
+      const project = getProject(rev.project_id);
+      const stage = getStage(rev.stage_id);
+      if (
+        !project ||
+        !stage ||
+        project.state === 'completed' ||
+        stage.state === 'completed' ||
+        stage.state === 'skipped'
+      ) {
+        await closeOpenHaceReviewsForStage(rev.stage_id, 'Stage already completed or skipped in Relay');
+        continue;
+      }
+      if (project.state === 'paused') {
+        continue;
+      }
       try {
         await applyHaceReviewPoll(rev.id);
       } catch (err) {
