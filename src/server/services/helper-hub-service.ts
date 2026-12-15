@@ -361,9 +361,40 @@ class HelperHubService {
       const dialogId = String(detail.dialog_id || '');
       const dialogClass = String(detail.class || 'restricted');
       const appName = String(detail.app || 'App');
-      const title = String(detail.title || 'Dialog on Mac');
-      const texts = Array.isArray(detail.texts) ? detail.texts.map(String).filter(Boolean) : [];
-      const buttons = Array.isArray(detail.buttons) ? detail.buttons.map(String).filter(Boolean) : [];
+      const bundleId = String(detail.bundle_id || '').toLowerCase();
+      const rawTitle = String(detail.title || '').trim();
+      const title = rawTitle || 'Dialog on Mac';
+      const texts = Array.isArray(detail.texts) ? detail.texts.map((s) => String(s).trim()).filter(Boolean) : [];
+      const buttons = Array.isArray(detail.buttons) ? detail.buttons.map((s) => String(s).trim()).filter(Boolean) : [];
+
+      // Ignore macOS desktop/menu-bar chrome that Helper's Accessibility watcher occasionally surfaces as a dialog
+      const IGNORED_DIALOG_BUNDLES = new Set([
+        'com.apple.menubaragent',
+        'com.apple.notificationcenterui',
+        'com.apple.controlcenter',
+        'com.apple.dock',
+        'com.apple.windowmanager',
+        'com.apple.systemuiserver',
+        'com.apple.spotlight',
+      ]);
+      const IGNORED_DIALOG_APPS = new Set([
+        'menubaragent',
+        'notification center',
+        'control center',
+        'dock',
+        'windowmanager',
+        'systemuiserver',
+        'spotlight',
+      ]);
+      const isSystemUiNoise =
+        (bundleId && IGNORED_DIALOG_BUNDLES.has(bundleId)) ||
+        IGNORED_DIALOG_APPS.has(appName.trim().toLowerCase()) ||
+        (!rawTitle && texts.length === 0 && buttons.length <= 1);
+      if (isSystemUiNoise) {
+        eventBus.publish({ type: 'computer.updated', computerId });
+        return;
+      }
+
       const compName = this.getComputer(computerId)?.name || computerId;
       const approvalUrl = this.approvalOrigin || (this.tailscaleHost ? `https://${this.tailscaleHost}:8445` : null);
       const isRestricted = dialogClass === 'restricted';

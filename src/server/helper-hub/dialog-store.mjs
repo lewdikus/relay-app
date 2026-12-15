@@ -118,7 +118,7 @@ export class DialogStore {
     if (d.class !== 'auto') {
       // Luke's Needs-you item: a card with the dialog's buttons (restricted, Face ID) or a note to use the Mac (blocked).
       this._event('dialog_needs_you', { dialog_id: d.dialog_id, computer_id: c.id, class: d.class, title: d.title, texts: d.texts,
-        buttons: d.buttons.map((b) => b.title), app: d.app.name, kind: 'computer_use', confirm: d.class === 'restricted' ? 'face_id' : 'none' });
+        buttons: d.buttons.map((b) => b.title), app: d.app.name, bundle_id: d.app.bundle_id, kind: 'computer_use', confirm: d.class === 'restricted' ? 'face_id' : 'none' });
     }
     return true;
   }
