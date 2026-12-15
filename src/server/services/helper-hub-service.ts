@@ -45,6 +45,7 @@ const HUB_STORE_FILE = path.join(DATA_DIR, 'hub.json');
 const VAULT_TOKEN_FILE = path.join(DATA_DIR, 'vault-token');
 const USAGE_STORE_FILE = path.join(DATA_DIR, 'usage.json');
 const MESSAGES_STORE_FILE = path.join(DATA_DIR, 'messages.json');
+const PEERS_STORE_FILE = path.join(DATA_DIR, 'peers.json');
 const DIALOGS_STORE_FILE = path.join(DATA_DIR, 'dialogs.json');
 const RELEASES_STORE_FILE = path.join(DATA_DIR, 'releases.json');
 const RELEASES_FILES_DIR = path.join(DATA_DIR, 'releases');
@@ -64,6 +65,7 @@ const HELPER_V0_PREFIXES = [
   '/v0/dialogs',
   '/v0/versions',
   '/v0/releases',
+  '/v0/peers',
 ];
 
 function resolveAuthorityBin(): string {
@@ -164,6 +166,8 @@ class HelperHubService {
       const hubModPath = new URL('../helper-hub/helper-hub.mjs', import.meta.url).href;
       const usageModPath = new URL('../helper-hub/usage-store.mjs', import.meta.url).href;
       const messageModPath = new URL('../helper-hub/message-store.mjs', import.meta.url).href;
+      const peerDirectoryModPath = new URL('../helper-hub/peer-directory.mjs', import.meta.url).href;
+      const clipboardRelayModPath = new URL('../helper-hub/clipboard-relay.mjs', import.meta.url).href;
       const dialogModPath = new URL('../helper-hub/dialog-store.mjs', import.meta.url).href;
       const releaseModPath = new URL('../helper-hub/release-store.mjs', import.meta.url).href;
       const brokerModPath = new URL('../helper-hub/approval-broker.mjs', import.meta.url).href;
@@ -173,6 +177,8 @@ class HelperHubService {
         { HelperHub },
         { UsageStore, usagePlugin },
         { MessageStore, messagePlugin },
+        { PeerDirectory, peerDirectoryPlugin },
+        { ClipboardRelay, clipboardRelayPlugin },
         { DialogStore, dialogPlugin },
         { ReleaseStore, releasePlugin },
         { ApprovalBroker, authoritySigner },
@@ -181,6 +187,8 @@ class HelperHubService {
         import(hubModPath),
         import(usageModPath),
         import(messageModPath),
+        import(peerDirectoryModPath),
+        import(clipboardRelayModPath),
         import(dialogModPath),
         import(releaseModPath),
         import(brokerModPath),
@@ -195,6 +203,8 @@ class HelperHubService {
 
       const messageStore = new MessageStore({ file: MESSAGES_STORE_FILE });
       this.messageStore = messageStore;
+      const peerDirectory = new PeerDirectory({ file: PEERS_STORE_FILE });
+      const clipboardRelay = new ClipboardRelay({ peerDirectory });
       const dialogStore = new DialogStore({
         file: DIALOGS_STORE_FILE,
         // Never allow unsigned dev approvals on the production M2 hub
@@ -216,6 +226,8 @@ class HelperHubService {
         plugins: [
           usagePlugin(usageStore),
           messagePlugin(messageStore),
+          peerDirectoryPlugin(peerDirectory),
+          clipboardRelayPlugin(clipboardRelay),
           dialogPlugin(dialogStore),
           releasePlugin(releaseStore),
         ],

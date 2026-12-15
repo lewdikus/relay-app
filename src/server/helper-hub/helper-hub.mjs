@@ -401,6 +401,7 @@ export class HelperHub {
       this.sessions.delete(s.computerId);
       const c = this.computers[s.computerId];
       if (c) { c.online = false; try { this.store.save(); } catch { /* online is also derived from live sessions */ } }
+      for (const pl of this.plugins) pl.disconnect?.(this, s, c);
       this.onEvent('offline', { computer_id: s.computerId });
     }
     if (s.computerId && this.enrolling.get(s.computerId) === s) this.enrolling.delete(s.computerId);
@@ -432,7 +433,11 @@ export class HelperHub {
     this._touch(s);
     switch (f.type) {
       case 'health.report': c.health = { ...f, at: iso(this.now()) }; delete c.health.type; break;
-      case 'inventory.report': c.inventory = { ...f }; delete c.inventory.type; if (f.helper?.version) c.helper_version = String(f.helper.version); break;
+      case 'inventory.report':
+        c.inventory = { ...f }; delete c.inventory.type;
+        if (f.helper?.version) c.helper_version = String(f.helper.version);
+        for (const pl of this.plugins) pl.inventory?.(this, s, c, f);
+        break;
       case 'policy.applied': {
         const offs = Array.isArray(f.offs) ? f.offs.filter((o) => o && isStr(o.off_id, 40) && SWITCHES.includes(o.switch)).slice(0, 200) : [];
         const sw = Object.fromEntries(SWITCHES.map((x) => [x, f.switches?.[x] === true]));
@@ -725,6 +730,7 @@ export class HelperHub {
     c.state = 'active';
     c.approved_at = iso(this.now());
     this.store.save();
+    for (const pl of this.plugins) pl.computerChanged?.(this, c);
     const s = this.enrolling.get(c.id);
     if (s) { this._send(s, 'enroll.done', { computer_id: c.id }); this.enrolling.delete(c.id); }
     this.onEvent('enrolled', { computer_id: c.id });
@@ -815,6 +821,7 @@ export class HelperHub {
       if (s) this._send(s, 'revoke', { revoke_jws: body.revoke_jws });
     } else return [422, { error: 'bad_subject' }];
     this.onEvent('revoked', { computer_id: c.id, agent_id: r.agent_id || null });
+    for (const pl of this.plugins) pl.computerChanged?.(this, c);
     return [200, { done: true }];
   }
 
@@ -840,6 +847,7 @@ export class HelperHub {
   }
 
   close() {
+    for (const pl of this.plugins) pl.close?.();
     for (const s of [...this.live]) s.ws.close(1001, 'shutdown');
   }
 }
