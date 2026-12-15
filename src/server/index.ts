@@ -11,7 +11,7 @@ import { integrationsRouter } from './routes/integrations.js';
 import { workerInstallRouter } from './routes/worker-install.js';
 import { workerHub } from './services/worker-hub.js';
 import { helperHubService } from './services/helper-hub-service.js';
-import { startHacePoller } from './services/orchestrator.js';
+import { startHacePoller, startStageWatchdog } from './services/orchestrator.js';
 
 // Load .env if present (zero-dependency)
 const envFile = path.resolve(process.cwd(), '.env');
@@ -31,7 +31,9 @@ if (fs.existsSync(envFile)) {
 
 initDb();
 await helperHubService.init();
+workerHub.startSocketLivenessSweep(30_000);
 startHacePoller(20_000);
+startStageWatchdog(120_000);
 
 const PORT = Number(process.env.PORT || 4181);
 const HOST = process.env.HOST || '0.0.0.0';

@@ -1137,6 +1137,9 @@ export async function startProjectPipeline(projectId: string): Promise<ProjectWi
 
 const queuedStageFeedback = new Map<string, string>();
 
+const inFlightOrchestratorStages = new Set<string>();
+const alertedSilentTaskIds = new Set<string>();
+
 export async function runStage(
   projectId: string,
   stageId: string,
@@ -1150,7 +1153,10 @@ export async function runStage(
   if (!agent) throw new Error(`Assigned agent '${stage.owner}' does not exist`);
 
   const allStages = listStages(project.id);
-  if (stage.state === 'running') {
+  if (
+    stage.state === 'running' &&
+    (workerHub.hasActiveTaskForStage(stage.id) || inFlightOrchestratorStages.has(stage.id))
+  ) {
     return stage;
   }
 
@@ -1335,27 +1341,32 @@ async function runStageViaApi(
 ): Promise<void> {
   const agent = getAgent(agentId);
   if (!agent) return callbacks.onError('Agent not found');
-  callbacks.onProgress(`[hub-cli] Running ${agent.name} via ${agent.provider} CLI (${agent.model})...\n`);
-  const res = await generateCompletion({
-    role: 'orchestrator_plan',
-    system: agent.system_prompt,
-    prompt,
-    effort: agent.effort,
-    overrideProvider: agent.provider,
-    overrideModel: agent.model,
-    maxTokens: 3000,
-  });
+  inFlightOrchestratorStages.add(stage.id);
+  try {
+    callbacks.onProgress(`[hub-cli] Running ${agent.name} via ${agent.provider} CLI (${agent.model})...\n`);
+    const res = await generateCompletion({
+      role: 'orchestrator_plan',
+      system: agent.system_prompt,
+      prompt,
+      effort: agent.effort,
+      overrideProvider: agent.provider,
+      overrideModel: agent.model,
+      maxTokens: 3000,
+    });
 
-  if (!res) {
-    return callbacks.onError(
-      `No CLI provider available on this Mac for ${agent.name}. Check Settings › Models or connect ${agent.name}'s Mac.`
-    );
+    if (!res) {
+      return callbacks.onError(
+        `No CLI provider available on this Mac for ${agent.name}. Check Settings › Models or connect ${agent.name}'s Mac.`
+      );
+    }
+    callbacks.onProgress(res.text + '\n');
+    callbacks.onComplete({
+      summary: res.text,
+      artifacts: [],
+    });
+  } finally {
+    inFlightOrchestratorStages.delete(stage.id);
   }
-  callbacks.onProgress(res.text + '\n');
-  callbacks.onComplete({
-    summary: res.text,
-    artifacts: [],
-  });
 }
 
 interface ParsedAgentAsk {
@@ -1633,7 +1644,10 @@ function finishStageExecution(
     reviewEvidence?: string;
   }
 ): void {
-  void finishStageExecutionAsync(projectId, stageId, result);
+  inFlightOrchestratorStages.add(stageId);
+  void finishStageExecutionAsync(projectId, stageId, result).finally(() => {
+    inFlightOrchestratorStages.delete(stageId);
+  });
 }
 
 async function summarizeForDecisionCard(
@@ -2219,6 +2233,10 @@ export async function handleNeedsYouAnswer(params: {
     } else if (item.kind === 'stage_failed' && item.stage_id) {
       const targetStageId = item.stage_id;
       if (params.option_id === 'retry' || (isCustomOption && trimmedAnswerText)) {
+        // Cancel any hung live task still registered for this stage so runStage cleanly re-dispatches
+        if (workerHub.cancelStageTasks(targetStageId) > 0) {
+          updateStage(targetStageId, { state: 'ready' });
+        }
         if (trimmedAnswerText) {
           void (async () => {
             await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, item.title, {
@@ -4096,5 +4114,232 @@ export function startHacePoller(intervalMs = 20_000): void {
   if (hacePollTimer) return;
   hacePollTimer = setInterval(() => {
     void pollAllActiveHaceReviews();
+  }, intervalMs);
+}
+
+// ---------- Orphaned & Silent Stage Reconciliation Watchdog ----------
+
+let stageWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+let stageWatchdogInFlight = false;
+let stageWatchdogHooked = false;
+
+export async function reconcileOrphanedStages(params?: {
+  onlyAgentId?: string;
+  minStaleMs?: number;
+  reason?: string;
+}): Promise<{ recovered: string[]; failed: string[]; queuedForReconnect: string[] }> {
+  const onlyAgentId = params?.onlyAgentId?.toLowerCase();
+  const minStaleMs = params?.minStaleMs ?? 0;
+  const reason = params?.reason || 'worker reconnect or hub restart';
+  const recovered: string[] = [];
+  const failed: string[] = [];
+  const queuedForReconnect: string[] = [];
+
+  const waitingStageIds = new Set(
+    listNeedsYouItems({ state: 'waiting', limit: 200 })
+      .items.map((it) => it.stage_id)
+      .filter((id): id is string => Boolean(id))
+  );
+
+  const now = Date.now();
+  for (const project of listProjects()) {
+    if (project.state === 'completed' || project.state === 'paused' || project.state === 'brief_review') {
+      continue;
+    }
+    const stages = listStages(project.id);
+    for (const stage of stages) {
+      if (onlyAgentId && stage.owner.toLowerCase() !== onlyAgentId) continue;
+
+      // Case A: Stage left in `running` in DB with no live worker task and no in-flight hub review/API call
+      if (stage.state === 'running') {
+        if (
+          workerHub.hasActiveTaskForStage(stage.id) ||
+          inFlightOrchestratorStages.has(stage.id) ||
+          waitingStageIds.has(stage.id)
+        ) {
+          continue;
+        }
+        const updatedMs = stage.updated_at ? new Date(stage.updated_at).getTime() : 0;
+        if (minStaleMs > 0 && updatedMs > 0 && now - updatedMs < minStaleMs) {
+          continue;
+        }
+
+        const agent = getAgent(stage.owner);
+        const canRunNow = Boolean(
+          agent &&
+            (workerHub.isConnected(agent.id) ||
+              workerHub.isSimulated(agent.id) ||
+              agent.runner_mode === 'api' ||
+              agent.run_on_hub)
+        );
+
+        appendStageLog(
+          stage.id,
+          `\n[hub] Detected orphaned running stage (${reason}; no live task on ${stage.owner}).\n`
+        );
+
+        if (stage.attempt_count >= stage.max_attempts) {
+          failStageExecution(
+            project.id,
+            stage.id,
+            `Stage was interrupted (${reason}) after ${stage.attempt_count}/${stage.max_attempts} attempts. Retry or pause.`
+          );
+          failed.push(stage.id);
+          continue;
+        }
+
+        updateStage(stage.id, { state: 'ready' });
+        eventBus.publish({ type: 'project.updated', projectId: project.id });
+
+        if (canRunNow) {
+          logActivity(
+            'orchestrator',
+            'stage.recovered',
+            `Auto-resumed orphaned stage "${stage.title}" on ${stage.owner} after ${reason}.`,
+            project.id,
+            { stageId: stage.id, agentId: stage.owner }
+          );
+          recovered.push(stage.id);
+          void runStage(
+            project.id,
+            stage.id,
+            `Your previous run was interrupted (${reason}). Continue and complete this stage cleanly.`
+          ).catch((err) => {
+            console.error(`[watchdog] Auto-resume failed for ${stage.id}:`, (err as Error).message);
+          });
+        } else {
+          logActivity(
+            'orchestrator',
+            'stage.queued_reconnect',
+            `Queued interrupted stage "${stage.title}" to auto-resume when ${stage.owner} reconnects.`,
+            project.id,
+            { stageId: stage.id, agentId: stage.owner }
+          );
+          queuedForReconnect.push(stage.id);
+        }
+        continue;
+      }
+
+      // Case B: When a specific agent reconnects, also resume any `ready` stage that was interrupted earlier
+      if (
+        onlyAgentId &&
+        stage.state === 'ready' &&
+        stage.attempt_count > 0 &&
+        stage.attempt_count < stage.max_attempts &&
+        !waitingStageIds.has(stage.id) &&
+        !stages.some((s) => s.state === 'running')
+      ) {
+        const agent = getAgent(stage.owner);
+        if (agent && workerHub.isConnected(agent.id) && !workerHub.hasActiveTaskForAgent(agent.id)) {
+          logActivity(
+            'orchestrator',
+            'stage.recovered',
+            `Resumed queued stage "${stage.title}" now that ${stage.owner} is back online.`,
+            project.id,
+            { stageId: stage.id, agentId: stage.owner }
+          );
+          recovered.push(stage.id);
+          void runStage(
+            project.id,
+            stage.id,
+            `Your Mac reconnected after an earlier interruption. Continue and complete this stage cleanly.`
+          ).catch((err) => {
+            console.error(`[watchdog] Reconnect resume failed for ${stage.id}:`, (err as Error).message);
+          });
+        }
+      }
+    }
+  }
+
+  return { recovered, failed, queuedForReconnect };
+}
+
+export function checkSilentLiveStages(silentThresholdMs = 25 * 60 * 1000): string[] {
+  const alerted: string[] = [];
+  const waitingStageIds = new Set(
+    listNeedsYouItems({ state: 'waiting', limit: 200 })
+      .items.map((it) => it.stage_id)
+      .filter((id): id is string => Boolean(id))
+  );
+  const now = Date.now();
+
+  for (const project of listProjects()) {
+    if (project.state === 'completed' || project.state === 'paused') continue;
+    for (const stage of listStages(project.id)) {
+      if (stage.state !== 'running') continue;
+      if (waitingStageIds.has(stage.id) || inFlightOrchestratorStages.has(stage.id)) continue;
+
+      const active = workerHub.getActiveTaskForStage(stage.id);
+      if (!active) continue;
+      if (alertedSilentTaskIds.has(active.taskId)) continue;
+
+      const updatedMs = stage.updated_at ? new Date(stage.updated_at).getTime() : active.lastActivityAt;
+      const lastTouch = Math.max(active.lastActivityAt, updatedMs);
+      if (now - lastTouch < silentThresholdMs) continue;
+
+      alertedSilentTaskIds.add(active.taskId);
+      const mins = Math.round((now - lastTouch) / 60_000);
+      const owner = getAgent(stage.owner);
+      const ownerName = owner?.name || stage.owner;
+      const item = createNeedsYouItem({
+        project_id: project.id,
+        stage_id: stage.id,
+        kind: 'stage_failed',
+        title: `${ownerName} has been silent for ${mins}m: ${stage.title}`,
+        body: `${ownerName} has not logged progress on "${stage.title}" for ${mins} minutes. It may be waiting on a stuck command or macOS prompt on ${owner?.machine_name || ownerName}.`,
+        risk: 'low',
+        machine: owner?.machine_name || os.hostname(),
+        options: [
+          { id: 'retry', label: `Restart stage on ${ownerName}`, style: 'primary' },
+          { id: 'pause', label: 'Pause project', style: 'default' },
+        ],
+        answer_mode: 'phone',
+        expires_at: hoursFromNowIso(24),
+        stages: stagesToYuehSummary(listStages(project.id)),
+      });
+      logActivity(
+        'orchestrator',
+        'stage.silent_alert',
+        `${ownerName} has been silent for ${mins}m on "${stage.title}" — raised alert card.`,
+        project.id,
+        { stageId: stage.id, itemId: item.id }
+      );
+      eventBus.publish({ type: 'item.updated', itemId: item.id });
+      alerted.push(stage.id);
+    }
+  }
+  return alerted;
+}
+
+export function startStageWatchdog(intervalMs = 120_000): void {
+  if (!stageWatchdogHooked) {
+    stageWatchdogHooked = true;
+    workerHub.onAgentConnected((agentId) => {
+      // Short delay so the newly registered worker finishes its handshake before dispatch
+      setTimeout(() => {
+        void reconcileOrphanedStages({
+          onlyAgentId: agentId,
+          minStaleMs: 0,
+          reason: `${agentId} reconnected`,
+        });
+      }, 2_000);
+    });
+    // Reconcile any stages orphaned by a Relay hub restart after a 5s grace window for workers to reconnect
+    setTimeout(() => {
+      void reconcileOrphanedStages({ minStaleMs: 0, reason: 'hub startup' });
+    }, 5_000);
+  }
+  if (stageWatchdogTimer) return;
+  stageWatchdogTimer = setInterval(async () => {
+    if (stageWatchdogInFlight) return;
+    stageWatchdogInFlight = true;
+    try {
+      await reconcileOrphanedStages({ minStaleMs: 90_000, reason: 'stale running watchdog' });
+      checkSilentLiveStages(25 * 60 * 1000);
+    } catch (err) {
+      console.error('[watchdog] Sweep error:', (err as Error).message);
+    } finally {
+      stageWatchdogInFlight = false;
+    }
   }, intervalMs);
 }

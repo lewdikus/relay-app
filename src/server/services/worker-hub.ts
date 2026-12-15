@@ -58,18 +58,109 @@ export interface TaskCallbacks {
 interface ActiveTask {
   taskId: string;
   agentId: string;
+  stageId?: string | null;
+  lastActivityAt: number;
   callbacks: TaskCallbacks;
   cancelLocal?: () => void;
 }
 
 class WorkerHub {
   private sockets = new Map<string, WebSocket>();
+  private aliveSockets = new WeakMap<WebSocket, boolean>();
   private activeTasks = new Map<string, ActiveTask>();
   private simulatedAgents = new Set<string>();
+  private agentConnectedListeners = new Set<(agentId: string) => void>();
+  private livenessTimer: ReturnType<typeof setInterval> | null = null;
 
   isConnected(agentId: string): boolean {
     const ws = this.sockets.get(agentId);
     return Boolean(ws && ws.readyState === 1);
+  }
+
+  hasActiveTaskForStage(stageId: string): boolean {
+    for (const task of this.activeTasks.values()) {
+      if (task.stageId === stageId) return true;
+    }
+    return false;
+  }
+
+  hasActiveTaskForAgent(agentId: string): boolean {
+    for (const task of this.activeTasks.values()) {
+      if (task.agentId === agentId) return true;
+    }
+    return false;
+  }
+
+  getActiveTaskForStage(stageId: string): { taskId: string; agentId: string; lastActivityAt: number } | null {
+    for (const task of this.activeTasks.values()) {
+      if (task.stageId === stageId) {
+        return { taskId: task.taskId, agentId: task.agentId, lastActivityAt: task.lastActivityAt };
+      }
+    }
+    return null;
+  }
+
+  cancelStageTasks(stageId: string): number {
+    let canceled = 0;
+    for (const [taskId, task] of this.activeTasks.entries()) {
+      if (task.stageId !== stageId) continue;
+      this.activeTasks.delete(taskId);
+      canceled++;
+      try {
+        task.cancelLocal?.();
+      } catch {
+        // ignore
+      }
+      const ws = this.sockets.get(task.agentId);
+      if (ws && ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({ type: 'task.cancel', taskId }));
+        } catch {
+          // ignore
+        }
+      }
+      if (!this.hasActiveTaskForAgent(task.agentId)) {
+        updateAgent(task.agentId, { status: 'online', active_task_id: null, last_seen_at: nowIso() });
+        eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
+      }
+    }
+    return canceled;
+  }
+
+  onAgentConnected(listener: (agentId: string) => void): () => void {
+    this.agentConnectedListeners.add(listener);
+    return () => {
+      this.agentConnectedListeners.delete(listener);
+    };
+  }
+
+  startSocketLivenessSweep(intervalMs = 30_000): void {
+    if (this.livenessTimer) return;
+    this.livenessTimer = setInterval(() => {
+      for (const [agentId, ws] of this.sockets.entries()) {
+        if (ws.readyState !== 1) continue;
+        if (this.aliveSockets.get(ws) === false) {
+          console.warn(`[worker-hub] Terminating unresponsive socket for '${agentId}' after missed ping`);
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        this.aliveSockets.set(ws, false);
+        try {
+          ws.ping();
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      this.enforceHeartbeatTimeouts();
+    }, intervalMs);
   }
 
   isSimulated(agentId: string): boolean {
@@ -124,8 +215,17 @@ class WorkerHub {
 
   handleSocket(ws: WebSocket): void {
     let boundAgentId: string | null = null;
+    this.aliveSockets.set(ws, true);
+
+    ws.on('pong', () => {
+      this.aliveSockets.set(ws, true);
+      if (boundAgentId) {
+        updateAgent(boundAgentId, { last_seen_at: nowIso() });
+      }
+    });
 
     ws.on('message', (raw) => {
+      this.aliveSockets.set(ws, true);
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString());
@@ -156,6 +256,21 @@ class WorkerHub {
           return;
         }
         boundAgentId = agentId;
+        const previousWs = this.sockets.get(agentId);
+        if (previousWs && previousWs !== ws) {
+          try {
+            previousWs.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        // Any task tied to an earlier connection for this agent cannot still be running on a freshly registered worker
+        for (const [taskId, task] of this.activeTasks.entries()) {
+          if (task.agentId === agentId) {
+            this.activeTasks.delete(taskId);
+            task.callbacks.onError(`Agent '${agentId}' reconnected with a new worker session.`);
+          }
+        }
         this.sockets.set(agentId, ws);
 
         const patch: Partial<typeof agent> = {
@@ -194,6 +309,13 @@ class WorkerHub {
         const updated = updateAgent(agentId, patch);
         ws.send(JSON.stringify({ type: 'registered', agent: updated }));
         eventBus.publish({ type: 'agent.updated', agentId });
+        for (const listener of this.agentConnectedListeners) {
+          try {
+            listener(agentId);
+          } catch {
+            // ignore listener error
+          }
+        }
         return;
       }
 
@@ -216,6 +338,7 @@ class WorkerHub {
       if (type === 'task.progress') {
         const task = this.activeTasks.get(String(msg.taskId || ''));
         if (task) {
+          task.lastActivityAt = Date.now();
           task.callbacks.onProgress(String(msg.chunk || ''));
         }
         return;
@@ -224,6 +347,7 @@ class WorkerHub {
       if (type === 'task.ask') {
         const task = this.activeTasks.get(String(msg.taskId || ''));
         if (task?.callbacks.onAsk) {
+          task.lastActivityAt = Date.now();
           const rawKind = String(msg.kind || '').toLowerCase();
           const kind =
             rawKind === 'secret' || rawKind === 'account' ? rawKind : 'question';
@@ -323,6 +447,8 @@ class WorkerHub {
       this.activeTasks.set(payload.taskId, {
         taskId: payload.taskId,
         agentId: payload.agentId,
+        stageId: payload.stageId || null,
+        lastActivityAt: Date.now(),
         callbacks,
       });
       updateAgent(payload.agentId, {
@@ -415,6 +541,8 @@ class WorkerHub {
     this.activeTasks.set(payload.taskId, {
       taskId: payload.taskId,
       agentId: payload.agentId,
+      stageId: payload.stageId || null,
+      lastActivityAt: Date.now(),
       callbacks,
       cancelLocal: () => {
         cancelled = true;
