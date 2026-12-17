@@ -1587,7 +1587,9 @@ ${rawBody.slice(0, 3500)}`;
     const latest = getNeedsYouItem(itemId);
     if (!latest || latest.state !== 'waiting') return;
     const haceBlockMatch = latest.body.match(/\n\nReview interactive preview in Hace:[\s\S]*$/i);
-    const finalBody = `${clean.slice(0, 580)}${haceBlockMatch ? haceBlockMatch[0] : ''}`;
+    const suffix = haceBlockMatch ? haceBlockMatch[0] : '';
+    const proseBudget = suffix ? Math.max(200, 580 - suffix.length) : 580;
+    const finalBody = `${clean.length > proseBudget ? clean.slice(0, proseBudget - 1).trimEnd() + '…' : clean}${suffix}`;
     updateNeedsYouBody(itemId, finalBody, { raw_body: rawBody });
     eventBus.publish({ type: 'item.updated', itemId });
   } catch (err) {

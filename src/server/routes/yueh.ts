@@ -175,6 +175,20 @@ function clampStr(v: string, max: number): string {
   return clean.slice(0, max - 1) + '…';
 }
 
+function clampBodyPreservingLinks(v: string, max: number): string {
+  const clean = (v || '').trim();
+  if (clean.length <= max) return clean;
+  // Preserve trailing Hace review link block intact so Yueh never truncates a review URL mid-link
+  const haceMatch = clean.match(/(\n\n(?:Review interactive preview in Hace:|Review link\b)[\s\S]*)$/i);
+  if (haceMatch && haceMatch[1].length < max - 40) {
+    const suffix = haceMatch[1];
+    const headBudget = max - suffix.length;
+    const head = clean.slice(0, clean.length - suffix.length).trim();
+    return clampStr(head, headBudget) + suffix;
+  }
+  return clampStr(clean, max);
+}
+
 function sanitizeFileName(name: string): string {
   const cleaned = (name || 'file.txt').replace(/[/\\:]/g, '_').trim() || 'file.txt';
   return cleaned.length <= 80 ? cleaned : cleaned.slice(0, 80);
@@ -202,7 +216,7 @@ function serializeV0Item(item: NeedsYouItem): Record<string, unknown> | null {
 
   const machine = clampStr((item.machine || 'Studio hub').replace(/\.local$/, ''), 40) || 'Studio hub';
   const title = clampStr(item.title || 'Update', 200);
-  const body = clampStr(item.body || '', 600);
+  const body = clampBodyPreservingLinks(item.body || '', 600);
   const isInfo = item.state === 'info' || item.kind === 'info';
 
   // Info items: Yueh ONLY accepts (1) stage decision or (2) spending-cap notice
