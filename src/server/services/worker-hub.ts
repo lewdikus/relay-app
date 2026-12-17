@@ -559,16 +559,7 @@ class WorkerHub {
   }
 
   cancelByStage(stageId: string): boolean {
-    for (const [taskId, task] of this.activeTasks.entries()) {
-      const agent = getAgent(task.agentId);
-      if (agent?.active_task_id === taskId) {
-        // Check if this active task belongs to the stage
-        this.cancel(taskId);
-        return true;
-      }
-    }
-    void stageId;
-    return false;
+    return this.cancelStageTasks(stageId) > 0;
   }
 
   cancel(taskId: string): boolean {

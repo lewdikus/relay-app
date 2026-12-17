@@ -27,6 +27,7 @@ import {
   listNeedsYouItems,
   listOutboundWebhooks,
   listProjects,
+  listStages,
   makeId,
   recordUploadedFile,
   redeemAgentConnectCode,
@@ -421,6 +422,12 @@ apiRouter.post('/projects/:id/pause', (req, res) => {
   if (!project) {
     res.status(404).json({ error: 'Project not found' });
     return;
+  }
+  // Release any stages waiting in an agent's queue so paused projects don't jump ahead later
+  for (const st of listStages(project.id)) {
+    if (st.state === 'queued') {
+      updateStage(st.id, { state: 'pending' });
+    }
   }
   eventBus.publish({ type: 'project.updated', projectId: project.id });
   res.json({ project: getProjectWithStages(project.id) });

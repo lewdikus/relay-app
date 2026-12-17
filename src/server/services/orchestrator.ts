@@ -3118,20 +3118,24 @@ export function stopStageExecution(projectId: string, stageId: string): ProjectW
   const stage = getStage(stageId);
   if (!stage) throw new Error('Stage not found');
   // Guard against stale tabs (e.g. waking iPad Safari) clicking Stop on an already-finished stage
-  if (stage.state !== 'running') {
+  if (stage.state !== 'running' && stage.state !== 'queued') {
     eventBus.publish({ type: 'project.updated', projectId });
     return getProjectWithStages(projectId)!;
   }
+  const wasQueued = stage.state === 'queued';
   workerHub.cancelByStage(stageId);
   const steps = [...(stage.steps || []), { time: shortClock(), text: 'Stopped by Luke' }];
   updateStage(stage.id, {
-    state: 'failed',
-    error_message: 'Stopped.',
+    state: wasQueued ? 'pending' : 'failed',
+    error_message: wasQueued ? null : 'Stopped.',
     steps,
   });
   updateProject(projectId, { state: 'paused' });
   logActivity('luke', 'stage.stopped', `Stopped ${stage.title}`, projectId);
   eventBus.publish({ type: 'project.updated', projectId });
+  if (!wasQueued && stage.owner && stage.owner !== 'orchestrator') {
+    drainQueuedStagesForAgent(stage.owner);
+  }
   return getProjectWithStages(projectId)!;
 }
 
