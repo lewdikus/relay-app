@@ -486,6 +486,47 @@ export function NeedsYouView({
                             </button>
                           ))}
                         </div>
+
+                        <div
+                          style={{
+                            borderTop: '1px solid var(--rule)',
+                            paddingTop: 16,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 10,
+                          }}
+                        >
+                          <span className="r-mono" style={{ color: 'var(--muted)' }}>
+                            OR REPLY WITH DIRECTIONS (DO NOT PASTE SECRETS OR PASSWORDS)
+                          </span>
+                          <textarea
+                            rows={2}
+                            value={otherText}
+                            onChange={(e) => setOtherText(e.target.value)}
+                            placeholder="e.g. You don't need that login — use the client's Figma folder instead..."
+                            style={{
+                              width: '100%',
+                              borderRadius: 14,
+                              border: '1.5px solid var(--rule)',
+                              background: 'var(--bg)',
+                              color: 'var(--text)',
+                              padding: '10px 14px',
+                              fontSize: 14,
+                              lineHeight: 1.45,
+                              resize: 'vertical',
+                            }}
+                          />
+                          <div>
+                            <button
+                              type="button"
+                              disabled={busy || !otherText.trim()}
+                              onClick={() => void submitAnswer(selectedWaiting, 'other', otherText)}
+                              className="r-btn-secondary-lg"
+                            >
+                              <span className="lbl">Send directions &amp; resume</span>
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     );
                   })()
