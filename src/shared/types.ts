@@ -52,6 +52,7 @@ export type ProjectState =
 export type StageState =
   | 'pending'
   | 'ready'
+  | 'queued'
   | 'running'
   | 'needs_approval'
   | 'completed'

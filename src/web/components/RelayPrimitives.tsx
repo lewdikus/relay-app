@@ -26,6 +26,7 @@ export type StatusWord =
   | 'Running'
   | 'Working'
   | 'Reviewing'
+  | 'In queue'
   | 'Waiting on you'
   | 'Done'
   | 'Idle'
@@ -49,6 +50,9 @@ export function StatusBadge({ word }: { word: StatusWord }) {
     dotColor = 'var(--blue)';
     textColor = 'var(--blue)';
     dotClass = 'm-wait';
+  } else if (word === 'In queue') {
+    dotColor = 'var(--blue)';
+    textColor = 'var(--muted)';
   } else if (word === 'Stopped') {
     dotColor = 'var(--red)';
     textColor = 'var(--red)';
@@ -88,6 +92,8 @@ export function stageStateToWord(state: StageState): StatusWord {
   switch (state) {
     case 'running':
       return 'Running';
+    case 'queued':
+      return 'In queue';
     case 'needs_approval':
       return 'Waiting on you';
     case 'completed':

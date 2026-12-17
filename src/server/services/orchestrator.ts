@@ -1140,6 +1140,62 @@ const queuedStageFeedback = new Map<string, string>();
 const inFlightOrchestratorStages = new Set<string>();
 const alertedSilentTaskIds = new Set<string>();
 
+function findRunningStageOnAgent(
+  agentId: string,
+  excludeStageId?: string
+): { project: ProjectRecord; stage: StageRecord } | null {
+  const target = agentId.toLowerCase();
+  for (const proj of listProjects()) {
+    if (proj.state === 'completed' || proj.state === 'paused') continue;
+    for (const st of listStages(proj.id)) {
+      if (excludeStageId && st.id === excludeStageId) continue;
+      if (st.owner.toLowerCase() !== target) continue;
+      if (
+        st.state === 'running' &&
+        (workerHub.hasActiveTaskForStage(st.id) || inFlightOrchestratorStages.has(st.id))
+      ) {
+        return { project: proj, stage: st };
+      }
+    }
+  }
+  return null;
+}
+
+export function drainQueuedStagesForAgent(agentId: string): boolean {
+  const target = agentId.toLowerCase();
+  if (findRunningStageOnAgent(target)) return false;
+  if (workerHub.hasActiveTaskForAgent(target)) return false;
+
+  const candidates: Array<{ project: ProjectRecord; stage: StageRecord; ts: number }> = [];
+  for (const proj of listProjects()) {
+    if (proj.state === 'completed' || proj.state === 'paused') continue;
+    const stages = listStages(proj.id);
+    // Do not start a queued stage if another stage in the same project is active or awaiting approval
+    if (stages.some((s) => s.state === 'running' || s.state === 'needs_approval')) continue;
+    for (const st of stages) {
+      if (st.owner.toLowerCase() !== target) continue;
+      if (st.state !== 'queued') continue;
+      candidates.push({
+        project: proj,
+        stage: st,
+        ts: st.updated_at ? new Date(st.updated_at).getTime() : 0,
+      });
+    }
+  }
+  if (candidates.length === 0) return false;
+  candidates.sort((a, b) => a.ts - b.ts);
+  const next = candidates[0];
+  logActivity(
+    'orchestrator',
+    'stage.dequeued',
+    `Starting queued stage "${next.stage.title}" on ${agentId}.`,
+    next.project.id,
+    { stageId: next.stage.id, agentId }
+  );
+  void runStage(next.project.id, next.stage.id);
+  return true;
+}
+
 export async function runStage(
   projectId: string,
   stageId: string,
@@ -1166,13 +1222,44 @@ export async function runStage(
     if (extraFeedback?.trim()) {
       queuedStageFeedback.set(stage.id, extraFeedback.trim());
     }
-    updateStage(stage.id, { state: 'ready' });
+    updateStage(stage.id, {
+      state: 'queued',
+      steps: [{ time: shortClock(), text: `In queue behind "${otherRunning.title}"` }],
+    });
     logActivity(
       'orchestrator',
       'stage.queued',
       `Queued ${stage.title.toLowerCase()} to start once ${otherRunning.title.toLowerCase()} finishes.`,
       project.id,
       { stageId: stage.id, waitingForStageId: otherRunning.id }
+    );
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    return getStage(stage.id)!;
+  }
+
+  // Never double-dispatch two heavy stages concurrently to the same agent Mac; show explicit "In queue" status
+  const busyOnAgent = findRunningStageOnAgent(agent.id, stage.id);
+  if (busyOnAgent) {
+    if (extraFeedback?.trim()) {
+      queuedStageFeedback.set(stage.id, extraFeedback.trim());
+    }
+    updateProject(project.id, { state: 'in_progress' });
+    updateStage(stage.id, {
+      state: 'queued',
+      steps: [
+        {
+          time: shortClock(),
+          text: `In queue on ${agent.name} behind "${busyOnAgent.stage.title}" (${busyOnAgent.project.title})`,
+        },
+      ],
+      live_log: `[hub] In queue on ${agent.name} (${agent.machine_name || agent.id}) — waiting for "${busyOnAgent.stage.title}" (${busyOnAgent.project.title}) to finish...\n`,
+    });
+    logActivity(
+      'orchestrator',
+      'stage.queued',
+      `Queued "${stage.title}" on ${agent.name} behind "${busyOnAgent.stage.title}" (${busyOnAgent.project.title}).`,
+      project.id,
+      { stageId: stage.id, agentId: agent.id, waitingForStageId: busyOnAgent.stage.id }
     );
     eventBus.publish({ type: 'project.updated', projectId: project.id });
     return getStage(stage.id)!;
@@ -1646,9 +1733,11 @@ function finishStageExecution(
     reviewEvidence?: string;
   }
 ): void {
+  const ownerId = getStage(stageId)?.owner || null;
   inFlightOrchestratorStages.add(stageId);
   void finishStageExecutionAsync(projectId, stageId, result).finally(() => {
     inFlightOrchestratorStages.delete(stageId);
+    if (ownerId) drainQueuedStagesForAgent(ownerId);
   });
 }
 
@@ -2081,8 +2170,8 @@ export function advanceProjectPipeline(projectId: string): void {
   if (!project) return;
   const stages = listStages(project.id);
 
-  // Never start another stage while one is already running or waiting on sign-off
-  if (stages.some((s) => s.state === 'running' || s.state === 'needs_approval')) {
+  // Never start another stage while one is already running, queued, or waiting on sign-off
+  if (stages.some((s) => s.state === 'running' || s.state === 'queued' || s.state === 'needs_approval')) {
     eventBus.publish({ type: 'project.updated', projectId: project.id });
     return;
   }
@@ -4378,17 +4467,21 @@ export function startStageWatchdog(intervalMs = 120_000): void {
       void reconcileOrphanedStages({ minStaleMs: 0, reason: 'hub startup' });
     }, 5_000);
   }
-  if (stageWatchdogTimer) return;
-  stageWatchdogTimer = setInterval(async () => {
-    if (stageWatchdogInFlight) return;
-    stageWatchdogInFlight = true;
-    try {
-      await reconcileOrphanedStages({ minStaleMs: 90_000, reason: 'stale running watchdog' });
-      checkSilentLiveStages(25 * 60 * 1000);
-    } catch (err) {
-      console.error('[watchdog] Sweep error:', (err as Error).message);
-    } finally {
-      stageWatchdogInFlight = false;
-    }
-  }, intervalMs);
+  if (!stageWatchdogTimer) {
+    stageWatchdogTimer = setInterval(async () => {
+      if (stageWatchdogInFlight) return;
+      stageWatchdogInFlight = true;
+      try {
+        await reconcileOrphanedStages({ minStaleMs: 90_000, reason: 'stale running watchdog' });
+        checkSilentLiveStages(25 * 60 * 1000);
+        for (const a of listAgents()) {
+          drainQueuedStagesForAgent(a.id);
+        }
+      } catch (err) {
+        console.error('[watchdog] Sweep error:', (err as Error).message);
+      } finally {
+        stageWatchdogInFlight = false;
+      }
+    }, intervalMs);
+  }
 }
