@@ -1458,6 +1458,25 @@ def resolve_bin(name, env):
     return name
 
 
+def has_bin(name, env):
+    resolved = resolve_bin(name, env)
+    try:
+        return resolved != name and os.path.isfile(resolved) and os.access(resolved, os.X_OK)
+    except Exception:
+        return False
+
+
+def detect_installed_providers(env):
+    out = []
+    if has_bin("claude", env):
+        out.append("anthropic")
+    if has_bin("codex", env):
+        out.append("openai")
+    if has_bin("agy", env) or has_bin("gemini", env):
+        out.append("gemini")
+    return out
+
+
 def normalize_claude_model(model):
     m = (model or "").lower()
     if not m or m == "default":
@@ -1467,6 +1486,8 @@ def normalize_claude_model(model):
     if "haiku" in m:
         return "haiku"
     if "sonnet" in m:
+        return "sonnet"
+    if m.startswith(("gemini", "gpt", "o1", "o3", "o4", "codex")):
         return "sonnet"
     return model
 
@@ -1699,8 +1720,20 @@ def _run_task_locked(ws, msg):
         "RELAY_ACCOUNT_NAME": str(ctx.get("accountName") or CONFIG.get("agentId") or ""),
     })
 
-    provider = str(CONFIG.get("provider") or "anthropic").lower()
-    model = str(msg.get("modelHint") or CONFIG.get("model") or "sonnet")
+    installed_providers = detect_installed_providers(env)
+    req_provider = str(msg.get("providerHint") or "").lower()
+    cfg_provider = str(CONFIG.get("provider") or "anthropic").lower()
+    provider = (
+        req_provider
+        if req_provider in ("anthropic", "openai", "gemini") and req_provider in installed_providers
+        else cfg_provider
+    )
+    provider_switched_fallback = bool(req_provider and req_provider != provider)
+    model = (
+        ("sonnet" if provider == "anthropic" else "default")
+        if provider_switched_fallback
+        else str(msg.get("modelHint") or CONFIG.get("model") or "sonnet")
+    )
     effort = str(ctx.get("effort") or CONFIG.get("effort") or "medium")
     tmp_codex_out = None
 
@@ -1713,7 +1746,7 @@ def _run_task_locked(ws, msg):
             args += ["-m", model]
         args += ["-c", f'model_reasoning_effort="{normalize_effort(effort)}"', "-"]
     elif provider == "gemini":
-        agy_path = shutil.which("agy", path=env.get("PATH"))
+        agy_path = resolve_bin("agy", env) if has_bin("agy", env) else None
         if agy_path:
             bin_path = agy_path
             args = [bin_path, "--dangerously-skip-permissions"]
@@ -1748,9 +1781,9 @@ def _run_task_locked(ws, msg):
             args += ["--add-dir", out_dir]
 
     agent_id = CONFIG.get("agentId", "agent")
-    print(f"[worker:{agent_id}] Running task {task_id} via {os.path.basename(bin_path)} in {cwd}", flush=True)
+    print(f"[worker:{agent_id}] Running task {task_id} via {os.path.basename(bin_path)} ({provider}/{model}) in {cwd}", flush=True)
     if msg.get("kind") == "stage":
-        ws.send_json({"type": "task.progress", "taskId": task_id, "chunk": "Started in workspace\\n"})
+        ws.send_json({"type": "task.progress", "taskId": task_id, "chunk": f"Started in workspace ({provider} · {model} · {effort})\\n"})
 
     try:
         proc = subprocess.Popen(
@@ -2205,6 +2238,7 @@ def main():
                 "sharedRepoDir": CONFIG.get("sharedRepoDir", ""),
                 "skillsDir": CONFIG.get("skillsDir", ""),
                 "runnerMode": "cli",
+                "installedProviders": detect_installed_providers(build_env()),
             })
 
             def heartbeat():
