@@ -1139,6 +1139,23 @@ const queuedStageFeedback = new Map<string, string>();
 
 const inFlightOrchestratorStages = new Set<string>();
 const alertedSilentTaskIds = new Set<string>();
+const deferredStageAsks = new Map<string, ParsedAgentAsk[]>();
+
+function customAnswerApprovesStage(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (t.includes('?')) return false;
+  if (
+    /\b(hace|preview|review\s+link|don'?t\s+see|where\s+is|is\s+there|need\s+a\s+link|fix|change|revise|redo|update|wait|hold|stop|before\s+we)\b/i.test(
+      t
+    )
+  ) {
+    return false;
+  }
+  return /\b(approve|approved|looks\s+good|lgtm|go\s+ahead|move\s+ahead|move\s+on|proceed|ship\s+it|continue|next\s+stage|sounds\s+good)\b/i.test(
+    t
+  );
+}
 
 function findRunningStageOnAgent(
   agentId: string,
@@ -1349,7 +1366,16 @@ export async function runStage(
       eventBus.publish({ type: 'stage.log', projectId: project.id, stageId: stage.id, chunk });
     },
     onAsk: (ask: ParsedAgentAsk) => {
-      createAgentAskItem(project.id, stage.id, agent, ask);
+      // Credential/login asks genuinely block the agent mid-run and should surface immediately.
+      // Normal decision/approval asks wait until stage completion so review + Hace preview links
+      // are already attached when the card first appears in Luke's inbox.
+      if (ask.kind === 'secret' || ask.kind === 'account') {
+        createAgentAskItem(project.id, stage.id, agent, ask);
+      } else {
+        const list = deferredStageAsks.get(stage.id) || [];
+        list.push(ask);
+        deferredStageAsks.set(stage.id, list);
+      }
     },
     onComplete: (result: {
       summary: string;
@@ -1361,9 +1387,12 @@ export async function runStage(
       finishStageExecution(project.id, stage.id, result);
     },
     onError: (errMsg: string) => {
+      deferredStageAsks.delete(stage.id);
       failStageExecution(project.id, stage.id, errMsg);
     },
   };
+
+  deferredStageAsks.delete(stage.id);
 
   const dispatched = workerHub.dispatch(
     {
@@ -1535,7 +1564,8 @@ function createAgentAskItem(
   projectId: string,
   stageId: string,
   agent: { id: string; name: string; machine_name: string | null },
-  ask: ParsedAgentAsk
+  ask: ParsedAgentAsk,
+  options?: { deferPublish?: boolean }
 ): NeedsYouItem {
   const isCredentialAsk = ask.kind === 'secret' || ask.kind === 'account';
   const itemKind: NeedsYouItem['kind'] =
@@ -1611,9 +1641,11 @@ function createAgentAskItem(
         }
       : {},
   });
-  eventBus.publish({ type: 'item.updated', itemId: item.id });
-  if (!isCredentialAsk) {
-    void rewriteAskCardToPlainEnglish(item.id);
+  if (!options?.deferPublish) {
+    eventBus.publish({ type: 'item.updated', itemId: item.id });
+    if (!isCredentialAsk) {
+      void rewriteAskCardToPlainEnglish(item.id);
+    }
   }
   return item;
 }
@@ -1817,16 +1849,9 @@ async function finishStageExecutionAsync(
   const rawExtracted = extractInlineAsks(result.rawOutput || result.summary || '');
   const summaryExtracted = extractInlineAsks(result.summary || '');
   const allInlineAsks = rawExtracted.asks.length > 0 ? rawExtracted.asks : summaryExtracted.asks;
-  if (allInlineAsks.length > 0) {
-    const ownerAgent = getAgent(stage.owner) || {
-      id: stage.owner,
-      name: agentDisplayName(stage.owner),
-      machine_name: null,
-    };
-    for (const ask of allInlineAsks) {
-      createAgentAskItem(project.id, stage.id, ownerAgent, ask);
-    }
-  }
+  const bufferedAsks = deferredStageAsks.get(stage.id) || [];
+  deferredStageAsks.delete(stage.id);
+  const pendingAsksToCreate: ParsedAgentAsk[] = [...bufferedAsks, ...allInlineAsks];
 
   const summary = summaryExtracted.cleaned || `Finished ${stage.title.toLowerCase()}.`;
   const steps = [
@@ -1865,6 +1890,62 @@ async function finishStageExecutionAsync(
   }
 
   const reviewedStage = getStage(stage.id) || stage;
+
+  // Upload any visual Hace preview BEFORE creating the Needs-you row so neither SSE nor polling
+  // can ever render a decision card before its "Open in Hace" link is attached.
+  const existingWaitingAsks = listWaitingItemsForStage(stage.id, [
+    'agent_ask',
+    'secret_ask',
+    'account_ask',
+  ]);
+  const willHaveAgentAsk =
+    existingWaitingAsks.length > 0
+      ? existingWaitingAsks[0].kind === 'agent_ask'
+      : pendingAsksToCreate.some((a) => a.kind !== 'secret' && a.kind !== 'account');
+
+  let openedHaceReview: HaceReviewRecord | null = null;
+  if (
+    willHaveAgentAsk &&
+    isHaceConfigured('real') &&
+    hasVisualHaceDeliverables(project, reviewedStage)
+  ) {
+    try {
+      openedHaceReview = await openHaceReviewForStage({
+        projectId: project.id,
+        stageId: reviewedStage.id,
+        mode: 'real',
+      });
+    } catch (err) {
+      logActivity(
+        'orchestrator',
+        'hace.error',
+        `Hace preview attach skipped for ${stage.title}: ${(err as Error).message}.`,
+        project.id,
+        { stageId: stage.id }
+      );
+    }
+  }
+
+  // Materialize deferred / inline asks AFTER review + Hace upload.
+  const newlyCreatedAsks: NeedsYouItem[] = [];
+  if (pendingAsksToCreate.length > 0) {
+    const ownerAgent = getAgent(stage.owner) || {
+      id: stage.owner,
+      name: agentDisplayName(stage.owner),
+      machine_name: null,
+    };
+    const seenIds = new Set<string>();
+    for (const ask of pendingAsksToCreate) {
+      const created = createAgentAskItem(project.id, stage.id, ownerAgent, ask, {
+        deferPublish: true,
+      });
+      if (!seenIds.has(created.id)) {
+        seenIds.add(created.id);
+        newlyCreatedAsks.push(created);
+      }
+    }
+  }
+
   const waitingAsks = listWaitingItemsForStage(stage.id, [
     'agent_ask',
     'secret_ask',
@@ -1875,44 +1956,33 @@ async function finishStageExecutionAsync(
     updateStage(stage.id, { state: 'needs_approval' });
     updateProject(project.id, { state: 'waiting_approval' });
 
-    // If the stage also produced visual/HTML deliverables for Hace (e.g. design concepts + pick-a-direction ask),
-    // open a Hace preview review and attach the link directly to the waiting Needs-you card.
     const primaryAsk = waitingAsks[0];
-    const isVisualAskStage =
-      primaryAsk.kind === 'agent_ask' &&
-      isHaceConfigured('real') &&
-      hasVisualHaceDeliverables(project, reviewedStage);
-    if (isVisualAskStage) {
-      try {
-        const review = await openHaceReviewForStage({
-          projectId: project.id,
-          stageId: reviewedStage.id,
-          mode: 'real',
-        });
-        updateHaceReview(review.id, { needs_you_item_id: primaryAsk.id });
-        attachHaceReviewToItem({
-          itemId: primaryAsk.id,
-          reviewId: review.id,
-          roundNumber: review.round_number,
-          links: review.links,
-        });
-        eventBus.publish({ type: 'item.updated', itemId: primaryAsk.id });
-        logActivity(
-          'orchestrator',
-          'hace.opened',
-          `Opened Hace preview Round ${review.round_number} alongside ${stage.title.toLowerCase()} decision card.`,
-          project.id,
-          { stageId: stage.id, reviewId: review.id, itemId: primaryAsk.id }
-        );
-      } catch (err) {
-        logActivity(
-          'orchestrator',
-          'hace.error',
-          `Hace preview attach skipped for ${stage.title}: ${(err as Error).message}.`,
-          project.id,
-          { stageId: stage.id }
-        );
+    if (openedHaceReview && primaryAsk.kind === 'agent_ask') {
+      updateHaceReview(openedHaceReview.id, { needs_you_item_id: primaryAsk.id });
+      attachHaceReviewToItem({
+        itemId: primaryAsk.id,
+        reviewId: openedHaceReview.id,
+        roundNumber: openedHaceReview.round_number,
+        links: openedHaceReview.links,
+      });
+      logActivity(
+        'orchestrator',
+        'hace.opened',
+        `Opened Hace preview Round ${openedHaceReview.round_number} alongside ${stage.title.toLowerCase()} decision card.`,
+        project.id,
+        { stageId: stage.id, reviewId: openedHaceReview.id, itemId: primaryAsk.id }
+      );
+    }
+
+    // Rewrite newly created decision asks cleanly while preserving any attached Hace link
+    for (const created of newlyCreatedAsks) {
+      if (created.kind === 'agent_ask') {
+        await rewriteAskCardToPlainEnglish(created.id);
       }
+      eventBus.publish({ type: 'item.updated', itemId: created.id });
+    }
+    if (!newlyCreatedAsks.some((c) => c.id === primaryAsk.id)) {
+      eventBus.publish({ type: 'item.updated', itemId: primaryAsk.id });
     }
 
     logActivity(
@@ -2384,12 +2454,18 @@ export async function handleNeedsYouAnswer(params: {
         : `Luke answered "${item.title}": ${chosenLabel}${trimmedAnswerText ? ` — ${trimmedAnswerText}` : ''}`;
       const stage = item.stage_id ? getStage(item.stage_id) : null;
 
+      const isCustomHoldOrQuestion =
+        isCustomOption && !customAnswerApprovesStage(trimmedAnswerText);
+
       const shouldRerunStage =
         Boolean(stage) &&
         (params.option_id === 'revise' ||
           params.option_id === 'redo' ||
           params.option_id === 'provide' ||
           params.option_id === 'retry' ||
+          params.option_id === 'fix' ||
+          params.option_id === 'rework' ||
+          isCustomHoldOrQuestion ||
           stage?.review_status === 'blocked');
 
       if (params.option_id === 'pause') {
