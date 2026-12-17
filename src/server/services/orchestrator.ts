@@ -2272,13 +2272,15 @@ export async function handleNeedsYouAnswer(params: {
       if (params.option_id === 'pause') {
         updateProject(project.id, { state: 'paused' });
       } else if (stage) {
-        void runStage(
-          project.id,
-          stage.id,
-          `Luke completed the on-machine ${
-            item.kind === 'account_ask' ? 'account sign-in' : 'credential setup'
-          } for "${item.title}". Retry and complete this stage.`
-        );
+        if (workerHub.cancelStageTasks(stage.id) > 0) {
+          updateStage(stage.id, { state: 'ready' });
+        }
+        const feedback = trimmedAnswerText
+          ? `Luke's reply to "${item.title}":\n${trimmedAnswerText}\n\nFollow Luke's direction above and continue this stage.`
+          : `Luke completed the on-machine ${
+              item.kind === 'account_ask' ? 'account sign-in' : 'credential setup'
+            } for "${item.title}". Retry and complete this stage.`;
+        void runStage(project.id, stage.id, feedback);
       } else {
         updateProject(project.id, { state: 'in_progress' });
         advanceProjectPipeline(project.id);
