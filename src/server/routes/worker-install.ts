@@ -1038,6 +1038,65 @@ function connect() {
         }
         if (!activeProcs.has(dispatchId)) releaseTaskSlot(dispatchId);
       });
+    } else if (msg.type === 'task.ping') {
+      const probeId = String(msg.probeId || '');
+      const tid = String(msg.taskId || '');
+      if (queuedDispatch.has(tid)) {
+        safeSend({ type: 'task.pong', probeId, taskId: tid, state: 'queued', alive: true, cpuPct: 0, childCommands: [] });
+        return;
+      }
+      const child = activeProcs.get(tid);
+      if (!child || !child.pid || child.exitCode !== null) {
+        safeSend({ type: 'task.pong', probeId, taskId: tid, state: 'missing', alive: false, cpuPct: 0, childCommands: [] });
+        return;
+      }
+      let cpuPct = 0;
+      const childCommands = [];
+      let alive = false;
+      try {
+        const psOut = execFileSync('ps', ['-axo', 'pid=,ppid=,%cpu=,comm='], { encoding: 'utf8', timeout: 3000 });
+        const rows = psOut
+          .split(/\\r?\\n/)
+          .map((l) => l.trim().match(/^(\\d+)\\s+(\\d+)\\s+([\\d.]+)\\s+(.+)$/))
+          .filter(Boolean)
+          .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), cpu: Number(m[3]) || 0, comm: path.basename(m[4].trim()) }));
+        const tree = new Set([child.pid]);
+        let grew = true;
+        while (grew) {
+          grew = false;
+          for (const r of rows) {
+            if (tree.has(r.ppid) && !tree.has(r.pid)) {
+              tree.add(r.pid);
+              grew = true;
+            }
+          }
+        }
+        const seenCmd = new Set();
+        for (const r of rows) {
+          if (!tree.has(r.pid)) continue;
+          alive = true;
+          cpuPct += r.cpu;
+          if (r.comm && !seenCmd.has(r.comm)) {
+            seenCmd.add(r.comm);
+            childCommands.push(r.comm);
+          }
+        }
+      } catch {
+        try {
+          process.kill(child.pid, 0);
+          alive = true;
+        } catch {}
+      }
+      safeSend({
+        type: 'task.pong',
+        probeId,
+        taskId: tid,
+        state: alive ? 'running' : 'missing',
+        pid: child.pid,
+        alive,
+        cpuPct: Math.round(cpuPct * 10) / 10,
+        childCommands: childCommands.slice(0, 10),
+      });
     } else if (msg.type === 'task.cancel') {
       queuedDispatch.delete(String(msg.taskId || ''));
       const child = activeProcs.get(String(msg.taskId || ''));
@@ -2460,6 +2519,55 @@ def main():
                     print(f"[worker:{agent_id}] Hub rejected registration: {msg.get('error')}", file=sys.stderr, flush=True)
                 elif mtype == "task.dispatch":
                     threading.Thread(target=run_task, args=(ws, msg), daemon=True).start()
+                elif mtype == "task.ping":
+                    probe_id = str(msg.get("probeId") or "")
+                    tid = str(msg.get("taskId") or "")
+                    with ACTIVE_LOCK:
+                        proc = ACTIVE_PROCS.get(tid)
+                    if not proc or proc.poll() is not None:
+                        ws.send_json({"type": "task.pong", "probeId": probe_id, "taskId": tid, "state": "missing", "alive": False, "cpuPct": 0.0, "childCommands": []})
+                    else:
+                        cpu_pct = 0.0
+                        child_cmds = []
+                        alive = False
+                        try:
+                            ps_out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,%cpu=,comm="], text=True, timeout=3)
+                            rows = []
+                            for raw_line in ps_out.splitlines():
+                                parts = raw_line.strip().split(None, 3)
+                                if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
+                                    try:
+                                        rows.append((int(parts[0]), int(parts[1]), float(parts[2]), os.path.basename(parts[3].strip())))
+                                    except Exception:
+                                        pass
+                            tree = {proc.pid}
+                            grew = True
+                            while grew:
+                                grew = False
+                                for rpid, rppid, _, _ in rows:
+                                    if rppid in tree and rpid not in tree:
+                                        tree.add(rpid)
+                                        grew = True
+                            seen_c = set()
+                            for rpid, _, rcpu, rcomm in rows:
+                                if rpid in tree:
+                                    alive = True
+                                    cpu_pct += rcpu
+                                    if rcomm and rcomm not in seen_c:
+                                        seen_c.add(rcomm)
+                                        child_cmds.append(rcomm)
+                        except Exception:
+                            alive = proc.poll() is None
+                        ws.send_json({
+                            "type": "task.pong",
+                            "probeId": probe_id,
+                            "taskId": tid,
+                            "state": "running" if alive else "missing",
+                            "pid": proc.pid,
+                            "alive": alive,
+                            "cpuPct": round(cpu_pct, 1),
+                            "childCommands": child_cmds[:10],
+                        })
                 elif mtype == "task.cancel":
                     tid = str(msg.get("taskId") or "")
                     with ACTIVE_LOCK:

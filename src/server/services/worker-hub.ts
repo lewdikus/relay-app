@@ -55,6 +55,15 @@ export interface TaskCallbacks {
   }) => void;
 }
 
+export interface TaskProbeResult {
+  taskId: string;
+  state: 'running' | 'queued' | 'missing';
+  pid?: number | null;
+  alive: boolean;
+  cpuPct?: number | null;
+  childCommands?: string[];
+}
+
 interface ActiveTask {
   taskId: string;
   agentId: string;
@@ -68,6 +77,7 @@ class WorkerHub {
   private sockets = new Map<string, WebSocket>();
   private aliveSockets = new WeakMap<WebSocket, boolean>();
   private activeTasks = new Map<string, ActiveTask>();
+  private pendingProbes = new Map<string, { resolve: (res: TaskProbeResult | null) => void; timer: NodeJS.Timeout }>();
   private simulatedAgents = new Set<string>();
   private agentConnectedListeners = new Set<(agentId: string) => void>();
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
@@ -98,6 +108,33 @@ class WorkerHub {
       }
     }
     return null;
+  }
+
+  touchTaskActivity(taskId: string): void {
+    const task = this.activeTasks.get(taskId);
+    if (task) {
+      task.lastActivityAt = Date.now();
+    }
+  }
+
+  probeTask(agentId: string, taskId: string, timeoutMs = 6_000): Promise<TaskProbeResult | null> {
+    const ws = this.sockets.get(agentId);
+    if (!ws || ws.readyState !== 1) return Promise.resolve(null);
+    const probeId = `prb_${crypto.randomBytes(6).toString('hex')}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingProbes.delete(probeId);
+        resolve(null);
+      }, timeoutMs);
+      this.pendingProbes.set(probeId, { resolve, timer });
+      try {
+        ws.send(JSON.stringify({ type: 'task.ping', probeId, taskId }));
+      } catch {
+        clearTimeout(timer);
+        this.pendingProbes.delete(probeId);
+        resolve(null);
+      }
+    });
   }
 
   cancelStageTasks(stageId: string): number {
@@ -331,6 +368,29 @@ class WorkerHub {
         updateAgent(boundAgentId, patch);
         if (patch.status) {
           eventBus.publish({ type: 'agent.updated', agentId: boundAgentId });
+        }
+        return;
+      }
+
+      if (type === 'task.pong') {
+        const probeId = String(msg.probeId || '');
+        const pending = this.pendingProbes.get(probeId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingProbes.delete(probeId);
+          const rawState = String(msg.state || 'missing');
+          const state: TaskProbeResult['state'] =
+            rawState === 'running' || rawState === 'queued' ? rawState : 'missing';
+          pending.resolve({
+            taskId: String(msg.taskId || ''),
+            state,
+            pid: typeof msg.pid === 'number' ? msg.pid : null,
+            alive: Boolean(msg.alive),
+            cpuPct: typeof msg.cpuPct === 'number' ? msg.cpuPct : null,
+            childCommands: Array.isArray(msg.childCommands)
+              ? msg.childCommands.map(String).filter(Boolean).slice(0, 10)
+              : [],
+          });
         }
         return;
       }

@@ -4392,7 +4392,42 @@ export async function reconcileOrphanedStages(params?: {
   return { recovered, failed, queuedForReconnect };
 }
 
-export function checkSilentLiveStages(silentThresholdMs = 25 * 60 * 1000): string[] {
+function hasRecentProjectFileActivity(folderPath: string | null | undefined, windowMs = 10 * 60_000): boolean {
+  if (!folderPath) return false;
+  const resolved = resolveSafeClientsPath(folderPath);
+  if (!resolved || !resolved.stat.isDirectory()) return false;
+  const cutoff = Date.now() - windowMs;
+  const skip = new Set(['node_modules', '.git', '.next', '.cache', 'target', '__pycache__']);
+  let visited = 0;
+
+  const walk = (dir: string, depth: number): boolean => {
+    if (depth > 3 || visited > 250) return false;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const ent of entries) {
+      if (visited > 250) return false;
+      if (ent.name.startsWith('.') || skip.has(ent.name)) continue;
+      visited++;
+      const abs = path.join(dir, ent.name);
+      try {
+        const st = fs.statSync(abs);
+        if (st.mtimeMs >= cutoff) return true;
+        if (ent.isDirectory() && walk(abs, depth + 1)) return true;
+      } catch {
+        // ignore unreadable entries
+      }
+    }
+    return false;
+  };
+
+  return walk(resolved.absPath, 0);
+}
+
+export async function checkSilentLiveStages(silentThresholdMs = 25 * 60 * 1000): Promise<string[]> {
   const alerted: string[] = [];
   const waitingStageIds = new Set(
     listNeedsYouItems({ state: 'waiting', limit: 200 })
@@ -4415,16 +4450,64 @@ export function checkSilentLiveStages(silentThresholdMs = 25 * 60 * 1000): strin
       const lastTouch = Math.max(active.lastActivityAt, updatedMs);
       if (now - lastTouch < silentThresholdMs) continue;
 
-      alertedSilentTaskIds.add(active.taskId);
-      const mins = Math.round((now - lastTouch) / 60_000);
+      // Probe the live worker on the Mac before ever bothering Luke
+      const probe = await workerHub.probeTask(stage.owner, active.taskId, 6_000);
       const owner = getAgent(stage.owner);
       const ownerName = owner?.name || stage.owner;
+
+      if (probe?.state === 'queued') {
+        // Task is cleanly waiting in the worker's local slot queue behind another active task
+        workerHub.touchTaskActivity(active.taskId);
+        continue;
+      }
+
+      if (probe?.state === 'missing') {
+        // Process died silently on the worker; clean up and let reconciliation recover or raise Retry
+        workerHub.cancelStageTasks(stage.id);
+        await reconcileOrphanedStages({
+          onlyAgentId: stage.owner,
+          minStaleMs: 0,
+          reason: 'worker reported task process missing',
+        });
+        continue;
+      }
+
+      const recentFiles = hasRecentProjectFileActivity(project.folder_path, 10 * 60_000);
+      const cpuPct = probe?.cpuPct ?? null;
+      const cmds = probe?.childCommands || [];
+      const activelyWorking =
+        Boolean(probe?.state === 'running' && probe.alive) &&
+        ((cpuPct !== null && cpuPct >= 1.5) || recentFiles);
+
+      if (activelyWorking) {
+        const detail = [
+          cmds.length ? cmds.slice(0, 4).join(', ') : null,
+          cpuPct !== null ? `${cpuPct.toFixed(1)}% CPU` : null,
+          recentFiles ? 'recent workspace file writes' : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        appendStageLog(
+          stage.id,
+          `\n[hub] Checked ${ownerName}: still actively working (${detail || 'process alive'}) — continuing.\n`
+        );
+        workerHub.touchTaskActivity(active.taskId);
+        continue;
+      }
+
+      alertedSilentTaskIds.add(active.taskId);
+      const mins = Math.round((now - lastTouch) / 60_000);
+      const diagDetail = probe
+        ? `Live check on ${owner?.machine_name || ownerName}: process ${
+            cmds.length ? cmds.slice(0, 3).join(', ') : 'unknown'
+          } at ${cpuPct !== null ? `${cpuPct.toFixed(1)}%` : '0%'} CPU with no recent workspace file writes.`
+        : `No response from ${owner?.machine_name || ownerName} when probed — it may be waiting on a stuck command or macOS prompt.`;
       const item = createNeedsYouItem({
         project_id: project.id,
         stage_id: stage.id,
         kind: 'stage_failed',
-        title: `${ownerName} has been silent for ${mins}m: ${stage.title}`,
-        body: `${ownerName} has not logged progress on "${stage.title}" for ${mins} minutes. It may be waiting on a stuck command or macOS prompt on ${owner?.machine_name || ownerName}.`,
+        title: `${ownerName} appears stuck (${mins}m quiet): ${stage.title}`,
+        body: `${ownerName} has not logged progress on "${stage.title}" for ${mins} minutes. ${diagDetail}`,
         risk: 'low',
         machine: owner?.machine_name || os.hostname(),
         options: [
@@ -4438,9 +4521,9 @@ export function checkSilentLiveStages(silentThresholdMs = 25 * 60 * 1000): strin
       logActivity(
         'orchestrator',
         'stage.silent_alert',
-        `${ownerName} has been silent for ${mins}m on "${stage.title}" — raised alert card.`,
+        `${ownerName} appears stuck (${mins}m quiet) on "${stage.title}" — raised alert card.`,
         project.id,
-        { stageId: stage.id, itemId: item.id }
+        { stageId: stage.id, itemId: item.id, probe }
       );
       eventBus.publish({ type: 'item.updated', itemId: item.id });
       alerted.push(stage.id);
@@ -4473,7 +4556,7 @@ export function startStageWatchdog(intervalMs = 120_000): void {
       stageWatchdogInFlight = true;
       try {
         await reconcileOrphanedStages({ minStaleMs: 90_000, reason: 'stale running watchdog' });
-        checkSilentLiveStages(25 * 60 * 1000);
+        await checkSilentLiveStages(25 * 60 * 1000);
         for (const a of listAgents()) {
           drainQueuedStagesForAgent(a.id);
         }
