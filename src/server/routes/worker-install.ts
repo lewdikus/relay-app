@@ -562,7 +562,9 @@ function runTask(msg) {
   let args = [];
   let tmpCodexOut = '';
   let passPromptOnStdin = true;
+  let agyResolvedModel = '';
   const useClaudeStreamJson = provider !== 'openai' && provider !== 'gemini';
+  const useCodexJson = provider === 'openai';
 
   const clientsDir = expandHome(msg.sharedRepoDir || config.sharedRepoDir || '');
   const skillsDir = expandHome(msg.skillsDir || config.skillsDir || '');
@@ -572,6 +574,7 @@ function runTask(msg) {
     tmpCodexOut = path.join(os.tmpdir(), \`relay-worker-codex-\${Date.now()}.txt\`);
     args = [
       'exec',
+      '--json',
       '--sandbox',
       'danger-full-access',
       '--skip-git-repo-check',
@@ -601,6 +604,7 @@ function runTask(msg) {
         agyModel = /-(low|medium|high|xhigh)$/i.test(model)
           ? model.replace(/-(low|medium|high|xhigh)$/i, '-' + eff)
           : model;
+        agyResolvedModel = agyModel;
         args.push('--model', agyModel);
       }
       if (!agyModel || !/-(low|medium|high|xhigh)$/i.test(agyModel)) {
@@ -660,10 +664,13 @@ function runTask(msg) {
   let stderr = '';
   let ndjsonBuf = '';
   let claudeResultText = '';
+  let claudeResultLine = '';
   let claudeAssistantChunks = [];
   let claudeUsage = null;
   let claudeModelName = model;
   let claudeCostUsd = null;
+  const codexUsageLines = [];
+  let codexNdjsonBuf = '';
   let subagentCount = 0;
   const artifacts = [];
   const explicitFiles = [];
@@ -692,6 +699,33 @@ function runTask(msg) {
 
   child.stdout.on('data', (buf) => {
     const chunk = buf.toString();
+    if (useCodexJson) {
+      codexNdjsonBuf += chunk;
+      const lines = codexNdjsonBuf.split(/\\r?\\n/);
+      codexNdjsonBuf = lines.pop() || '';
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('{')) {
+          try {
+            const ev = JSON.parse(line);
+            if (ev.type === 'turn.completed' && ev.usage) {
+              codexUsageLines.push(line);
+            } else if (ev.type === 'item.completed' && ev.item && typeof ev.item.text === 'string' && ev.item.text.trim()) {
+              stdout += ev.item.text + '\\n';
+              scanTextLines(ev.item.text);
+              if (msg.kind === 'stage') {
+                safeSend({ type: 'task.progress', taskId, chunk: ev.item.text + '\\n' });
+              }
+            }
+            continue;
+          } catch {}
+        }
+        stdout += line + '\\n';
+        scanTextLines(line);
+      }
+      return;
+    }
     if (!useClaudeStreamJson) {
       stdout += chunk;
       scanTextLines(chunk);
@@ -730,6 +764,7 @@ function runTask(msg) {
             }
           }
         } else if (ev.type === 'result') {
+          claudeResultLine = line;
           if (typeof ev.result === 'string' && ev.result.trim()) {
             claudeResultText = ev.result;
           }
@@ -768,10 +803,17 @@ function runTask(msg) {
   child.on('close', async (code) => {
     activeProcs.delete(taskId);
     releaseTaskSlot(taskId);
+    if (useCodexJson && codexNdjsonBuf.trim().startsWith('{')) {
+      try {
+        const ev = JSON.parse(codexNdjsonBuf.trim());
+        if (ev.type === 'turn.completed' && ev.usage) codexUsageLines.push(codexNdjsonBuf.trim());
+      } catch {}
+    }
     if (useClaudeStreamJson && ndjsonBuf.trim().startsWith('{')) {
       try {
         const ev = JSON.parse(ndjsonBuf.trim());
         if (ev.type === 'result') {
+          claudeResultLine = ndjsonBuf.trim();
           if (typeof ev.result === 'string' && ev.result.trim()) claudeResultText = ev.result;
           if (ev.usage && typeof ev.usage === 'object') claudeUsage = ev.usage;
           if (typeof ev.total_cost_usd === 'number') claudeCostUsd = ev.total_cost_usd;
@@ -782,6 +824,37 @@ function runTask(msg) {
         }
       } catch {}
     }
+
+    // Best-effort: report measured task usage to Bridge (Yueh Helper) so Usage tab & /v0/usage populate across all studio Macs
+    try {
+      const cliBin = helperCliBin(env);
+      const runSeconds = Math.max(1, Math.round((Date.now() - startedAtMs) / 1000));
+      if (cliBin && config.agentId) {
+        let uArgs = null;
+        let uStdin = null;
+        if (useClaudeStreamJson && claudeResultLine) {
+          uArgs = ['usage', 'record', '--task', taskId, '--agent', String(config.agentId), '--runtime', 'claude-code', '--seconds', String(runSeconds)];
+          uStdin = claudeResultLine + '\\n';
+        } else if (useCodexJson && codexUsageLines.length > 0) {
+          uArgs = ['usage', 'record', '--task', taskId, '--agent', String(config.agentId), '--runtime', 'codex', '--seconds', String(runSeconds)];
+          if (model && model !== 'default' && model !== 'codex-default') uArgs.push('--model', model);
+          uStdin = codexUsageLines.join('\\n') + '\\n';
+        } else if (provider === 'gemini') {
+          uArgs = ['usage', 'record', '--task', taskId, '--agent', String(config.agentId), '--runtime', 'agy', '--seconds', String(runSeconds)];
+          const m = agyResolvedModel || model;
+          if (m && m !== 'default') uArgs.push('--model', m);
+        }
+        if (uArgs) {
+          const uChild = spawn(cliBin, uArgs, { env, stdio: ['pipe', 'ignore', 'ignore'] });
+          uChild.on('error', () => {});
+          if (uStdin !== null) {
+            try { uChild.stdin.end(uStdin); } catch {}
+          } else {
+            try { uChild.stdin.end(); } catch {}
+          }
+        }
+      }
+    } catch {}
 
     let finalOut = useClaudeStreamJson
       ? (claudeResultText || claudeAssistantChunks.join('\\n\\n') || stdout).trim()
@@ -1736,12 +1809,18 @@ def _run_task_locked(ws, msg):
     )
     effort = str(ctx.get("effort") or CONFIG.get("effort") or "medium")
     tmp_codex_out = None
+    pass_prompt_on_stdin = True
+    agy_resolved_model = ""
+    use_claude_stream_json = provider not in ("openai", "gemini")
+    use_codex_json = provider == "openai"
+    clients_dir = expand_home(msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or "")
+    skills_dir = expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or "")
 
     if provider == "openai":
         bin_path = resolve_bin("codex", env)
         fd, tmp_codex_out = tempfile.mkstemp(prefix="relay-worker-codex-", suffix=".txt")
         os.close(fd)
-        args = [bin_path, "exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
+        args = [bin_path, "exec", "--json", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
         if model and model not in ("default", "codex-default"):
             args += ["-m", model]
         args += ["-c", f'model_reasoning_effort="{normalize_effort(effort)}"', "-"]
@@ -1754,10 +1833,18 @@ def _run_task_locked(ws, msg):
             agy_model = ""
             if model and model != "default" and not model.startswith("gemini-2.5-") and "claude" not in model and "gpt" not in model:
                 agy_model = re.sub(r"-(low|medium|high|xhigh)$", f"-{eff}", model, flags=re.I) if re.search(r"-(low|medium|high|xhigh)$", model, re.I) else model
+                agy_resolved_model = agy_model
                 args += ["--model", agy_model]
             if not agy_model or not re.search(r"-(low|medium|high|xhigh)$", agy_model, re.I):
                 args += ["--effort", eff]
+            if clients_dir and os.path.isdir(clients_dir):
+                args += ["--add-dir", clients_dir]
+            if skills_dir and os.path.isdir(skills_dir):
+                args += ["--add-dir", skills_dir]
+            if os.path.isdir(out_dir):
+                args += ["--add-dir", out_dir]
             args += ["--print", prompt]
+            pass_prompt_on_stdin = False
         else:
             bin_path = resolve_bin("gemini", env)
             args = [bin_path, "--yolo"]
@@ -1766,13 +1853,11 @@ def _run_task_locked(ws, msg):
             args += ["-p", ""]
     else:
         bin_path = resolve_bin("claude", env)
-        args = [bin_path, "--print", "--no-session-persistence", "--permission-mode", "bypassPermissions"]
+        args = [bin_path, "--print", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--permission-mode", "bypassPermissions"]
         m_arg = normalize_claude_model(model)
         if m_arg:
             args += ["--model", m_arg]
         args += ["--effort", normalize_effort(effort)]
-        clients_dir = expand_home(msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or "")
-        skills_dir = expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or "")
         if clients_dir and os.path.isdir(clients_dir):
             args += ["--add-dir", clients_dir]
         if skills_dir and os.path.isdir(skills_dir):
@@ -1805,39 +1890,106 @@ def _run_task_locked(ws, msg):
         ACTIVE_PROCS[task_id] = proc
 
     try:
-        proc.stdin.write(prompt)
+        if pass_prompt_on_stdin:
+            proc.stdin.write(prompt)
         proc.stdin.close()
     except Exception:
         pass
 
     output_lines = []
+    claude_assistant_chunks = []
+    claude_result_text = ""
+    claude_result_line = ""
+    claude_usage = None
+    claude_model_name = model
+    claude_cost_usd = None
+    codex_usage_lines = []
+    subagent_count = 0
     artifacts = []
     explicit_files = []
+
+    def scan_text_lines(text_chunk):
+        for raw_l in str(text_chunk or "").splitlines():
+            s = raw_l.strip().strip("\`").strip()
+            if s.startswith("RELAY_ARTIFACTS_JSON:"):
+                try:
+                    parsed = json.loads(s[len("RELAY_ARTIFACTS_JSON:"):].strip())
+                    if isinstance(parsed, list):
+                        artifacts.extend(parsed)
+                except Exception:
+                    pass
+            elif s.startswith("RELAY_FILES_JSON:"):
+                try:
+                    parsed = json.loads(s[len("RELAY_FILES_JSON:"):].strip())
+                    if isinstance(parsed, list):
+                        explicit_files.extend([str(x) for x in parsed])
+                except Exception:
+                    pass
+            elif s.startswith("RELAY_ASK_JSON:"):
+                try:
+                    ask = json.loads(s[len("RELAY_ASK_JSON:"):].strip())
+                    if isinstance(ask, dict):
+                        ask.update({"type": "task.ask", "taskId": task_id})
+                        ws.send_json(ask)
+                except Exception:
+                    pass
+
     for line in proc.stdout:
+        stripped = line.strip()
+        if use_claude_stream_json and stripped.startswith("{"):
+            try:
+                ev = json.loads(stripped)
+                etype = ev.get("type")
+                if etype == "assistant" and isinstance(ev.get("message"), dict):
+                    content = ev["message"].get("content")
+                    if isinstance(content, list):
+                        for block in content:
+                            if not isinstance(block, dict):
+                                continue
+                            if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                                claude_assistant_chunks.append(block["text"])
+                                scan_text_lines(block["text"])
+                                if msg.get("kind") == "stage":
+                                    try:
+                                        ws.send_json({"type": "task.progress", "taskId": task_id, "chunk": block["text"] + "\\n"})
+                                    except Exception:
+                                        pass
+                            elif block.get("type") == "tool_use" and block.get("name") in ("Agent", "Task"):
+                                subagent_count += 1
+                elif etype == "result":
+                    claude_result_line = stripped
+                    if isinstance(ev.get("result"), str) and ev["result"].strip():
+                        claude_result_text = ev["result"]
+                    if isinstance(ev.get("usage"), dict):
+                        claude_usage = ev["usage"]
+                    if isinstance(ev.get("total_cost_usd"), (int, float)):
+                        claude_cost_usd = float(ev["total_cost_usd"])
+                    if isinstance(ev.get("modelUsage"), dict) and ev["modelUsage"]:
+                        claude_model_name = next(iter(ev["modelUsage"].keys()))
+                continue
+            except Exception:
+                pass
+        elif use_codex_json and stripped.startswith("{"):
+            try:
+                ev = json.loads(stripped)
+                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+                    codex_usage_lines.append(stripped)
+                elif ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
+                    txt = ev["item"].get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        output_lines.append(txt + "\\n")
+                        scan_text_lines(txt)
+                        if msg.get("kind") == "stage":
+                            try:
+                                ws.send_json({"type": "task.progress", "taskId": task_id, "chunk": txt + "\\n"})
+                            except Exception:
+                                pass
+                continue
+            except Exception:
+                pass
+
         output_lines.append(line)
-        stripped = line.strip().strip("\`").strip()
-        if stripped.startswith("RELAY_ARTIFACTS_JSON:"):
-            try:
-                parsed = json.loads(stripped[len("RELAY_ARTIFACTS_JSON:"):].strip())
-                if isinstance(parsed, list):
-                    artifacts.extend(parsed)
-            except Exception:
-                pass
-        elif stripped.startswith("RELAY_FILES_JSON:"):
-            try:
-                parsed = json.loads(stripped[len("RELAY_FILES_JSON:"):].strip())
-                if isinstance(parsed, list):
-                    explicit_files.extend([str(x) for x in parsed])
-            except Exception:
-                pass
-        elif stripped.startswith("RELAY_ASK_JSON:"):
-            try:
-                ask = json.loads(stripped[len("RELAY_ASK_JSON:"):].strip())
-                if isinstance(ask, dict):
-                    ask.update({"type": "task.ask", "taskId": task_id})
-                    ws.send_json(ask)
-            except Exception:
-                pass
+        scan_text_lines(line)
         if msg.get("kind") == "stage":
             try:
                 ws.send_json({"type": "task.progress", "taskId": task_id, "chunk": line})
@@ -1848,7 +2000,35 @@ def _run_task_locked(ws, msg):
     with ACTIVE_LOCK:
         ACTIVE_PROCS.pop(task_id, None)
 
-    final_out = "".join(output_lines).strip()
+    # Best-effort: report measured task usage to Bridge (Yueh Helper)
+    try:
+        cli_path = helper_cli_bin(env)
+        run_seconds = max(1, int(round(time.time() - started_at)))
+        if cli_path and agent_id:
+            u_args = None
+            u_stdin = None
+            if use_claude_stream_json and claude_result_line:
+                u_args = [cli_path, "usage", "record", "--task", task_id, "--agent", str(agent_id), "--runtime", "claude-code", "--seconds", str(run_seconds)]
+                u_stdin = claude_result_line + "\\n"
+            elif use_codex_json and codex_usage_lines:
+                u_args = [cli_path, "usage", "record", "--task", task_id, "--agent", str(agent_id), "--runtime", "codex", "--seconds", str(run_seconds)]
+                if model and model not in ("default", "codex-default"):
+                    u_args += ["--model", model]
+                u_stdin = "\\n".join(codex_usage_lines) + "\\n"
+            elif provider == "gemini":
+                u_args = [cli_path, "usage", "record", "--task", task_id, "--agent", str(agent_id), "--runtime", "agy", "--seconds", str(run_seconds)]
+                m_val = agy_resolved_model or model
+                if m_val and m_val != "default":
+                    u_args += ["--model", m_val]
+            if u_args:
+                subprocess.run(u_args, input=u_stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, text=True, timeout=10)
+    except Exception:
+        pass
+
+    if use_claude_stream_json:
+        final_out = (claude_result_text or "\\n\\n".join(claude_assistant_chunks) or "".join(output_lines)).strip()
+    else:
+        final_out = "".join(output_lines).strip()
     if tmp_codex_out and os.path.exists(tmp_codex_out):
         try:
             with open(tmp_codex_out, "r", encoding="utf-8") as cf:
@@ -1858,6 +2038,19 @@ def _run_task_locked(ws, msg):
             os.unlink(tmp_codex_out)
         except Exception:
             pass
+
+    usage_record = {
+        "provider": provider,
+        "model": claude_model_name if use_claude_stream_json else model,
+        "effort": effort,
+        "duration_ms": int((time.time() - started_at) * 1000),
+        "input_tokens": claude_usage.get("input_tokens") if isinstance(claude_usage, dict) else None,
+        "output_tokens": claude_usage.get("output_tokens") if isinstance(claude_usage, dict) else None,
+        "cache_read_tokens": claude_usage.get("cache_read_input_tokens") if isinstance(claude_usage, dict) else None,
+        "cache_write_tokens": claude_usage.get("cache_creation_input_tokens") if isinstance(claude_usage, dict) else None,
+        "cost_usd": round(claude_cost_usd, 4) if isinstance(claude_cost_usd, (int, float)) else None,
+        "subagent_count": subagent_count,
+    }
 
     if code == 0:
         for l in final_out.splitlines():
@@ -1918,6 +2111,7 @@ def _run_task_locked(ws, msg):
             "artifacts": artifacts,
             "files": uploaded_files,
             "rawOutput": final_out,
+            "usage": usage_record,
         })
     else:
         shutil.rmtree(out_dir, ignore_errors=True)
