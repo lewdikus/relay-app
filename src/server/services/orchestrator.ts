@@ -4175,7 +4175,20 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
     return { review: record, changed: true, project: null };
   }
 
-  if (record.status === 'completed' && record.decision === 'approved') {
+  const hasComments = Array.isArray(record.comments) && record.comments.length > 0;
+  const summaryText = String(record.summary || '').trim();
+  const summaryRequestsRevision =
+    Boolean(summaryText) &&
+    /\b(not\s+(?:ready|sexy|polished|good\s+enough)|isn'?t\s+(?:ready|sexy|polished|good\s+enough)|needs?\s+(?:changes|work|fixing|re-?render)|re-?render|redo|fix\s+(?:these|this|the))\b/i.test(
+      summaryText
+    );
+  const treatAsRevision =
+    record.status === 'completed' &&
+    (record.decision === 'changes_requested' ||
+      record.decision === 'approved_with_changes' ||
+      (record.decision === 'approved' && (hasComments || summaryRequestsRevision)));
+
+  if (record.status === 'completed' && record.decision === 'approved' && !treatAsRevision) {
     updateStage(stage.id, { state: 'completed', completed_at: stage.completed_at || nowIso() });
     updateProject(project.id, { state: 'in_progress' });
     const who = record.reviewer_email || 'Reviewer';
@@ -4188,24 +4201,44 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
       { stageId: stage.id, reviewId: record.id }
     );
     eventBus.publish({ type: 'project.updated', projectId: project.id });
+
+    if (summaryText) {
+      await syncPendingPlanFromFeedback(project.id, summaryText, stage.title);
+      const nextPending = listStages(project.id).find(
+        (s) => s.state === 'pending' || s.state === 'ready'
+      );
+      if (nextPending) {
+        queuedStageFeedback.set(
+          nextPending.id,
+          `Reviewer note from ${who} when approving "${stage.title}" in Hace (Round ${record.round_number}):\n${summaryText}\n\nMake sure this stage incorporates the reviewer note above.`
+        );
+      }
+    }
+
     advanceProjectPipeline(project.id);
     return { review: record, changed: true, project: getProjectWithStages(project.id) };
   }
 
-  if (record.status === 'completed' && record.decision === 'changes_requested') {
+  if (treatAsRevision) {
     const feedback = formatHaceChangesFeedback(record);
     const who = record.reviewer_email || 'Reviewer';
+    const wasApprovedWithFeedback = record.decision !== 'changes_requested';
     createStageDecisionInfoItem(project.id, stage, 'sent_back', 'hace');
     logActivity(
       'orchestrator',
       'hace.changes_requested',
-      `Hace Round ${record.round_number} requested changes on ${stage.title.toLowerCase()} (${who}, ${record.comments.length} comment${record.comments.length === 1 ? '' : 's'}).`,
+      wasApprovedWithFeedback
+        ? `Hace Round ${record.round_number} approved with changes on ${stage.title.toLowerCase()} (${who}, ${record.comments.length} comment${record.comments.length === 1 ? '' : 's'}) — sending back to ${capitalize(stage.owner)} to apply.`
+        : `Hace Round ${record.round_number} requested changes on ${stage.title.toLowerCase()} (${who}, ${record.comments.length} comment${record.comments.length === 1 ? '' : 's'}).`,
       project.id,
       { stageId: stage.id, reviewId: record.id }
     );
 
     if (record.round_number < MAX_HACE_AUTO_ROUNDS) {
       updateStage(stage.id, { requires_approval: true });
+      await syncPendingPlanFromFeedback(project.id, feedback, stage.title, {
+        includeStageId: stage.id,
+      });
       void runStage(project.id, stage.id, feedback);
     } else {
       updateStage(stage.id, { state: 'needs_approval' });

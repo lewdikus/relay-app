@@ -45,7 +45,7 @@ interface HaceCredStore {
 export interface HaceSignedPayload {
   review_id: string;
   status: 'completed' | 'expired' | 'canceled';
-  decision?: 'approved' | 'changes_requested';
+  decision?: 'approved' | 'approved_with_changes' | 'changes_requested';
   decided_at?: string;
   reviewer?: string;
   identity?: string;

@@ -388,7 +388,7 @@ export interface HaceReviewRecord {
   round_number: number;
   previous_review_id: string | null;
   status: 'uploading' | 'open' | 'completed' | 'expired' | 'canceled';
-  decision: 'approved' | 'changes_requested' | null;
+  decision: 'approved' | 'approved_with_changes' | 'changes_requested' | null;
   reviewer_email: string | null;
   identity: string | null;
   summary: string | null;
