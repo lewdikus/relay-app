@@ -4108,7 +4108,7 @@ export async function sendStageToHace(params: {
       { id: 'pause', label: 'Pause project', style: 'destructive' },
     ],
     answer_mode: 'phone',
-    expires_at: hoursFromNowIso(24),
+    expires_at: review.expires_at || hoursFromNowIso(24 * 14),
     stages: stagesToYuehSummary(listStages(project.id)),
     meta: {
       hace_review_id: review.id,
