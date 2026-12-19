@@ -1212,10 +1212,20 @@ function customAnswerApprovesStage(text: string): boolean {
 
 const MIN_CONCURRENT_RAM_MB = 8192;
 
+function normalizeLockName(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+}
+
 export function inferStageResourceLocks(stage: Pick<StageRecord, 'title' | 'description' | 'deliverables' | 'resource_locks'>): string[] {
   const locks = new Set<string>(
     (Array.isArray(stage.resource_locks) ? stage.resource_locks : [])
-      .map((x) => String(x || '').trim().toLowerCase())
+      .map((x) => normalizeLockName(String(x || '')))
       .filter(Boolean)
   );
   const text = `${stage.title || ''}\n${stage.description || ''}\n${(stage.deliverables || []).join('\n')}`;

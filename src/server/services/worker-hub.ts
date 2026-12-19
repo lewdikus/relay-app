@@ -452,7 +452,17 @@ class WorkerHub {
             maxConcurrentStages:
               typeof msg.maxConcurrentStages === 'number' ? msg.maxConcurrentStages : 1,
             heldLocks: Array.isArray(msg.heldLocks)
-              ? msg.heldLocks.map((x) => String(x)).filter(Boolean)
+              ? msg.heldLocks
+                  .map((x) =>
+                    String(x || '')
+                      .trim()
+                      .toLowerCase()
+                      .replace(/[\s-]+/g, '_')
+                      .replace(/[^a-z0-9_]/g, '')
+                      .replace(/^_+|_+$/g, '')
+                      .slice(0, 40)
+                  )
+                  .filter(Boolean)
               : [],
             updatedAt: Date.now(),
           });

@@ -477,7 +477,7 @@ function getAvailableRamMb() {
 }
 
 function sanitizeLockName(name) {
-  return String(name || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40);
+  return String(name || '').trim().toLowerCase().replace(/[\\s-]+/g, '_').replace(/[^a-z0-9_]/g, '').replace(/^_+|_+$/g, '').slice(0, 40);
 }
 
 function releaseResourceLocks(taskId) {
@@ -2451,7 +2451,7 @@ def release_resource_locks(task_id):
 
 
 def acquire_resource_locks(task_id, raw_locks):
-    names = sorted({re.sub(r"[^a-z0-9_-]", "", str(x or "").lower())[:40] for x in raw_locks if x})
+    names = sorted({re.sub(r"[^a-z0-9_]", "", re.sub(r"[\\s-]+", "_", str(x or "").strip().lower())).strip("_")[:40] for x in raw_locks if x})
     names = [n for n in names if n]
     if not names:
         return
