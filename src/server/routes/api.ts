@@ -68,6 +68,7 @@ import {
   copyProject,
   createProjectFromTemplate,
   dismissMetaProposal,
+  drainQueuedStagesForAgent,
   handleNeedsYouAnswer,
   intakeProject,
   moveStageAgent,
@@ -671,6 +672,14 @@ apiRouter.patch('/agents/:id', (req, res) => {
     patch.status = existing.status === 'busy' ? 'busy' : 'online';
   }
   const updated = updateAgent(existing.id, patch);
+  if (
+    updated &&
+    typeof patch.max_concurrent_stages === 'number' &&
+    updated.max_concurrent_stages !== existing.max_concurrent_stages
+  ) {
+    workerHub.pushAgentConfig(existing.id, updated.max_concurrent_stages ?? 1);
+    drainQueuedStagesForAgent(existing.id);
+  }
   eventBus.publish({ type: 'agent.updated', agentId: existing.id });
   res.json({ agent: updated });
 });

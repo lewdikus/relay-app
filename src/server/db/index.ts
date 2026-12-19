@@ -448,7 +448,11 @@ function runColumnMigrations(): void {
   ensureColumn('stages', 'reviews', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn('stages', 'steps', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn('agents', 'installed_providers', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('agents', 'max_concurrent_stages', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('stages', 'provider_hint', 'TEXT');
+  ensureColumn('stages', 'resource_locks', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('stages', 'paid_api', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('stages', 'export_check', 'TEXT');
   ensureColumn('stages', 'usage', 'TEXT');
   ensureColumn('chat_turns', 'conversation_id', 'TEXT');
   ensureColumn('uploaded_files', 'sha256', "TEXT NOT NULL DEFAULT ''");
@@ -907,6 +911,7 @@ function mapAgent(row: Record<string, unknown>): AgentRecord {
     effort: String(row.effort || 'medium') as AgentRecord['effort'],
     system_prompt: String(row.system_prompt || ''),
     machine_name: String(row.machine_name || ''),
+    max_concurrent_stages: Math.max(1, Number(row.max_concurrent_stages ?? 1) || 1),
     status: String(row.status || 'offline') as AgentRecord['status'],
     active_task_id: row.active_task_id ? String(row.active_task_id) : null,
     last_seen_at: row.last_seen_at ? String(row.last_seen_at) : null,
@@ -1069,7 +1074,7 @@ export function updateAgent(id: string, patch: Partial<AgentRecord>): AgentRecor
       cli_command = ?, working_dir = ?, shared_repo_dir = ?, skills_dir = ?,
       memory_dir = ?, handoffs_dir = ?, account_name = ?,
       provider = ?, installed_providers = ?, model = ?, effort = ?, system_prompt = ?, machine_name = ?,
-      status = ?, active_task_id = ?, last_seen_at = ?, updated_at = ?
+      max_concurrent_stages = ?, status = ?, active_task_id = ?, last_seen_at = ?, updated_at = ?
     WHERE id = ?
   `).run(
     merged.name,
@@ -1093,6 +1098,7 @@ export function updateAgent(id: string, patch: Partial<AgentRecord>): AgentRecor
     merged.effort || 'medium',
     merged.system_prompt,
     merged.machine_name,
+    Math.max(1, Math.min(4, Number(merged.max_concurrent_stages ?? 1) || 1)),
     merged.status,
     merged.active_task_id,
     merged.last_seen_at,
@@ -1170,6 +1176,23 @@ function mapStage(row: Record<string, unknown>): StageRecord {
         ? row.provider_hint
         : null,
     model_hint: row.model_hint ? String(row.model_hint) : null,
+    resource_locks: (() => {
+      try {
+        const parsed = JSON.parse(String(row.resource_locks || '[]'));
+        return Array.isArray(parsed) ? parsed.map((x) => String(x)).filter(Boolean) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    paid_api: Boolean(row.paid_api),
+    export_check: (() => {
+      if (!row.export_check) return null;
+      try {
+        return JSON.parse(String(row.export_check));
+      } catch {
+        return null;
+      }
+    })(),
     usage: (() => {
       if (!row.usage) return null;
       try {
@@ -1394,6 +1417,8 @@ export function replaceProjectStages(
     review_status?: StageRecord['review_status'];
     provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
     model_hint?: string | null;
+    resource_locks?: string[];
+    paid_api?: boolean;
   }>
 ): StageRecord[] {
   db.prepare('DELETE FROM stages WHERE project_id = ?').run(projectId);
@@ -1403,9 +1428,9 @@ export function replaceProjectStages(
       id, project_id, position, title, description, owner, state, deliverables,
       requires_approval, risk_tier, role, effort, write_scope, attempt_count,
       max_attempts, author_provider, review_status, review_summary, reviewer_provider,
-      provider_hint, model_hint, output_summary, artifacts, live_log,
+      provider_hint, model_hint, resource_locks, paid_api, output_summary, artifacts, live_log,
       error_message, started_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, NULL, NULL, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
   `);
   stages.forEach((s, idx) => {
     const tier = s.risk_tier ?? 1;
@@ -1429,6 +1454,8 @@ export function replaceProjectStages(
       s.review_status || defaultReview,
       s.provider_hint || null,
       s.model_hint || null,
+      JSON.stringify(s.resource_locks || []),
+      s.paid_api ? 1 : 0,
       now,
       now
     );
@@ -1450,6 +1477,8 @@ export function addStage(
     write_scope?: string;
     provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
     model_hint?: string | null;
+    resource_locks?: string[];
+    paid_api?: boolean;
   }
 ): StageRecord {
   const existing = listStages(projectId);
@@ -1464,9 +1493,9 @@ export function addStage(
       id, project_id, position, title, description, owner, state, deliverables,
       requires_approval, risk_tier, role, effort, write_scope, attempt_count,
       max_attempts, author_provider, review_status, review_summary, reviewer_provider,
-      provider_hint, model_hint, output_summary, artifacts, live_log,
+      provider_hint, model_hint, resource_locks, paid_api, output_summary, artifacts, live_log,
       error_message, started_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, ?, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
   `).run(
     id,
     projectId,
@@ -1483,6 +1512,8 @@ export function addStage(
     reviewStatus,
     input.provider_hint || null,
     input.model_hint || null,
+    JSON.stringify(input.resource_locks || []),
+    input.paid_api ? 1 : 0,
     now,
     now
   );
@@ -1500,7 +1531,7 @@ export function updateStage(stageId: string, patch: Partial<StageRecord>): Stage
       effort = ?, write_scope = ?, attempt_count = ?, max_attempts = ?,
       author_provider = ?, review_status = ?, review_summary = ?, reviewer_provider = ?,
       reviews = ?, steps = ?,
-      provider_hint = ?, model_hint = ?, usage = ?, output_summary = ?, artifacts = ?, live_log = ?,
+      provider_hint = ?, model_hint = ?, resource_locks = ?, paid_api = ?, export_check = ?, usage = ?, output_summary = ?, artifacts = ?, live_log = ?,
       error_message = ?, started_at = ?, completed_at = ?, updated_at = ?
     WHERE id = ?
   `).run(
@@ -1525,6 +1556,9 @@ export function updateStage(stageId: string, patch: Partial<StageRecord>): Stage
     JSON.stringify(merged.steps || []),
     merged.provider_hint ?? null,
     merged.model_hint,
+    JSON.stringify(merged.resource_locks || []),
+    merged.paid_api ? 1 : 0,
+    merged.export_check ? JSON.stringify(merged.export_check) : null,
     merged.usage ? JSON.stringify(merged.usage) : null,
     merged.output_summary,
     JSON.stringify(merged.artifacts),

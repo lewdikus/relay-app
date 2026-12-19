@@ -32,6 +32,7 @@ export interface AgentRecord {
   effort: EffortLevel;
   system_prompt: string;
   machine_name: string;
+  max_concurrent_stages?: number;
   status: AgentStatus;
   active_task_id: string | null;
   last_seen_at: string | null;
@@ -174,6 +175,23 @@ export interface StageUsageMetrics {
   subagent_count?: number;
 }
 
+export interface StageExportCheck {
+  ok: boolean;
+  verified_at: string;
+  file_name: string;
+  rel_path: string;
+  sha256: string;
+  size_bytes: number;
+  duration_sec: number | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  has_audio: boolean;
+  issues: string[];
+}
+
 export interface StageRecord {
   id: string;
   project_id: string;
@@ -198,6 +216,9 @@ export interface StageRecord {
   steps: StageStep[];
   provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
   model_hint: string | null;
+  resource_locks?: string[];
+  paid_api?: boolean;
+  export_check?: StageExportCheck | null;
   usage?: StageUsageMetrics | null;
   output_summary: string | null;
   artifacts: StageArtifact[];

@@ -836,6 +836,19 @@ export async function openHaceReviewForStage(params: {
   if (stage.output_summary) {
     specParts.push('', 'Agent summary:', stage.output_summary);
   }
+  if (stage.export_check) {
+    const ec = stage.export_check;
+    const dims = ec.width && ec.height ? `${ec.width}x${ec.height}` : 'unknown';
+    const fps = ec.fps ? `${ec.fps}fps` : 'unknown';
+    const dur = ec.duration_sec !== null ? `${ec.duration_sec}s` : 'unknown';
+    specParts.push(
+      '',
+      'Verified video export:',
+      `- File: ${ec.file_name} (${dims} @ ${fps}, ${dur}, video=${ec.video_codec || 'unknown'}, audio=${ec.has_audio ? ec.audio_codec || 'present' : 'none'})`,
+      `- Export SHA-256: ${ec.sha256}`,
+      `- Technical check: ${ec.ok ? 'PASS' : `ISSUES: ${ec.issues.join('; ')}`}`
+    );
+  }
   const spec = cleanMultiLine(specParts.join('\n'), 180_000);
 
   const title = cleanOneLine(

@@ -91,6 +91,7 @@ import {
   mirrorRelayRulesToSkillsRepo,
   writeProjectCloseoutToRecord,
 } from './github-sync.js';
+import { formatExportCheckSummary, verifyStageVideoExports } from './export-qa.js';
 import {
   ensureDownloadedIfNeeded,
   extractStageArtifactsFromSummary,
@@ -1209,11 +1210,38 @@ function customAnswerApprovesStage(text: string): boolean {
   );
 }
 
-function findRunningStageOnAgent(
+const MIN_CONCURRENT_RAM_MB = 8192;
+
+export function inferStageResourceLocks(stage: Pick<StageRecord, 'title' | 'description' | 'deliverables' | 'resource_locks'>): string[] {
+  const locks = new Set<string>(
+    (Array.isArray(stage.resource_locks) ? stage.resource_locks : [])
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const text = `${stage.title || ''}\n${stage.description || ''}\n${(stage.deliverables || []).join('\n')}`;
+  if (/\b(davinci\s*resolve|resolve\s+studio|fairlight|resolve\s+edit|edit,\s*color,\s*mix|in\s+resolve)\b/i.test(text)) {
+    locks.add('davinci_resolve');
+  }
+  if (/\b(desktop[\s_-]*control|gui\s+automation|screen\s+recording|osascript|click\s+through\s+app)\b/i.test(text)) {
+    locks.add('desktop_control');
+  }
+  return Array.from(locks).sort();
+}
+
+export function isPaidGenerationStage(stage: Pick<StageRecord, 'title' | 'description' | 'deliverables' | 'paid_api'>): boolean {
+  if (stage.paid_api) return true;
+  const text = `${stage.title || ''}\n${stage.description || ''}\n${(stage.deliverables || []).join('\n')}`;
+  return /\b(elevenlabs|kling(?:\s*\d+(?:\.\d+)?)?|runway\s+gen|veo\s*\d|sora|midjourney|artlist\s+(?:ai|video|footage|generat)|generate\s+(?:voiceover|vo|live[- ]action\s+footage|ai\s+footage|video\s+clips)|produce\s+voiceover)\b/i.test(
+    text
+  );
+}
+
+function findRunningStagesOnAgent(
   agentId: string,
   excludeStageId?: string
-): { project: ProjectRecord; stage: StageRecord } | null {
+): Array<{ project: ProjectRecord; stage: StageRecord; locks: string[] }> {
   const target = agentId.toLowerCase();
+  const active: Array<{ project: ProjectRecord; stage: StageRecord; locks: string[] }> = [];
   for (const proj of listProjects()) {
     if (proj.state === 'completed' || proj.state === 'paused') continue;
     for (const st of listStages(proj.id)) {
@@ -1223,17 +1251,72 @@ function findRunningStageOnAgent(
         st.state === 'running' &&
         (workerHub.hasActiveTaskForStage(st.id) || inFlightOrchestratorStages.has(st.id))
       ) {
-        return { project: proj, stage: st };
+        active.push({ project: proj, stage: st, locks: inferStageResourceLocks(st) });
       }
     }
   }
+  return active;
+}
+
+function findStageDispatchBlocker(
+  agent: AgentRecord,
+  stage: StageRecord,
+  runningOnAgent: Array<{ project: ProjectRecord; stage: StageRecord; locks: string[] }>
+): { reason: string; waitingForStageId?: string } | null {
+  const maxSlots = Math.max(1, Number(agent.max_concurrent_stages ?? 1) || 1);
+  if (runningOnAgent.length >= maxSlots) {
+    const holder = runningOnAgent[0];
+    return {
+      reason: `In queue on ${agent.name} (${runningOnAgent.length}/${maxSlots} slots active) behind "${holder.stage.title}" (${holder.project.title})`,
+      waitingForStageId: holder.stage.id,
+    };
+  }
+
+  const neededLocks = inferStageResourceLocks(stage);
+  if (neededLocks.length > 0) {
+    for (const active of runningOnAgent) {
+      const conflict = neededLocks.find((l) => active.locks.includes(l));
+      if (conflict) {
+        return {
+          reason: `In queue on ${agent.name} waiting for ${conflict} lock held by "${active.stage.title}" (${active.project.title})`,
+          waitingForStageId: active.stage.id,
+        };
+      }
+    }
+    const workerLocks = workerHub.getActiveLocksForAgent(agent.id);
+    const workerConflict = neededLocks.find((l) => workerLocks.includes(l));
+    if (workerConflict) {
+      return {
+        reason: `In queue on ${agent.name} waiting for local ${workerConflict} lock to release`,
+      };
+    }
+  }
+
+  if (runningOnAgent.length >= 1) {
+    const telemetry = workerHub.getAgentTelemetry(agent.id);
+    if (
+      telemetry &&
+      telemetry.availableRamMb !== null &&
+      telemetry.availableRamMb < MIN_CONCURRENT_RAM_MB
+    ) {
+      return {
+        reason: `In queue on ${agent.name} waiting for available RAM (${telemetry.availableRamMb} MB free, need ${MIN_CONCURRENT_RAM_MB} MB for a 2nd concurrent job)`,
+        waitingForStageId: runningOnAgent[0]?.stage.id,
+      };
+    }
+  }
+
   return null;
 }
 
 export function drainQueuedStagesForAgent(agentId: string): boolean {
   const target = agentId.toLowerCase();
-  if (findRunningStageOnAgent(target)) return false;
-  if (workerHub.hasActiveTaskForAgent(target)) return false;
+  const agent = getAgent(target);
+  if (!agent) return false;
+  const maxSlots = Math.max(1, Number(agent.max_concurrent_stages ?? 1) || 1);
+  const runningOnAgent = findRunningStagesOnAgent(target);
+  if (runningOnAgent.length >= maxSlots) return false;
+  if (workerHub.getActiveStageCountForAgent(target) >= maxSlots) return false;
 
   const candidates: Array<{ project: ProjectRecord; stage: StageRecord; ts: number }> = [];
   for (const proj of listProjects()) {
@@ -1256,16 +1339,33 @@ export function drainQueuedStagesForAgent(agentId: string): boolean {
   candidates.sort(
     (a, b) => (b.project.priority ?? 0) - (a.project.priority ?? 0) || a.ts - b.ts
   );
-  const next = candidates[0];
-  logActivity(
-    'orchestrator',
-    'stage.dequeued',
-    `Starting queued stage "${next.stage.title}" on ${agentId}.`,
-    next.project.id,
-    { stageId: next.stage.id, agentId }
-  );
-  void runStage(next.project.id, next.stage.id);
-  return true;
+
+  let startedAny = false;
+  const virtualRunning = [...runningOnAgent];
+  const startedProjects = new Set<string>();
+
+  for (const next of candidates) {
+    if (virtualRunning.length >= maxSlots) break;
+    if (startedProjects.has(next.project.id)) continue;
+    if (findStageDispatchBlocker(agent, next.stage, virtualRunning)) continue;
+
+    startedProjects.add(next.project.id);
+    virtualRunning.push({
+      project: next.project,
+      stage: next.stage,
+      locks: inferStageResourceLocks(next.stage),
+    });
+    startedAny = true;
+    logActivity(
+      'orchestrator',
+      'stage.dequeued',
+      `Starting queued stage "${next.stage.title}" on ${agentId}.`,
+      next.project.id,
+      { stageId: next.stage.id, agentId }
+    );
+    void runStage(next.project.id, next.stage.id);
+  }
+  return startedAny;
 }
 
 export async function runStage(
@@ -1309,29 +1409,29 @@ export async function runStage(
     return getStage(stage.id)!;
   }
 
-  // Never double-dispatch two heavy stages concurrently to the same agent Mac; show explicit "In queue" status
-  const busyOnAgent = findRunningStageOnAgent(agent.id, stage.id);
-  if (busyOnAgent) {
+  // Enforce per-Mac concurrency limit, exclusive app locks (Resolve, desktop control), and RAM floor
+  const runningOnAgent = findRunningStagesOnAgent(agent.id, stage.id);
+  const blocker = findStageDispatchBlocker(agent, stage, runningOnAgent);
+  if (blocker) {
     if (extraFeedback?.trim()) {
       queuedStageFeedback.set(stage.id, extraFeedback.trim());
     }
     updateProject(project.id, { state: 'in_progress' });
     updateStage(stage.id, {
       state: 'queued',
-      steps: [
-        {
-          time: shortClock(),
-          text: `In queue on ${agent.name} behind "${busyOnAgent.stage.title}" (${busyOnAgent.project.title})`,
-        },
-      ],
-      live_log: `[hub] In queue on ${agent.name} (${agent.machine_name || agent.id}) — waiting for "${busyOnAgent.stage.title}" (${busyOnAgent.project.title}) to finish...\n`,
+      steps: [{ time: shortClock(), text: blocker.reason }],
+      live_log: `[hub] ${blocker.reason}...\n`,
     });
     logActivity(
       'orchestrator',
       'stage.queued',
-      `Queued "${stage.title}" on ${agent.name} behind "${busyOnAgent.stage.title}" (${busyOnAgent.project.title}).`,
+      `Queued "${stage.title}" on ${agent.name}: ${blocker.reason}.`,
       project.id,
-      { stageId: stage.id, agentId: agent.id, waitingForStageId: busyOnAgent.stage.id }
+      {
+        stageId: stage.id,
+        agentId: agent.id,
+        ...(blocker.waitingForStageId ? { waitingForStageId: blocker.waitingForStageId } : {}),
+      }
     );
     eventBus.publish({ type: 'project.updated', projectId: project.id });
     return getStage(stage.id)!;
@@ -1449,6 +1549,7 @@ export async function runStage(
 
   deferredStageAsks.delete(stage.id);
 
+  const stageResourceLocks = inferStageResourceLocks(freshStage);
   const dispatched = workerHub.dispatch(
     {
       taskId,
@@ -1459,6 +1560,7 @@ export async function runStage(
       prompt,
       providerHint: effectiveProvider,
       modelHint: effectiveModel,
+      resourceLocks: stageResourceLocks,
       context: {
         projectId: project.id,
         projectTitle: project.title,
@@ -2071,9 +2173,11 @@ async function finishStageExecutionAsync(
   const latestProject = getProject(project.id);
   const autoFixRounds = Math.max(0, Math.min(5, settings.auto_fix_review_rounds ?? 2));
   const maxAutoAttempts = Math.min(reviewedStage.max_attempts || 3, 1 + autoFixRounds);
+  const paidStage = isPaidGenerationStage(reviewedStage);
   if (
     reviewNeedsChanges &&
     !missingSecondProvider &&
+    !paidStage &&
     latestProject?.state !== 'paused' &&
     reviewedStage.attempt_count < maxAutoAttempts
   ) {
@@ -2240,21 +2344,45 @@ function failStageExecution(projectId: string, stageId: string, errMsg: string):
   });
   updateProject(project.id, { state: 'failed' });
 
+  const paidStage = isPaidGenerationStage(stage);
+  const existingPaidFiles = paidStage
+    ? resolveStageDeliverables(project, stage)
+        .filter((d) => d.kind !== 'folder')
+        .map((d) => {
+          const resolved = resolveSafeClientsPath(d.relPath);
+          return resolved && !resolved.stat.isDirectory() && resolved.stat.size > 0
+            ? `Clients/${d.relPath} (${Math.round(resolved.stat.size / 1024)} KB)`
+            : null;
+        })
+        .filter((x): x is string => Boolean(x))
+        .slice(0, 8)
+    : [];
+
+  const paidGuardNote = paidStage
+    ? `\n\nPaid external API safety: Relay did not auto-retry this stage so you are not double-billed for voiceover, music, or video generation.${
+        existingPaidFiles.length > 0
+          ? `\nFiles already saved on disk:\n${existingPaidFiles.map((f) => `- ${f}`).join('\n')}`
+          : ''
+      }`
+    : '';
+
   const budgetReached = stage.attempt_count >= stage.max_attempts;
-  const escalationHint = budgetReached
-    ? `Attempt budget reached (${stage.attempt_count}/${stage.max_attempts}). Stopping for your decision.`
-    : stage.attempt_count >= 2
-      ? `Attempt ${stage.attempt_count}/${stage.max_attempts} failed. Per multi-model-teams policy, consider handing off to an alternate provider with the raw error evidence.`
-      : `Attempt ${stage.attempt_count}/${stage.max_attempts} failed. Retry with adjusted approach or inspect the worker log.`;
+  const escalationHint = paidStage
+    ? `Attempt ${stage.attempt_count}/${stage.max_attempts} stopped on a paid-generation stage. Review existing files before retrying.`
+    : budgetReached
+      ? `Attempt budget reached (${stage.attempt_count}/${stage.max_attempts}). Stopping for your decision.`
+      : stage.attempt_count >= 2
+        ? `Attempt ${stage.attempt_count}/${stage.max_attempts} failed. Per multi-model-teams policy, consider handing off to an alternate provider with the raw error evidence.`
+        : `Attempt ${stage.attempt_count}/${stage.max_attempts} failed. Retry with adjusted approach or inspect the worker log.`;
 
   const options = [
-    ...(stage.attempt_count >= 2
+    ...(stage.attempt_count >= 2 && !paidStage
       ? [{ id: 'handoff_provider', label: 'Try another model', style: 'primary' as const }]
       : []),
     {
       id: 'retry',
-      label: budgetReached ? 'Retry stage' : 'Retry stage',
-      style: stage.attempt_count >= 2 ? ('default' as const) : ('primary' as const),
+      label: paidStage ? 'Retry (reuse existing files)' : 'Retry stage',
+      style: stage.attempt_count >= 2 && !paidStage ? ('default' as const) : ('primary' as const),
     },
     { id: 'skip', label: 'Skip and continue', style: 'default' as const },
     { id: 'pause', label: 'Pause project', style: 'destructive' as const },
@@ -2265,8 +2393,8 @@ function failStageExecution(projectId: string, stageId: string, errMsg: string):
     stage_id: stage.id,
     kind: 'stage_failed',
     title: `Stage blocked: ${stage.title} (${project.title})`,
-    body: `${agentDisplayName(stage.owner)} could not finish "${stage.title}".\n\n${escalationHint}\n\nReason: ${errMsg}`,
-    risk: stage.risk_tier === 2 ? 'high' : 'medium',
+    body: `${agentDisplayName(stage.owner)} could not finish "${stage.title}".\n\n${escalationHint}\n\nReason: ${errMsg}${paidGuardNote}`,
+    risk: stage.risk_tier === 2 || paidStage ? 'high' : 'medium',
     machine: getAgent(stage.owner)?.machine_name || os.hostname(),
     options,
     answer_mode: 'phone',
@@ -2288,6 +2416,7 @@ function failStageExecution(projectId: string, stageId: string, errMsg: string):
     { project: getProjectWithStages(project.id), stage: getStage(stage.id), error: errMsg },
     project.callback_url
   );
+  drainQueuedStagesForAgent(stage.owner);
 }
 
 export function advanceProjectPipeline(projectId: string): void {
@@ -2877,6 +3006,15 @@ function buildStageHandoffPrompt(
     `- Principles over rigidity: When writing or applying a reusable skill, use clear pass/fail exit criteria and note exceptions — never hardcode project-specific names, temporary paths, or padded review round counts from a single run.`
   );
 
+  if (isPaidGenerationStage(stage)) {
+    parts.push(
+      ``,
+      `### Paid External API Safety (Required)`,
+      `- Before calling any paid external API (ElevenLabs, Kling, Artlist, Runway, etc.), check whether the target output file already exists and is non-empty on disk.`,
+      `- Reuse existing valid generated files instead of regenerating them, unless Luke explicitly asked to replace a specific clip or voiceover take.`
+    );
+  }
+
   if (project.team_overrides) {
     parts.push(``, `## Team Overrides`, project.team_overrides);
   }
@@ -3166,15 +3304,30 @@ export async function runIndependentReview(
   const stage = getStage(stageId);
   if (!project || !stage) throw new Error('Project or stage not found');
 
-  // Zero-token mechanical pre-check gate (catches empty summaries and missing/0-byte declared files before spending LLM tokens)
+  // Zero-token mechanical pre-check gate (catches empty summaries, missing/0-byte declared files,
+  // and corrupt/invalid video exports via ffprobe + SHA-256 before spending LLM tokens)
   const preCheck = runMechanicalPreChecks(project, stage);
-  if (!preCheck.ok) {
+  const preIssues: string[] = preCheck.ok ? [] : [...preCheck.issues];
+  let exportCheck = null as Awaited<ReturnType<typeof verifyStageVideoExports>>;
+  try {
+    exportCheck = await verifyStageVideoExports(project, stage);
+    if (exportCheck) {
+      updateStage(stage.id, { export_check: exportCheck });
+      if (!exportCheck.ok) {
+        preIssues.push(...exportCheck.issues);
+      }
+    }
+  } catch {
+    // non-fatal; proceed with available checks
+  }
+
+  if (preIssues.length > 0) {
     const existingReviews = stage.reviews || [];
     const nextNum = existingReviews.length + 1;
-    const summaryText = `Mechanical pre-check failed before LLM review:\n${preCheck.issues
+    const summaryText = `Mechanical pre-check failed before LLM review:\n${preIssues
       .map((x) => `- ${x}`)
       .join('\n')}\n\nVERDICT: CHANGES_REQUESTED`;
-    const oneLine = preCheck.issues[0] || 'Mechanical pre-check failed.';
+    const oneLine = preIssues[0] || 'Mechanical pre-check failed.';
     updateStage(stage.id, {
       review_status: 'blocked',
       reviewer_provider: 'relay-check',
@@ -3216,7 +3369,10 @@ export async function runIndependentReview(
     ? `\n\nSKILL GENERALIZATION AUDIT (REQUIRED — this stage writes or updates a reusable skill): Scrutinize the skill strictly for over-fitting to this single project run. You MUST flag VERDICT: CHANGES_REQUESTED if the skill contains ANY of: (1) run-specific accidents or padded iteration counts baked into the process (e.g. "run 8 review rounds" instead of concise pass/fail exit criteria), (2) hardcoded client/project names, one-off filenames, specific music tracks, exact frame counts, or temporary folder quirks that won't generalize, (3) rigid "always/never" absolutes without context or "when to skip / exception" guidance, or (4) bloated run-transcript storytelling instead of a crisp, reusable high-level playbook.`
     : '';
 
-  const evidenceBlock = buildDeliverableEvidenceForReview(project, stage, workerReviewEvidence);
+  const baseEvidence = buildDeliverableEvidenceForReview(project, stage, workerReviewEvidence);
+  const evidenceBlock = exportCheck
+    ? `${baseEvidence}\n\n### Automated Video Export Verification (ffprobe + SHA-256)\n- ${formatExportCheckSummary(exportCheck)}\n- Full SHA-256: ${exportCheck.sha256}`.trim()
+    : baseEvidence;
 
   const alt = pickIndependentReviewerProvider(stage.author_provider);
   const reviewEffort: StageRecord['effort'] = stage.risk_tier === 2 ? 'high' : 'medium';

@@ -20,6 +20,7 @@ export interface WorkerDispatchPayload {
   context: Record<string, unknown>;
   providerHint?: 'anthropic' | 'gemini' | 'openai' | null;
   modelHint?: string | null;
+  resourceLocks?: string[];
 }
 
 export interface WorkerUploadedFile {
@@ -64,10 +65,20 @@ export interface TaskProbeResult {
   childCommands?: string[];
 }
 
+export interface WorkerTelemetry {
+  availableRamMb: number | null;
+  activeStages: number;
+  maxConcurrentStages: number;
+  heldLocks: string[];
+  updatedAt: number;
+}
+
 interface ActiveTask {
   taskId: string;
+  kind: 'stage' | 'chat';
   agentId: string;
   stageId?: string | null;
+  resourceLocks: string[];
   lastActivityAt: number;
   callbacks: TaskCallbacks;
   cancelLocal?: () => void;
@@ -77,6 +88,7 @@ class WorkerHub {
   private sockets = new Map<string, WebSocket>();
   private aliveSockets = new WeakMap<WebSocket, boolean>();
   private activeTasks = new Map<string, ActiveTask>();
+  private agentTelemetry = new Map<string, WorkerTelemetry>();
   private pendingProbes = new Map<string, { resolve: (res: TaskProbeResult | null) => void; timer: NodeJS.Timeout }>();
   private simulatedAgents = new Set<string>();
   private agentConnectedListeners = new Set<(agentId: string) => void>();
@@ -94,11 +106,73 @@ class WorkerHub {
     return false;
   }
 
+  private syncAgentBusyState(agentId: string): void {
+    let remainingTaskId: string | null = null;
+    for (const task of this.activeTasks.values()) {
+      if (task.agentId === agentId) {
+        remainingTaskId = task.taskId;
+        if (task.kind === 'stage') break;
+      }
+    }
+    const connected = this.isConnected(agentId) || this.isSimulated(agentId);
+    updateAgent(agentId, {
+      status: remainingTaskId ? 'busy' : connected ? 'online' : 'offline',
+      active_task_id: remainingTaskId,
+      last_seen_at: nowIso(),
+    });
+  }
+
   hasActiveTaskForAgent(agentId: string): boolean {
     for (const task of this.activeTasks.values()) {
       if (task.agentId === agentId) return true;
     }
     return false;
+  }
+
+  getActiveStageCountForAgent(agentId: string): number {
+    const target = agentId.toLowerCase();
+    let count = 0;
+    for (const task of this.activeTasks.values()) {
+      if (task.agentId.toLowerCase() === target && task.kind === 'stage') count++;
+    }
+    return count;
+  }
+
+  getActiveLocksForAgent(agentId: string): string[] {
+    const target = agentId.toLowerCase();
+    const locks = new Set<string>();
+    for (const task of this.activeTasks.values()) {
+      if (task.agentId.toLowerCase() === target && task.kind === 'stage') {
+        for (const lock of task.resourceLocks || []) locks.add(lock);
+      }
+    }
+    const telemetry = this.agentTelemetry.get(target);
+    if (telemetry && Date.now() - telemetry.updatedAt < 45_000) {
+      for (const lock of telemetry.heldLocks || []) locks.add(lock);
+    }
+    return Array.from(locks);
+  }
+
+  getAgentTelemetry(agentId: string): WorkerTelemetry | null {
+    const t = this.agentTelemetry.get(agentId.toLowerCase()) || null;
+    if (!t || Date.now() - t.updatedAt > 60_000) return null;
+    return t;
+  }
+
+  pushAgentConfig(agentId: string, maxConcurrentStages: number): void {
+    const ws = this.sockets.get(agentId.toLowerCase());
+    if (ws && ws.readyState === 1) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'config.update',
+            maxConcurrentStages: Math.max(1, Math.min(4, Number(maxConcurrentStages) || 1)),
+          })
+        );
+      } catch {
+        // ignore send failure
+      }
+    }
   }
 
   getActiveTaskForStage(stageId: string): { taskId: string; agentId: string; lastActivityAt: number } | null {
@@ -344,7 +418,13 @@ class WorkerHub {
         }
 
         const updated = updateAgent(agentId, patch);
-        ws.send(JSON.stringify({ type: 'registered', agent: updated }));
+        ws.send(
+          JSON.stringify({
+            type: 'registered',
+            agent: updated,
+            maxConcurrentStages: Math.max(1, Number(updated?.max_concurrent_stages ?? 1) || 1),
+          })
+        );
         eventBus.publish({ type: 'agent.updated', agentId });
         for (const listener of this.agentConnectedListeners) {
           try {
@@ -361,6 +441,22 @@ class WorkerHub {
         const hasActive = Array.from(this.activeTasks.values()).some(
           (t) => t.agentId === boundAgentId
         );
+        if (
+          typeof msg.availableRamMb === 'number' ||
+          Array.isArray(msg.heldLocks) ||
+          typeof msg.activeStages === 'number'
+        ) {
+          this.agentTelemetry.set(boundAgentId.toLowerCase(), {
+            availableRamMb: typeof msg.availableRamMb === 'number' ? msg.availableRamMb : null,
+            activeStages: typeof msg.activeStages === 'number' ? msg.activeStages : 0,
+            maxConcurrentStages:
+              typeof msg.maxConcurrentStages === 'number' ? msg.maxConcurrentStages : 1,
+            heldLocks: Array.isArray(msg.heldLocks)
+              ? msg.heldLocks.map((x) => String(x)).filter(Boolean)
+              : [],
+            updatedAt: Date.now(),
+          });
+        }
         const patch: Partial<AgentRecord> = { last_seen_at: nowIso() };
         if (cur && cur.status === 'offline') {
           patch.status = hasActive ? 'busy' : 'online';
@@ -434,11 +530,7 @@ class WorkerHub {
         const task = this.activeTasks.get(taskId);
         if (task) {
           this.activeTasks.delete(taskId);
-          updateAgent(task.agentId, {
-            status: 'online',
-            active_task_id: null,
-            last_seen_at: nowIso(),
-          });
+          this.syncAgentBusyState(task.agentId);
           eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
           task.callbacks.onComplete({
             summary: String(msg.summary || ''),
@@ -463,11 +555,7 @@ class WorkerHub {
         const task = this.activeTasks.get(taskId);
         if (task) {
           this.activeTasks.delete(taskId);
-          updateAgent(task.agentId, {
-            status: 'online',
-            active_task_id: null,
-            last_seen_at: nowIso(),
-          });
+          this.syncAgentBusyState(task.agentId);
           eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
           task.callbacks.onError(String(msg.error || 'Worker task failed'));
         }
@@ -506,8 +594,10 @@ class WorkerHub {
     if (ws && ws.readyState === 1) {
       this.activeTasks.set(payload.taskId, {
         taskId: payload.taskId,
+        kind: payload.kind,
         agentId: payload.agentId,
         stageId: payload.stageId || null,
+        resourceLocks: Array.isArray(payload.resourceLocks) ? payload.resourceLocks : [],
         lastActivityAt: Date.now(),
         callbacks,
       });
@@ -529,6 +619,7 @@ class WorkerHub {
           context: payload.context,
           providerHint: payload.providerHint || null,
           modelHint: payload.modelHint || agent.model,
+          resourceLocks: Array.isArray(payload.resourceLocks) ? payload.resourceLocks : [],
           workingDir: agent.working_dir,
           sharedRepoDir: agent.shared_repo_dir,
           skillsDir: agent.skills_dir,
@@ -576,10 +667,12 @@ class WorkerHub {
       }
     }
 
-    updateAgent(task.agentId, {
-      status: this.isConnected(task.agentId) || this.isSimulated(task.agentId) ? 'online' : 'offline',
-      active_task_id: null,
-    });
+    if (!this.hasActiveTaskForAgent(task.agentId)) {
+      updateAgent(task.agentId, {
+        status: this.isConnected(task.agentId) || this.isSimulated(task.agentId) ? 'online' : 'offline',
+        active_task_id: null,
+      });
+    }
     eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
     return true;
   }
@@ -591,8 +684,10 @@ class WorkerHub {
 
     this.activeTasks.set(payload.taskId, {
       taskId: payload.taskId,
+      kind: payload.kind,
       agentId: payload.agentId,
       stageId: payload.stageId || null,
+      resourceLocks: Array.isArray(payload.resourceLocks) ? payload.resourceLocks : [],
       lastActivityAt: Date.now(),
       callbacks,
       cancelLocal: () => {
@@ -656,11 +751,7 @@ class WorkerHub {
     const finishTimer = setTimeout(() => {
       if (cancelled) return;
       this.activeTasks.delete(payload.taskId);
-      updateAgent(payload.agentId, {
-        status: 'online',
-        active_task_id: null,
-        last_seen_at: nowIso(),
-      });
+      this.syncAgentBusyState(payload.agentId);
       eventBus.publish({ type: 'agent.updated', agentId: payload.agentId });
 
       if (payload.kind === 'chat') {

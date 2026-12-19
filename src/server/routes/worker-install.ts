@@ -447,7 +447,110 @@ function toWsUrl(httpUrl) {
 const activeProcs = new Map();
 const queuedDispatch = new Set();
 const taskSlotReleases = new Map();
+const taskHeldLocks = new Map();
+const LOCKS_DIR = path.join(os.homedir(), '.relay-worker', 'locks');
+const MIN_FREE_RAM_MB = Math.max(1024, Number(config.minFreeRamMb) || 8192);
+
+function listActiveLocks() {
+  const out = new Set();
+  for (const locks of taskHeldLocks.values()) {
+    for (const l of locks) out.add(l);
+  }
+  return Array.from(out);
+}
+
+function getAvailableRamMb() {
+  try {
+    if (process.platform === 'darwin') {
+      const out = execFileSync('/usr/bin/vm_stat', [], { encoding: 'utf8', timeout: 2000 });
+      const pageMatch = out.match(/page size of (\\d+) bytes/i);
+      const pageSize = pageMatch ? Number(pageMatch[1]) : 16384;
+      const pick = (label) => {
+        const m = out.match(new RegExp(label + ':\\\\s+(\\\\d+)\\\\.', 'i'));
+        return m ? Number(m[1]) : 0;
+      };
+      const availPages = pick('Pages free') + pick('Pages inactive') + pick('Pages speculative');
+      if (availPages > 0) return Math.round((availPages * pageSize) / (1024 * 1024));
+    }
+  } catch {}
+  return Math.round(os.freemem() / (1024 * 1024));
+}
+
+function sanitizeLockName(name) {
+  return String(name || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40);
+}
+
+function releaseResourceLocks(taskId) {
+  const held = taskHeldLocks.get(taskId);
+  if (!held) return;
+  taskHeldLocks.delete(taskId);
+  for (const name of held) {
+    const lockPath = path.join(LOCKS_DIR, name + '.lock');
+    try {
+      const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      if (raw && raw.taskId === taskId) fs.rmSync(lockPath, { force: true });
+    } catch {}
+  }
+}
+
+async function acquireResourceLocks(taskId, rawLocks) {
+  const names = Array.from(new Set((Array.isArray(rawLocks) ? rawLocks : []).map(sanitizeLockName).filter(Boolean))).sort();
+  if (names.length === 0) return true;
+  fs.mkdirSync(LOCKS_DIR, { recursive: true, mode: 0o700 });
+  const acquired = [];
+  const rollback = () => {
+    for (const n of acquired) {
+      const p = path.join(LOCKS_DIR, n + '.lock');
+      try { fs.rmSync(p, { force: true }); } catch {}
+    }
+    acquired.length = 0;
+  };
+  while (queuedDispatch.has(taskId)) {
+    let blocked = false;
+    for (const name of names) {
+      const lockPath = path.join(LOCKS_DIR, name + '.lock');
+      let got = false;
+      try {
+        const fd = fs.openSync(lockPath, 'wx', 0o600);
+        try {
+          fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, taskId, acquiredAt: Date.now() }));
+        } finally {
+          fs.closeSync(fd);
+        }
+        got = true;
+      } catch (e) {
+        if (e && e.code === 'EEXIST') {
+          try {
+            const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+            const stalePid = existing && Number.isInteger(existing.pid) && !procAlive(existing.pid);
+            const staleSameProc = existing && existing.pid === process.pid && existing.taskId !== taskId && !taskHeldLocks.has(existing.taskId);
+            if (stalePid || staleSameProc) {
+              fs.rmSync(lockPath, { force: true });
+              blocked = true;
+              break;
+            }
+          } catch {
+            try { fs.rmSync(lockPath, { force: true }); } catch {}
+          }
+          blocked = true;
+          break;
+        }
+      }
+      if (got) acquired.push(name);
+    }
+    if (!blocked && acquired.length === names.length) {
+      taskHeldLocks.set(taskId, [...acquired]);
+      return true;
+    }
+    rollback();
+    await sleepMs(500);
+  }
+  rollback();
+  return false;
+}
+
 const releaseTaskSlot = (id) => {
+  releaseResourceLocks(id);
   const r = taskSlotReleases.get(id);
   if (r) {
     taskSlotReleases.delete(id);
@@ -1043,7 +1146,14 @@ function connect() {
     });
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
-      safeSend({ type: 'heartbeat', agentId: config.agentId });
+      safeSend({
+        type: 'heartbeat',
+        agentId: config.agentId,
+        activeStages: execSlot.active,
+        maxConcurrentStages: execSlot.limit,
+        availableRamMb: getAvailableRamMb(),
+        heldLocks: listActiveLocks(),
+      });
     }, 10_000);
   });
 
@@ -1055,14 +1165,47 @@ function connect() {
       return;
     }
     if (msg.type === 'registered') {
-      console.log(\`[worker:\${config.agentId}] Registered as \${msg.agent?.name || config.agentId}.\`);
+      const cap = Number(msg.maxConcurrentStages || msg.agent?.max_concurrent_stages || config.maxConcurrentStages || 1);
+      if (Number.isFinite(cap) && cap >= 1) execSlot.setLimit(Math.min(4, Math.floor(cap)));
+      console.log(\`[worker:\${config.agentId}] Registered as \${msg.agent?.name || config.agentId} (maxConcurrentStages=\${execSlot.limit}).\`);
+    } else if (msg.type === 'config.update') {
+      const cap = Number(msg.maxConcurrentStages || 1);
+      if (Number.isFinite(cap) && cap >= 1) {
+        execSlot.setLimit(Math.min(4, Math.floor(cap)));
+        console.log(\`[worker:\${config.agentId}] Updated maxConcurrentStages=\${execSlot.limit}.\`);
+      }
     } else if (msg.type === 'error') {
       console.error(\`[worker:\${config.agentId}] Hub rejected registration: \${msg.error}\`);
     } else if (msg.type === 'task.dispatch') {
       const dispatchId = String(msg.taskId || '');
+      const isChat = msg.kind === 'chat';
+      const targetPool = isChat ? chatSlot : execSlot;
       queuedDispatch.add(dispatchId);
-      void execSlot.acquire('regular:' + dispatchId).then((release) => {
+      void (async () => {
+        const release = await targetPool.acquire((isChat ? 'chat:' : 'stage:') + dispatchId);
+        if (!queuedDispatch.has(dispatchId)) {
+          release();
+          return;
+        }
+        // For 2nd+ concurrent stage, verify RAM floor before starting another heavy process
+        if (!isChat && execSlot.active > 1) {
+          while (queuedDispatch.has(dispatchId) && execSlot.active > 1 && getAvailableRamMb() < MIN_FREE_RAM_MB) {
+            await sleepMs(1500);
+          }
+        }
+        if (!queuedDispatch.has(dispatchId)) {
+          release();
+          return;
+        }
+        if (!isChat && Array.isArray(msg.resourceLocks) && msg.resourceLocks.length > 0) {
+          const gotLocks = await acquireResourceLocks(dispatchId, msg.resourceLocks);
+          if (!gotLocks) {
+            release();
+            return;
+          }
+        }
         if (!queuedDispatch.delete(dispatchId)) {
+          releaseResourceLocks(dispatchId);
           release();
           return;
         }
@@ -1074,7 +1217,7 @@ function connect() {
           throw e;
         }
         if (!activeProcs.has(dispatchId)) releaseTaskSlot(dispatchId);
-      });
+      })();
     } else if (msg.type === 'task.ping') {
       const probeId = String(msg.probeId || '');
       const tid = String(msg.taskId || '');
@@ -1200,30 +1343,45 @@ function messageCommandArgs({ provider, access, clientsDir = '', skillsDir = '',
   return args;
 }
 
-function createExecSlot() {
-  let held = null;
+function createSlotPool(initialLimit = 1) {
+  let limit = Math.max(1, Number(initialLimit) || 1);
+  const holders = new Set();
   const waiting = [];
-  const grant = (who) => {
-    held = who;
-    return () => {
-      if (held !== who) return;
-      held = null;
+  const drain = () => {
+    while (holders.size < limit && waiting.length > 0) {
       const next = waiting.shift();
       if (next) next();
+    }
+  };
+  const grant = (who) => {
+    holders.add(who);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      holders.delete(who);
+      drain();
     };
   };
   return {
-    get holder() { return held; },
+    get active() { return holders.size; },
+    get limit() { return limit; },
+    get holder() { return holders.size > 0 ? Array.from(holders)[0] : null; },
     get queued() { return waiting.length; },
-    tryAcquire(who) { return held === null ? grant(who) : null; },
+    setLimit(nextLimit) {
+      limit = Math.max(1, Math.min(4, Number(nextLimit) || 1));
+      drain();
+    },
+    tryAcquire(who) { return holders.size < limit ? grant(who) : null; },
     acquire(who) {
-      if (held === null) return Promise.resolve(grant(who));
+      if (holders.size < limit) return Promise.resolve(grant(who));
       return new Promise((resolve) => { waiting.push(() => resolve(grant(who))); });
     },
   };
 }
 
-const execSlot = createExecSlot();
+const execSlot = createSlotPool(Math.max(1, Number(config.maxConcurrentStages) || 1));
+const chatSlot = createSlotPool(1);
 const MSG_STATE_FILE = path.join(os.homedir(), '.relay-worker', 'msg-inflight');
 const MSG_MAX_TIMEOUT_MS = 3.5 * 3600 * 1000;
 const MSG_ID_RE = /^msg_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1497,9 +1655,9 @@ async function startHelperMessagePump() {
       await recoverInflightHelperMessage(cliPath, env);
       recovered = true;
     }
-    const releaseSlot = execSlot.tryAcquire('message');
+    const releaseSlot = chatSlot.tryAcquire('message');
     if (!releaseSlot) {
-      await sleepMs(2000);
+      await sleepMs(1000);
       continue;
     }
     const r = await runHelperCliAsync(cliPath, ['msg', 'take'], env, 15_000);
@@ -1853,8 +2011,31 @@ def upload_file_to_hub(file_path):
 
 
 def run_task(ws, msg):
-    with EXEC_SLOT_LOCK:
+    is_chat = msg.get("kind") == "chat"
+    task_id = str(msg.get("taskId") or "")
+    if is_chat:
+        with CHAT_SLOT_LOCK:
+            _run_task_locked(ws, msg)
+        return
+    with STAGE_POOL_COND:
+        while STAGE_ACTIVE_COUNT[0] >= STAGE_MAX_SLOTS[0]:
+            STAGE_POOL_COND.wait(timeout=1.0)
+        STAGE_ACTIVE_COUNT[0] += 1
+    locks_acquired = False
+    try:
+        while STAGE_ACTIVE_COUNT[0] > 1 and available_ram_mb() < MIN_FREE_RAM_MB:
+            time.sleep(1.5)
+        raw_locks = msg.get("resourceLocks") or []
+        if isinstance(raw_locks, list) and len(raw_locks) > 0:
+            acquire_resource_locks(task_id, raw_locks)
+            locks_acquired = True
         _run_task_locked(ws, msg)
+    finally:
+        if locks_acquired:
+            release_resource_locks(task_id)
+        with STAGE_POOL_COND:
+            STAGE_ACTIVE_COUNT[0] = max(0, STAGE_ACTIVE_COUNT[0] - 1)
+            STAGE_POOL_COND.notify_all()
 
 
 def _run_task_locked(ws, msg):
@@ -2218,8 +2399,107 @@ def _run_task_locked(ws, msg):
         })
 
 
-EXEC_SLOT_LOCK = threading.Lock()
+CHAT_SLOT_LOCK = threading.Lock()
+STAGE_POOL_COND = threading.Condition()
+STAGE_MAX_SLOTS = [max(1, min(4, int(CONFIG.get("maxConcurrentStages") or 1)))]
+STAGE_ACTIVE_COUNT = [0]
+MIN_FREE_RAM_MB = max(1024, int(CONFIG.get("minFreeRamMb") or 8192))
+LOCKS_DIR = os.path.join(os.path.expanduser("~"), ".relay-worker", "locks")
+HELD_LOCKS_MAP = {}
+HELD_LOCKS_GUARD = threading.Lock()
 MSG_STATE_FILE = os.path.join(os.path.expanduser("~"), ".relay-worker", ".msg-in-flight")
+
+
+def available_ram_mb():
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=2)
+            pm = re.search(r"page size of (\\d+) bytes", out, re.I)
+            page_size = int(pm.group(1)) if pm else 16384
+            def pick(lbl):
+                m = re.search(lbl + r":\\s+(\\d+)\\.", out, re.I)
+                return int(m.group(1)) if m else 0
+            avail_pages = pick("Pages free") + pick("Pages inactive") + pick("Pages speculative")
+            if avail_pages > 0:
+                return int((avail_pages * page_size) / (1024 * 1024))
+    except Exception:
+        pass
+    return 16384
+
+
+def list_active_locks():
+    with HELD_LOCKS_GUARD:
+        out = set()
+        for locks in HELD_LOCKS_MAP.values():
+            for l in locks:
+                out.add(l)
+        return sorted(out)
+
+
+def release_resource_locks(task_id):
+    with HELD_LOCKS_GUARD:
+        held = HELD_LOCKS_MAP.pop(task_id, [])
+    for name in held:
+        lp = os.path.join(LOCKS_DIR, name + ".lock")
+        try:
+            with open(lp, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and data.get("taskId") == task_id:
+                os.remove(lp)
+        except Exception:
+            pass
+
+
+def acquire_resource_locks(task_id, raw_locks):
+    names = sorted({re.sub(r"[^a-z0-9_-]", "", str(x or "").lower())[:40] for x in raw_locks if x})
+    names = [n for n in names if n]
+    if not names:
+        return
+    os.makedirs(LOCKS_DIR, mode=0o700, exist_ok=True)
+    while True:
+        acquired = []
+        blocked = False
+        for name in names:
+            lp = os.path.join(LOCKS_DIR, name + ".lock")
+            try:
+                fd = os.open(lp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"pid": os.getpid(), "taskId": task_id, "acquiredAt": int(time.time() * 1000)}, fh)
+                acquired.append(name)
+            except FileExistsError:
+                try:
+                    with open(lp, "r", encoding="utf-8") as fh:
+                        ex = json.load(fh)
+                    ex_pid = int(ex.get("pid") or 0)
+                    alive = False
+                    if ex_pid > 1:
+                        try:
+                            os.kill(ex_pid, 0)
+                            alive = True
+                        except ProcessLookupError:
+                            alive = False
+                        except PermissionError:
+                            alive = True
+                    same_stale = ex_pid == os.getpid() and ex.get("taskId") != task_id and ex.get("taskId") not in HELD_LOCKS_MAP
+                    if not alive or same_stale:
+                        os.remove(lp)
+                except Exception:
+                    try:
+                        os.remove(lp)
+                    except Exception:
+                        pass
+                blocked = True
+                break
+        if not blocked and len(acquired) == len(names):
+            with HELD_LOCKS_GUARD:
+                HELD_LOCKS_MAP[task_id] = acquired
+            return
+        for n in acquired:
+            try:
+                os.remove(os.path.join(LOCKS_DIR, n + ".lock"))
+            except Exception:
+                pass
+        time.sleep(0.5)
 MSG_ID_RE = re.compile(r"^msg_[0-9A-Za-z]{20,40}$")
 MSG_MAX_TIMEOUT_S = int(3.5 * 3600)
 
@@ -2461,8 +2741,8 @@ def start_helper_message_pump():
         if not recovered:
             recover_inflight_helper_message(cli_path, env)
             recovered = True
-        if not EXEC_SLOT_LOCK.acquire(blocking=False):
-            time.sleep(2.0)
+        if not CHAT_SLOT_LOCK.acquire(blocking=False):
+            time.sleep(1.0)
             continue
         try:
             r = run_helper_cli(cli_path, ["msg", "take"], env, timeout_s=15)
@@ -2501,7 +2781,7 @@ def start_helper_message_pump():
                     pass
                 continue
         finally:
-            EXEC_SLOT_LOCK.release()
+            CHAT_SLOT_LOCK.release()
         time.sleep(5.0 if isinstance(r, dict) and r.get("error") else 3.0)
 
 
@@ -2534,7 +2814,14 @@ def main():
             def heartbeat():
                 while not stop_hb.wait(10.0):
                     try:
-                        ws.send_json({"type": "heartbeat", "agentId": agent_id})
+                        ws.send_json({
+                            "type": "heartbeat",
+                            "agentId": agent_id,
+                            "activeStages": STAGE_ACTIVE_COUNT[0],
+                            "maxConcurrentStages": STAGE_MAX_SLOTS[0],
+                            "availableRamMb": available_ram_mb(),
+                            "heldLocks": list_active_locks(),
+                        })
                     except Exception:
                         break
 
@@ -2551,7 +2838,23 @@ def main():
                 mtype = msg.get("type")
                 if mtype == "registered":
                     name = (msg.get("agent") or {}).get("name") or agent_id
-                    print(f"[worker:{agent_id}] Registered as {name}.", flush=True)
+                    cap = msg.get("maxConcurrentStages") or (msg.get("agent") or {}).get("max_concurrent_stages") or CONFIG.get("maxConcurrentStages") or 1
+                    try:
+                        with STAGE_POOL_COND:
+                            STAGE_MAX_SLOTS[0] = max(1, min(4, int(cap)))
+                            STAGE_POOL_COND.notify_all()
+                    except Exception:
+                        pass
+                    print(f"[worker:{agent_id}] Registered as {name} (maxConcurrentStages={STAGE_MAX_SLOTS[0]}).", flush=True)
+                elif mtype == "config.update":
+                    cap = msg.get("maxConcurrentStages") or 1
+                    try:
+                        with STAGE_POOL_COND:
+                            STAGE_MAX_SLOTS[0] = max(1, min(4, int(cap)))
+                            STAGE_POOL_COND.notify_all()
+                        print(f"[worker:{agent_id}] Updated maxConcurrentStages={STAGE_MAX_SLOTS[0]}.", flush=True)
+                    except Exception:
+                        pass
                 elif mtype == "error":
                     print(f"[worker:{agent_id}] Hub rejected registration: {msg.get('error')}", file=sys.stderr, flush=True)
                 elif mtype == "task.dispatch":
