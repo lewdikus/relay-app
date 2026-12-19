@@ -572,9 +572,42 @@ export async function openHaceReviewForStage(params: {
     files: Array<{ path: string; sha256: string; size: number; base64?: string }>;
   } | null = null;
 
-  const htmlDeliverables = deliverables.filter((d) =>
+  const videoCandidates = deliverables
+    .filter((d) => NATIVE_VIDEO_EXTS.has(path.extname(d.name).toLowerCase()))
+    .map((d) => {
+      const resolved = resolveSafeClientsPath(d.relPath);
+      return resolved && !resolved.stat.isDirectory()
+        ? { d, absPath: resolved.absPath, size: resolved.stat.size, mtimeMs: resolved.stat.mtimeMs }
+        : null;
+    })
+    .filter((x): x is NonNullable<typeof x> => Boolean(x && x.size > 0 && x.size <= MAX_VIDEO_FILE_BYTES))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const isBuildHarnessHtml = (relPath: string, name: string): boolean => {
+    const lowerName = name.toLowerCase();
+    const lowerRel = relPath.toLowerCase().replace(/\\/g, '/');
+    if (['stage.html', 'render.html', 'harness.html', 'canvas.html'].includes(lowerName)) {
+      return true;
+    }
+    return /\/(project|source|src|render|build|harness)\/[^/]+\.html?$/.test(lowerRel);
+  };
+
+  const allHtmlDeliverables = deliverables.filter((d) =>
     HTML_EXTS.has(path.extname(d.name).toLowerCase())
   );
+  // When a real playable video exists, never let an internal build/render harness HTML (e.g. project/stage.html)
+  // hijack the review away from Phase V native video upload.
+  const htmlDeliverables =
+    videoCandidates.length > 0
+      ? allHtmlDeliverables.filter((d) => !isBuildHarnessHtml(d.relPath, d.name))
+      : allHtmlDeliverables;
+
+  const stageLooksLikeVideoDeliverable =
+    videoCandidates.length > 0 &&
+    /\b(mp4|video|reel|motion|animation|cut|export|render)\b/i.test(
+      `${stage.title} ${stage.deliverables.join(' ')}`
+    );
+
   // Pick the entry HTML page: prefer the most recently modified HTML file (e.g. a new boards.html from Round 2),
   // breaking ties (within 10s) in favor of index.html.
   const rankedHtml = htmlDeliverables
@@ -588,11 +621,22 @@ export async function openHaceReviewForStage(params: {
     (x) => x.d.name.toLowerCase() === 'index.html' && newestMtime - x.mtimeMs <= 10_000
   );
   const newestHtml = rankedHtml.sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
-  const entryHtml =
+  const candidateEntryHtml =
     recentIndex?.d ||
     newestHtml?.d ||
     htmlDeliverables.find((d) => d.name.toLowerCase() === 'index.html') ||
     htmlDeliverables[0];
+
+  // If this stage is delivering a video/reel and the only remaining HTML isn't an explicit storyboard/review board,
+  // prefer native Phase V video review so the reviewer gets the frame-accurate video player.
+  const htmlIsExplicitReviewBoard = Boolean(
+    candidateEntryHtml &&
+      /\b(storyboard|board|showcase|hace|review|preview|page|site)\b/i.test(
+        `${candidateEntryHtml.relPath} ${candidateEntryHtml.name}`
+      )
+  );
+  const entryHtml =
+    stageLooksLikeVideoDeliverable && !htmlIsExplicitReviewBoard ? undefined : candidateEntryHtml;
   if (entryHtml) {
     const resolvedEntry = resolveSafeClientsPath(entryHtml.relPath);
     if (resolvedEntry && !resolvedEntry.stat.isDirectory()) {
@@ -671,17 +715,6 @@ export async function openHaceReviewForStage(params: {
   // Phase V native frame-accurate video review: when there is no HTML showcase preview,
   // pick the newest .mp4/.webm deliverable (one video per review, up to 50 GiB, streamed via chunked upload).
   if (!preview) {
-    const videoCandidates = deliverables
-      .filter((d) => NATIVE_VIDEO_EXTS.has(path.extname(d.name).toLowerCase()))
-      .map((d) => {
-        const resolved = resolveSafeClientsPath(d.relPath);
-        return resolved && !resolved.stat.isDirectory()
-          ? { d, absPath: resolved.absPath, size: resolved.stat.size, mtimeMs: resolved.stat.mtimeMs }
-          : null;
-      })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x && x.size > 0 && x.size <= MAX_VIDEO_FILE_BYTES))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-
     const primaryVideo = videoCandidates[0];
     if (primaryVideo) {
       ensureDownloadedIfNeeded(primaryVideo.absPath);
@@ -733,7 +766,7 @@ export async function openHaceReviewForStage(params: {
 
       const safeName = cleanOneLine(item.name, 500);
 
-      if (RASTER_EXTS.has(ext) && screenshots.length < 100) {
+      if (RASTER_EXTS.has(ext) && !nativeVideoUpload && screenshots.length < 100) {
         const entry: {
           width: number;
           name: string;
@@ -827,6 +860,9 @@ export async function openHaceReviewForStage(params: {
   };
   if (preview) {
     body.preview = preview;
+  } else if (nativeVideoUpload) {
+    body.preview_omitted =
+      'Native video review — watch and leave frame-accurate comments directly on the video timeline.';
   } else if (screenshots.length === 0) {
     body.preview_omitted =
       'No screenshots or static web build in this stage; review the attached files in Details.';
