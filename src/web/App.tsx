@@ -770,6 +770,7 @@ export function App() {
           <StudioView
             projects={state.projects}
             rules={state.rules || []}
+            metaProposals={state.metaProposals || []}
             templates={state.templates || []}
             schedules={state.schedules || []}
             onOpenProject={(id) => {

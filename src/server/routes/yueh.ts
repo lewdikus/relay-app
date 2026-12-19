@@ -15,6 +15,7 @@ import {
   hasRunningTurnInConversation,
   listAgents,
   listConversationTurnEvents,
+  listMetaProposals,
   listNeedsYouItems,
   listProjectTemplates,
   listProjects,
@@ -29,10 +30,12 @@ import {
   verifyApiKey,
 } from '../db/index.js';
 import {
+  approveMetaProposal,
   buildStudioDigest,
   buildUsageAnalytics,
   cancelChatTurn,
   createProjectFromTemplate,
+  dismissMetaProposal,
   handleNeedsYouAnswer,
   intakeProject,
   setProjectPriority,
@@ -1031,4 +1034,36 @@ yuehRouter.post('/rules', requireYuehAuth, (req, res) => {
     review_by: typeof req.body?.review_by === 'string' && req.body.review_by.trim() ? req.body.review_by.trim() : null,
   });
   res.status(201).json({ rule });
+});
+
+// 16. Cross-Project Meta-Review Proposals
+yuehRouter.get('/meta-proposals', requireYuehAuth, (_req, res) => {
+  res.json({ proposals: listMetaProposals('pending') });
+});
+
+yuehRouter.post('/meta-proposals/:id/approve', requireYuehAuth, (req, res) => {
+  const out = approveMetaProposal(String(req.params.id), {
+    title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+    body: typeof req.body?.body === 'string' ? req.body.body : undefined,
+    review_by:
+      req.body?.review_by !== undefined
+        ? req.body.review_by
+          ? String(req.body.review_by)
+          : null
+        : undefined,
+  });
+  if (!out) {
+    res.status(404).json({ error: 'Pending proposal not found' });
+    return;
+  }
+  res.json(out);
+});
+
+yuehRouter.post('/meta-proposals/:id/dismiss', requireYuehAuth, (req, res) => {
+  const proposal = dismissMetaProposal(String(req.params.id));
+  if (!proposal) {
+    res.status(404).json({ error: 'Pending proposal not found' });
+    return;
+  }
+  res.json({ proposal });
 });

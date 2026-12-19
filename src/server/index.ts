@@ -11,7 +11,12 @@ import { integrationsRouter } from './routes/integrations.js';
 import { workerInstallRouter } from './routes/worker-install.js';
 import { workerHub } from './services/worker-hub.js';
 import { helperHubService } from './services/helper-hub-service.js';
-import { startHacePoller, startScheduleRunner, startStageWatchdog } from './services/orchestrator.js';
+import {
+  startHacePoller,
+  startMetaReviewScheduler,
+  startScheduleRunner,
+  startStageWatchdog,
+} from './services/orchestrator.js';
 
 // Load .env if present (zero-dependency)
 const envFile = path.resolve(process.cwd(), '.env');
@@ -35,6 +40,7 @@ workerHub.startSocketLivenessSweep(30_000);
 startHacePoller(20_000);
 startStageWatchdog(120_000);
 startScheduleRunner(60_000);
+startMetaReviewScheduler(6 * 3600_000);
 
 const PORT = Number(process.env.PORT || 4181);
 const HOST = process.env.HOST || '0.0.0.0';

@@ -9,6 +9,7 @@ import type {
   HelperComputerView,
   HelperUsageSummary,
   IntegrationKey,
+  MetaProposal,
   NeedsYouItem,
   OutboundWebhook,
   ProjectAttachment,
@@ -42,6 +43,7 @@ export interface BootstrapPayload {
   haceStatus?: HaceStatusInfo;
   haceReviews?: HaceReviewRecord[];
   rules?: StudioRule[];
+  metaProposals?: MetaProposal[];
   templates?: ProjectTemplate[];
   schedules?: ProjectSchedule[];
   simulatedAgents: string[];
@@ -373,6 +375,27 @@ export const api = {
     ),
 
   getStudioDigest: () => req<{ digest: StudioDigest }>('/api/digest'),
+
+  // Cross-Project Meta-Review Proposals
+  runMetaReview: (lookbackDays = 14) =>
+    req<{ proposals: MetaProposal[]; scannedProjects: number; skippedReason?: string }>(
+      '/api/meta-review/run',
+      { method: 'POST', body: JSON.stringify({ lookback_days: lookbackDays }) }
+    ),
+
+  approveMetaProposal: (
+    id: string,
+    body?: { scope?: 'studio' | 'client'; client?: string; title?: string; body?: string; review_by?: string | null }
+  ) =>
+    req<{ proposal: MetaProposal; rule: StudioRule }>(`/api/meta-proposals/${id}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  dismissMetaProposal: (id: string) =>
+    req<{ proposal: MetaProposal }>(`/api/meta-proposals/${id}/dismiss`, {
+      method: 'POST',
+    }),
 
   withdrawItem: (itemId: string) =>
     req<{ item: NeedsYouItem }>(`/api/items/${itemId}/withdraw`, { method: 'POST' }),

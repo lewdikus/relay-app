@@ -34,6 +34,7 @@ import {
   listApiKeys,
   listChatSummaries,
   listChatTurns,
+  listMetaProposals,
   listNeedsYouItems,
   listOutboundWebhooks,
   listProjectSchedules,
@@ -58,6 +59,7 @@ import {
 } from '../db/index.js';
 import {
   applyHaceReviewPoll,
+  approveMetaProposal,
   approveStageManually,
   buildStudioDigest,
   buildUsageAnalytics,
@@ -65,6 +67,7 @@ import {
   cancelStageHaceReview,
   copyProject,
   createProjectFromTemplate,
+  dismissMetaProposal,
   handleNeedsYouAnswer,
   intakeProject,
   moveStageAgent,
@@ -73,6 +76,7 @@ import {
   runIndependentReview,
   runStage,
   runStageAlternateProvider,
+  runStudioMetaReview,
   sendStageToClientHace,
   sendStageToHace,
   setProjectPriority,
@@ -158,6 +162,7 @@ apiRouter.get('/bootstrap', (_req, res) => {
     haceStatus: getHaceStatusInfo(),
     haceReviews: listAllHaceReviews(100),
     rules: listStudioRules(),
+    metaProposals: listMetaProposals('pending'),
     templates: listProjectTemplates(),
     schedules: listProjectSchedules(),
     simulatedAgents: workerHub.getSimulatedAgentIds(),
@@ -1158,4 +1163,51 @@ apiRouter.get('/analytics/usage', (req, res) => {
 
 apiRouter.get('/digest', (_req, res) => {
   res.json({ digest: buildStudioDigest() });
+});
+
+// ---------- Cross-Project Meta-Review (Suggested Improvements) ----------
+
+apiRouter.get('/meta-proposals', (req, res) => {
+  const st = req.query.state;
+  const state = st === 'pending' || st === 'approved' || st === 'dismissed' ? st : undefined;
+  res.json({ proposals: listMetaProposals(state) });
+});
+
+apiRouter.post('/meta-review/run', async (req, res) => {
+  try {
+    const lookbackDays = req.body?.lookback_days ? Number(req.body.lookback_days) : 14;
+    const result = await runStudioMetaReview({ lookbackDays, force: true });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.post('/meta-proposals/:id/approve', (req, res) => {
+  const out = approveMetaProposal(String(req.params.id), {
+    scope: req.body?.scope === 'client' ? 'client' : req.body?.scope === 'studio' ? 'studio' : undefined,
+    client: typeof req.body?.client === 'string' ? req.body.client : undefined,
+    title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+    body: typeof req.body?.body === 'string' ? req.body.body : undefined,
+    review_by:
+      req.body?.review_by !== undefined
+        ? req.body.review_by
+          ? String(req.body.review_by)
+          : null
+        : undefined,
+  });
+  if (!out) {
+    res.status(404).json({ error: 'Pending proposal not found' });
+    return;
+  }
+  res.json(out);
+});
+
+apiRouter.post('/meta-proposals/:id/dismiss', (req, res) => {
+  const proposal = dismissMetaProposal(String(req.params.id));
+  if (!proposal) {
+    res.status(404).json({ error: 'Pending proposal not found' });
+    return;
+  }
+  res.json({ proposal });
 });

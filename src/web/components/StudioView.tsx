@@ -10,10 +10,12 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
   TrendingUp,
 } from 'lucide-react';
 import type {
+  MetaProposal,
   ProjectSchedule,
   ProjectTemplate,
   ProjectWithStages,
@@ -29,6 +31,7 @@ type StudioSubTab = 'digest' | 'rules' | 'templates' | 'usage';
 interface StudioViewProps {
   projects: ProjectWithStages[];
   rules: StudioRule[];
+  metaProposals?: MetaProposal[];
   templates: ProjectTemplate[];
   schedules: ProjectSchedule[];
   onOpenProject: (projectId: string) => void;
@@ -60,6 +63,7 @@ function priorityLabel(p: number): string {
 export function StudioView({
   projects,
   rules,
+  metaProposals = [],
   templates,
   schedules,
   onOpenProject,
@@ -87,6 +91,7 @@ export function StudioView({
   const [ruleBody, setRuleBody] = useState('');
   const [ruleReviewBy, setRuleReviewBy] = useState('');
   const [savingRule, setSavingRule] = useState(false);
+  const [runningMeta, setRunningMeta] = useState(false);
 
   // Schedule form
   const [addingSchedule, setAddingSchedule] = useState(false);
@@ -143,6 +148,24 @@ export function StudioView({
   const dueRulesCount = rules.filter(
     (r) => r.enabled && Boolean(r.review_by) && String(r.review_by) <= todayIso
   ).length;
+  const rulesBadgeCount = dueRulesCount + metaProposals.length;
+
+  const handleRunMetaReview = async () => {
+    setRunningMeta(true);
+    try {
+      const res = await api.runMetaReview(14);
+      onRefresh();
+      if (res.proposals.length > 0) {
+        onNotify(`Found ${res.proposals.length} repeated pattern${res.proposals.length === 1 ? '' : 's'} across ${res.scannedProjects} projects`);
+      } else {
+        onNotify(res.skippedReason || `No repeated cross-project patterns found (${res.scannedProjects} projects scanned)`);
+      }
+    } catch (err) {
+      onNotify((err as Error).message);
+    } finally {
+      setRunningMeta(false);
+    }
+  };
 
   const filteredRules = rules.filter((r) => (ruleFilter === 'all' ? true : r.scope === ruleFilter));
 
@@ -261,7 +284,7 @@ export function StudioView({
     badge?: number;
   }> = [
     { id: 'digest', label: 'Digest', icon: Clock },
-    { id: 'rules', label: 'Rules & Facts', icon: BookOpen, badge: dueRulesCount || undefined },
+    { id: 'rules', label: 'Rules & Facts', icon: BookOpen, badge: rulesBadgeCount || undefined },
     { id: 'templates', label: 'Templates & Schedules', icon: Layers },
     { id: 'usage', label: 'Usage & Spend', icon: TrendingUp },
   ];
@@ -572,7 +595,7 @@ export function StudioView({
                     Empty by default. Add rules case-by-case as you want agents to remember them, with an optional review date for temporary workflows.
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   {(['all', 'studio', 'client'] as const).map((f) => (
                     <button
                       key={f}
@@ -586,6 +609,17 @@ export function StudioView({
                   ))}
                   <button
                     type="button"
+                    disabled={runningMeta}
+                    onClick={() => void handleRunMetaReview()}
+                    className="r-btn-secondary"
+                    style={{ fontSize: 12 }}
+                    title="Scan the last 14 days for patterns repeating across 2+ distinct projects"
+                  >
+                    <Sparkles size={13} />
+                    <span>{runningMeta ? 'Scanning…' : 'Scan patterns'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setAddingRule((v) => !v)}
                     className="r-btn-primary"
                     style={{ fontSize: 13 }}
@@ -595,6 +629,83 @@ export function StudioView({
                   </button>
                 </div>
               </div>
+
+              {metaProposals.length > 0 && (
+                <div
+                  style={{
+                    border: '1px solid var(--rule)',
+                    borderRadius: 16,
+                    padding: 16,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 500 }}>
+                    <Sparkles size={14} />
+                    <span>Suggested improvements (repeated across 2+ projects)</span>
+                  </div>
+                  {metaProposals.map((p) => (
+                    <div
+                      key={p.id}
+                      style={{
+                        border: '1px solid var(--rule)',
+                        borderRadius: 12,
+                        padding: '12px 14px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'flex-start',
+                        gap: 14,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 240, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="r-tag">
+                            {p.scope === 'client' ? `Client: ${p.client}` : 'Studio'}
+                          </span>
+                          <span style={{ fontSize: 14, fontWeight: 500 }}>{p.title}</span>
+                          {p.suggested_review_by && (
+                            <span className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                              Review {p.suggested_review_by}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 13, color: 'var(--muted)', lineHeight: 1.5 }}>{p.body}</div>
+                        <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                          Seen in: {p.evidence.join(' · ')}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.approveMetaProposal(p.id);
+                            onNotify(`Saved rule "${p.title}"`);
+                            onRefresh();
+                          }}
+                          className="r-btn-secondary"
+                          style={{ fontSize: 12 }}
+                        >
+                          Save as rule
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.dismissMetaProposal(p.id);
+                            onNotify('Suggestion dismissed');
+                            onRefresh();
+                          }}
+                          className="r-btn-quiet"
+                          style={{ fontSize: 12 }}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {addingRule && (
                 <form

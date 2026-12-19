@@ -15,6 +15,7 @@ import type {
   HandoffNoteSummary,
   IntegrationKey,
   ItemOption,
+  MetaProposal,
   ModelRoutingRule,
   NeedsYouItem,
   OutboundWebhook,
@@ -327,6 +328,22 @@ export function initDb(): void {
 
     CREATE INDEX IF NOT EXISTS idx_rules_scope ON studio_rules(scope, enabled);
     CREATE INDEX IF NOT EXISTS idx_schedules_enabled ON project_schedules(enabled, next_run_at);
+
+    CREATE TABLE IF NOT EXISTS meta_proposals (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL DEFAULT 'studio',
+      client TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      evidence TEXT NOT NULL DEFAULT '[]',
+      suggested_review_by TEXT,
+      state TEXT NOT NULL DEFAULT 'pending',
+      saved_rule_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_meta_proposals_state ON meta_proposals(state, created_at DESC);
   `);
 
   runColumnMigrations();
@@ -3078,4 +3095,119 @@ export function updateProjectSchedule(
 export function deleteProjectSchedule(id: string): boolean {
   const res = db.prepare('DELETE FROM project_schedules WHERE id = ?').run(id);
   return Number(res.changes) > 0;
+}
+
+// ---------- Cross-Project Meta-Review Proposals (empty by default, opt-in) ----------
+
+function mapMetaProposal(row: Record<string, unknown>): MetaProposal {
+  return {
+    id: String(row.id),
+    scope: String(row.scope || 'studio') === 'client' ? 'client' : 'studio',
+    client: String(row.client || ''),
+    title: String(row.title || ''),
+    body: String(row.body || ''),
+    evidence: JSON.parse(String(row.evidence || '[]')) as string[],
+    suggested_review_by: row.suggested_review_by ? String(row.suggested_review_by) : null,
+    state:
+      row.state === 'approved' || row.state === 'dismissed'
+        ? (String(row.state) as MetaProposal['state'])
+        : 'pending',
+    saved_rule_id: row.saved_rule_id ? String(row.saved_rule_id) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function listMetaProposals(state?: MetaProposal['state']): MetaProposal[] {
+  const rows = state
+    ? (db
+        .prepare('SELECT * FROM meta_proposals WHERE state = ? ORDER BY created_at DESC')
+        .all(state) as Record<string, unknown>[])
+    : (db
+        .prepare('SELECT * FROM meta_proposals ORDER BY created_at DESC LIMIT 50')
+        .all() as Record<string, unknown>[]);
+  return rows.map(mapMetaProposal);
+}
+
+export function getMetaProposal(id: string): MetaProposal | null {
+  const row = db.prepare('SELECT * FROM meta_proposals WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapMetaProposal(row) : null;
+}
+
+export function createMetaProposal(input: {
+  scope?: 'studio' | 'client';
+  client?: string;
+  title: string;
+  body: string;
+  evidence: string[];
+  suggested_review_by?: string | null;
+}): MetaProposal {
+  const id = makeId('mpr');
+  const now = nowIso();
+  const scope = input.scope === 'client' ? 'client' : 'studio';
+  const client = scope === 'client' ? String(input.client || '').trim() : '';
+  db.prepare(`
+    INSERT INTO meta_proposals (
+      id, scope, client, title, body, evidence, suggested_review_by,
+      state, saved_rule_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)
+  `).run(
+    id,
+    scope,
+    client,
+    String(input.title || '').trim(),
+    String(input.body || '').trim(),
+    JSON.stringify(input.evidence || []),
+    input.suggested_review_by ? String(input.suggested_review_by).trim() : null,
+    now,
+    now
+  );
+  return getMetaProposal(id)!;
+}
+
+export function updateMetaProposal(
+  id: string,
+  patch: Partial<MetaProposal>
+): MetaProposal | null {
+  const existing = getMetaProposal(id);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  db.prepare(`
+    UPDATE meta_proposals
+    SET scope = ?, client = ?, title = ?, body = ?, evidence = ?,
+        suggested_review_by = ?, state = ?, saved_rule_id = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    merged.scope,
+    merged.client,
+    merged.title,
+    merged.body,
+    JSON.stringify(merged.evidence || []),
+    merged.suggested_review_by,
+    merged.state,
+    merged.saved_rule_id,
+    merged.updated_at,
+    id
+  );
+  return getMetaProposal(id);
+}
+
+export function getMetaValue(key: string): string | null {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+    | { value: string }
+    | undefined;
+  if (!row) return null;
+  try {
+    return String(JSON.parse(row.value));
+  } catch {
+    return String(row.value);
+  }
+}
+
+export function setMetaValue(key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(key, JSON.stringify(value));
 }

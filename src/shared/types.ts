@@ -691,3 +691,19 @@ export interface StudioDigest {
   }>;
   spend_7d_usd: number;
 }
+
+// ---------- Cross-Project Meta-Review Proposals (empty by default, opt-in) ----------
+
+export interface MetaProposal {
+  id: string;
+  scope: 'studio' | 'client';
+  client: string;
+  title: string;
+  body: string;
+  evidence: string[];
+  suggested_review_by: string | null;
+  state: 'pending' | 'approved' | 'dismissed';
+  saved_rule_id: string | null;
+  created_at: string;
+  updated_at: string;
+}

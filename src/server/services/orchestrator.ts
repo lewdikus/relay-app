@@ -8,6 +8,7 @@ import {
   attachHaceReviewToItem,
   computeNextScheduleRun,
   createChatTurn,
+  createMetaProposal,
   createNeedsYouItem,
   createProjectRecord,
   createStudioRule,
@@ -15,6 +16,8 @@ import {
   findProjectByIdempotencyKey,
   getAgent,
   getChatTurn,
+  getMetaProposal,
+  getMetaValue,
   getNeedsYouItem,
   getProject,
   getProjectTemplate,
@@ -24,9 +27,11 @@ import {
   listActiveHaceReviews,
   listActiveRulesForProject,
   listAgents,
+  listAllHaceReviews,
   listAnsweredDecisionsForProject,
   listConversationHistory,
   listHaceReviewsForStage,
+  listMetaProposals,
   listNeedsYouItems,
   listProjectSchedules,
   listProjects,
@@ -39,9 +44,11 @@ import {
   recordAnswerWithNonce,
   recordUploadedFile,
   replaceProjectStages,
+  setMetaValue,
   UPLOADS_DIR,
   updateChatTurn,
   updateHaceReview,
+  updateMetaProposal,
   updateNeedsYouBody,
   updateProject,
   updateProjectSchedule,
@@ -55,6 +62,7 @@ import type {
   ChatTurn,
   ItemOption,
   ItemOptionInput,
+  MetaProposal,
   NeedsYouItem,
   ProjectAttachment,
   ProjectBrief,
@@ -2628,6 +2636,20 @@ export async function handleNeedsYouAnswer(params: {
     eventBus.publish({ type: 'project.updated', projectId: project.id });
   }
 
+  // Weekly Meta-Review card answered from Needs you (Relay or Yueh)
+  const metaReview = (item.meta || {}) as { meta_review_proposal_ids?: string[] };
+  if (Array.isArray(metaReview.meta_review_proposal_ids) && metaReview.meta_review_proposal_ids.length > 0) {
+    if (params.option_id === 'approve_all') {
+      for (const pid of metaReview.meta_review_proposal_ids) {
+        approveMetaProposal(pid);
+      }
+    } else if (params.option_id === 'dismiss_all') {
+      for (const pid of metaReview.meta_review_proposal_ids) {
+        dismissMetaProposal(pid);
+      }
+    }
+  }
+
   // Helper computer / agent enrollment approval from Needs you (Relay or Yueh)
   const helperMeta = (item.meta || {}) as {
     helper_enroll_type?: 'computer' | 'agent';
@@ -2829,6 +2851,14 @@ function buildStageHandoffPrompt(
       )
     );
   }
+
+  parts.push(
+    ``,
+    `### Feedback Scope & Memory Hygiene`,
+    `- Scope feedback locally: Treat revision notes, Hace comments, and Luke's replies on this project as specific to THIS deliverable — never overcorrect or generalize a one-off tweak into a universal law unless it is explicitly listed under Studio & Client Rules above.`,
+    `- Keep permanent memory clean: Log project decisions in this project's STATUS.md / Context/ folder. Only write verified environment, path, or tool/CLI facts to MEMORY.md — never write one-off creative or project-specific feedback into MEMORY.md.`,
+    `- Principles over rigidity: When writing or applying a reusable skill, use clear pass/fail exit criteria and note exceptions — never hardcode project-specific names, temporary paths, or padded review round counts from a single run.`
+  );
 
   if (project.team_overrides) {
     parts.push(``, `## Team Overrides`, project.team_overrides);
@@ -3154,7 +3184,8 @@ export async function runIndependentReview(
     return getProjectWithStages(project.id)!;
   }
 
-  if (stage.risk_tier === 0) {
+  const isSkillStage = isSkillAuthoringStage(stage);
+  if (stage.risk_tier === 0 && !isSkillStage) {
     updateStage(stage.id, {
       review_status: 'passed',
       reviewer_provider: 'self',
@@ -3163,6 +3194,10 @@ export async function runIndependentReview(
     eventBus.publish({ type: 'project.updated', projectId: project.id });
     return getProjectWithStages(project.id)!;
   }
+
+  const skillAuditDirective = isSkillStage
+    ? `\n\nSKILL GENERALIZATION AUDIT (REQUIRED — this stage writes or updates a reusable skill): Scrutinize the skill strictly for over-fitting to this single project run. You MUST flag VERDICT: CHANGES_REQUESTED if the skill contains ANY of: (1) run-specific accidents or padded iteration counts baked into the process (e.g. "run 8 review rounds" instead of concise pass/fail exit criteria), (2) hardcoded client/project names, one-off filenames, specific music tracks, exact frame counts, or temporary folder quirks that won't generalize, (3) rigid "always/never" absolutes without context or "when to skip / exception" guidance, or (4) bloated run-transcript storytelling instead of a crisp, reusable high-level playbook.`
+    : '';
 
   const evidenceBlock = buildDeliverableEvidenceForReview(project, stage, workerReviewEvidence);
 
@@ -3212,7 +3247,7 @@ export async function runIndependentReview(
 
     const fallbackRes = await generateCompletion({
       role: 'independent_review',
-      system: `You are running an independent review of a completed stage. Check requirements, missing edge cases, clarity, and handoff readiness concisely. Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed." or "One small note on button contrast."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`,
+      system: `You are running an independent review of a completed stage. Check requirements, missing edge cases, clarity, and handoff readiness concisely.${skillAuditDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed." or "One small note on button contrast."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`,
       prompt: `Project: ${project.title}\nStage: ${stage.title} (${stage.owner})\nWrite Scope: ${stage.write_scope}\nDeliverables: ${stage.deliverables.join(', ')}\n\nStage Output:\n${stage.output_summary || stage.live_log.slice(-2500)}${evidenceBlock ? `\n\nActual Diff & Deliverable Evidence:\n${evidenceBlock}` : ''}`,
       maxTokens: 1200,
     });
@@ -3252,9 +3287,10 @@ export async function runIndependentReview(
   }
 
   const reviewSystem =
-    stage.risk_tier === 2
-      ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work explicitly scheduled in upcoming stages (such as live production deployment, rollout, 24-hour soak tests, or full integration testing). (2) If the author ran on a remote Mac whose local files aren't mounted here, judge the provided git diff evidence, stage summary, and actual test outputs — do NOT fail solely because remote source paths are unreadable from the hub. Start your first line with a single plain-English sentence summarizing the result. End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`
-      : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff inside THIS stage's scope. Do NOT fail a mid-project stage for work scheduled in upcoming stages, and do NOT fail solely because remote machine files aren't mounted locally when diff evidence and test results are present. Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
+    (stage.risk_tier === 2
+      ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work explicitly scheduled in upcoming stages (such as live production deployment, rollout, 24-hour soak tests, or full integration testing). (2) If the author ran on a remote Mac whose local files aren't mounted here, judge the provided git diff evidence, stage summary, and actual test outputs — do NOT fail solely because remote source paths are unreadable from the hub.`
+      : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff inside THIS stage's scope. Do NOT fail a mid-project stage for work scheduled in upcoming stages, and do NOT fail solely because remote machine files aren't mounted locally when diff evidence and test results are present.`) +
+    `${skillAuditDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
 
   const reviewPrompt = `Project: ${project.title} (${project.client || 'Internal'})
 Stage Roadmap (judge ONLY the current stage; do not demand work assigned to upcoming stages):
@@ -5416,4 +5452,297 @@ export function buildStudioDigest(): StudioDigest {
     agents: listAgents().map((a) => ({ id: a.id, name: a.name, status: a.status })),
     spend_7d_usd: usage7d.totals.cost_usd,
   };
+}
+
+// ---------- Skill Authoring Detection & Weekly Cross-Project Meta-Review ----------
+
+export function isSkillAuthoringStage(stage: Pick<StageRecord, 'title' | 'description' | 'write_scope' | 'deliverables' | 'artifacts'>): boolean {
+  const text = `${stage.title} ${stage.description} ${stage.write_scope} ${(stage.deliverables || []).join(' ')}`;
+  if (/\b(write|create|build|author|update|publish|distill|extract)\b[^.\n]{0,40}\bskill\b/i.test(text)) {
+    return true;
+  }
+  if (/\bskill\.md\b|\breusable\b[^.\n]{0,30}\bskill\b|\bskills\//i.test(text)) {
+    return true;
+  }
+  return (stage.artifacts || []).some((a) =>
+    /skill\.md|\/skills\//i.test(`${a.name || ''} ${a.path || ''}`)
+  );
+}
+
+export function approveMetaProposal(
+  id: string,
+  overrides?: {
+    scope?: 'studio' | 'client';
+    client?: string;
+    title?: string;
+    body?: string;
+    review_by?: string | null;
+  }
+): { proposal: MetaProposal; rule: ReturnType<typeof createStudioRule> } | null {
+  const existing = getMetaProposal(id);
+  if (!existing || existing.state !== 'pending') return null;
+  const scope = overrides?.scope ?? existing.scope;
+  const client = scope === 'client' ? (overrides?.client ?? existing.client) : '';
+  const title = (overrides?.title ?? existing.title).trim();
+  const body = (overrides?.body ?? existing.body).trim();
+  const review_by =
+    overrides?.review_by !== undefined ? overrides.review_by : existing.suggested_review_by;
+
+  const rule = createStudioRule({
+    scope,
+    client,
+    title,
+    body,
+    review_by,
+  });
+  const proposal = updateMetaProposal(id, {
+    state: 'approved',
+    saved_rule_id: rule.id,
+  })!;
+  logActivity(
+    'luke',
+    'meta.proposal_approved',
+    `Approved suggested ${scope} rule: ${rule.title}`,
+    null,
+    { proposalId: id, ruleId: rule.id }
+  );
+  eventBus.publish({ type: 'project.updated', projectId: 'rules' });
+  return { proposal, rule };
+}
+
+export function dismissMetaProposal(id: string): MetaProposal | null {
+  const existing = getMetaProposal(id);
+  if (!existing || existing.state !== 'pending') return null;
+  const updated = updateMetaProposal(id, { state: 'dismissed' });
+  if (updated) {
+    logActivity('luke', 'meta.proposal_dismissed', `Dismissed suggested rule: ${updated.title}`, null, {
+      proposalId: id,
+    });
+    eventBus.publish({ type: 'project.updated', projectId: 'rules' });
+  }
+  return updated;
+}
+
+export async function runStudioMetaReview(options?: {
+  lookbackDays?: number;
+  force?: boolean;
+}): Promise<{ proposals: MetaProposal[]; scannedProjects: number; skippedReason?: string }> {
+  const lookbackDays = Math.max(3, Math.min(60, Number(options?.lookbackDays || 14)));
+  const cutoffMs = Date.now() - lookbackDays * 86_400_000;
+
+  if (!options?.force) {
+    const lastRun = getMetaValue('meta_review_last_run_at');
+    if (lastRun && Date.now() - new Date(lastRun).getTime() < 6.5 * 86_400_000) {
+      return { proposals: [], scannedProjects: 0, skippedReason: 'Ran within the last 7 days.' };
+    }
+  }
+
+  const projects = listProjects();
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+  const evidenceByProject = new Map<string, { title: string; client: string; notes: string[] }>();
+
+  const addNote = (projectId: string | null, note: string) => {
+    if (!projectId) return;
+    const p = projectMap.get(projectId);
+    if (!p) return;
+    const clean = note.trim();
+    if (!clean) return;
+    const entry = evidenceByProject.get(projectId) || {
+      title: p.title,
+      client: p.client || 'Internal',
+      notes: [],
+    };
+    if (entry.notes.length < 12) entry.notes.push(clean.slice(0, 320));
+    evidenceByProject.set(projectId, entry);
+  };
+
+  // 1. Luke's recent Needs-you text answers
+  const allItems = listNeedsYouItems({ limit: 150 }).items;
+  for (const it of allItems) {
+    if (it.state !== 'answered' || !it.answered_text?.trim()) continue;
+    const ts = it.answered_at ? new Date(it.answered_at).getTime() : 0;
+    if (ts < cutoffMs) continue;
+    addNote(it.project_id, `[Needs-you reply on "${it.title}"] ${it.answered_text}`);
+  }
+
+  // 2. Hace review summaries & pinned/video comments
+  for (const rev of listAllHaceReviews(120)) {
+    const ts = rev.decided_at ? new Date(rev.decided_at).getTime() : 0;
+    if (ts < cutoffMs) continue;
+    if (rev.summary?.trim()) {
+      addNote(rev.project_id, `[Hace Round ${rev.round_number} summary] ${rev.summary}`);
+    }
+    for (const c of (rev.comments || []).slice(0, 6)) {
+      if (c.text?.trim()) {
+        addNote(rev.project_id, `[Hace comment] ${c.text}`);
+      }
+    }
+  }
+
+  // 3. Multi-attempt stage friction
+  for (const proj of projects) {
+    for (const st of listStages(proj.id)) {
+      const ts = st.updated_at ? new Date(st.updated_at).getTime() : 0;
+      if (ts < cutoffMs) continue;
+      if (st.attempt_count >= 2 && st.review_summary?.trim()) {
+        addNote(
+          proj.id,
+          `[Retried stage "${st.title}" (${st.attempt_count} attempts)] ${st.review_summary.slice(0, 220)}`
+        );
+      }
+    }
+  }
+
+  const scannedProjects = evidenceByProject.size;
+  setMetaValue('meta_review_last_run_at', nowIso());
+
+  // Strict cross-project guard: never propose studio rules from a single project!
+  if (scannedProjects < 2) {
+    return {
+      proposals: [],
+      scannedProjects,
+      skippedReason: `Need feedback across at least 2 distinct projects in the last ${lookbackDays} days (found ${scannedProjects}).`,
+    };
+  }
+
+  const existingRules = listStudioRules();
+  const existingPending = listMetaProposals('pending');
+  const alreadyCovered = [
+    ...existingRules.map((r) => `- [Saved] ${r.title}: ${r.body}`),
+    ...existingPending.map((p) => `- [Already proposed] ${p.title}: ${p.body}`),
+  ].join('\n');
+
+  const corpus = Array.from(evidenceByProject.values())
+    .map(
+      (entry) =>
+        `### Project: ${entry.title} (Client: ${entry.client})\n${entry.notes.map((n) => `- ${n}`).join('\n')}`
+    )
+    .join('\n\n');
+
+  const systemPrompt = `You run a high-signal weekly Meta-Review for Luke's creative & dev studio.
+Your job is to spot ONLY genuine, repeated cross-project patterns — NEVER one-off deliverable tweaks!
+
+STRICT ANTI-OVERCORRECTION RULES:
+1. Propose 0 to 3 candidate rules ONLY when the SAME underlying pattern or preference appeared in AT LEAST 2 DISTINCT PROJECTS below. If no pattern clearly repeats across 2+ projects, return {"proposals": []}.
+2. IGNORE one-off deliverable notes, client-specific temporary file paths, specific asset/track names, and anything already listed in Existing Rules.
+3. Frame every proposal as a flexible principle + clear exit criteria + a brief "Exception / when to skip:" clause so agents NEVER overcorrect rigidly. Never hardcode review round counts.
+4. If a pattern seems tied to a temporary tool or workflow, include a suggested_review_by date (YYYY-MM-DD, ~30–60 days out); otherwise null.
+5. Return ONLY valid JSON matching:
+{
+  "proposals": [
+    {
+      "scope": "studio | client",
+      "client": "",
+      "title": "short plain-English title (under 65 chars)",
+      "body": "concise principle + when to skip / exception (under 280 chars)",
+      "evidence": ["Exact Project Title 1", "Exact Project Title 2"],
+      "suggested_review_by": null
+    }
+  ]
+}`;
+
+  const res = await generateCompletion({
+    role: 'orchestrator_plan',
+    system: systemPrompt,
+    prompt: `Existing Rules & Pending Proposals (do NOT duplicate):\n${alreadyCovered || '(None yet)'}\n\nRecent Cross-Project Feedback (last ${lookbackDays} days across ${scannedProjects} projects):\n${corpus.slice(0, 14_000)}`,
+    maxTokens: 1200,
+  });
+
+  if (!res?.text) {
+    return { proposals: [], scannedProjects, skippedReason: 'No model output returned.' };
+  }
+
+  let parsed: { proposals?: Array<Record<string, unknown>> } | null = null;
+  try {
+    const cleaned = res.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      parsed = JSON.parse(cleaned.slice(start, end + 1)) as { proposals?: Array<Record<string, unknown>> };
+    }
+  } catch {
+    return { proposals: [], scannedProjects, skippedReason: 'Could not parse meta-review output.' };
+  }
+
+  const created: MetaProposal[] = [];
+  const existingTitles = new Set([
+    ...existingRules.map((r) => r.title.toLowerCase()),
+    ...existingPending.map((p) => p.title.toLowerCase()),
+  ]);
+
+  for (const raw of (parsed?.proposals || []).slice(0, 3)) {
+    const title = String(raw.title || '').trim();
+    const body = String(raw.body || '').trim();
+    const evidence = Array.isArray(raw.evidence)
+      ? Array.from(new Set(raw.evidence.map((e) => String(e || '').trim()).filter(Boolean)))
+      : [];
+    // Enforce Rule of 2+ distinct projects in code, not just prompt!
+    if (!title || !body || evidence.length < 2) continue;
+    if (existingTitles.has(title.toLowerCase())) continue;
+    existingTitles.add(title.toLowerCase());
+
+    const scope = raw.scope === 'client' ? 'client' : 'studio';
+    const client = scope === 'client' ? String(raw.client || '').trim() : '';
+    const suggestedReviewBy =
+      typeof raw.suggested_review_by === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.suggested_review_by.trim())
+        ? raw.suggested_review_by.trim()
+        : null;
+
+    created.push(
+      createMetaProposal({
+        scope,
+        client,
+        title,
+        body,
+        evidence,
+        suggested_review_by: suggestedReviewBy,
+      })
+    );
+  }
+
+  if (created.length > 0) {
+    const summaryLines = created.map(
+      (p, i) => `${i + 1}. ${p.title} (seen in ${p.evidence.join(' & ')})\n   ${p.body}`
+    );
+    const card = createNeedsYouItem({
+      project_id: null,
+      stage_id: null,
+      kind: 'agent_ask',
+      title: `Studio check-in: ${created.length} suggested rule${created.length === 1 ? '' : 's'}`,
+      body: `Spotted ${created.length} repeated pattern${created.length === 1 ? '' : 's'} across ${scannedProjects} recent projects:\n\n${summaryLines.join('\n\n')}\n\nReview individually in Studio → Rules & Facts, or pick an action below.`,
+      risk: 'low',
+      machine: os.hostname(),
+      options: [
+        { id: 'review_in_studio', label: 'Review individually in Studio', style: 'primary' },
+        { id: 'approve_all', label: `Save all ${created.length} as rules`, style: 'default' },
+        { id: 'dismiss_all', label: 'Dismiss all', style: 'destructive' },
+      ],
+      answer_mode: 'phone',
+      expires_at: hoursFromNowIso(24 * 7),
+      meta: {
+        meta_review_proposal_ids: created.map((c) => c.id),
+      },
+    });
+    eventBus.publish({ type: 'item.updated', itemId: card.id });
+    logActivity(
+      'orchestrator',
+      'meta.review_completed',
+      `Weekly Meta-Review proposed ${created.length} cross-project improvement(s) from ${scannedProjects} projects.`,
+      null,
+      { count: created.length, scannedProjects }
+    );
+  }
+
+  return { proposals: created, scannedProjects };
+}
+
+let metaReviewTimer: ReturnType<typeof setInterval> | null = null;
+
+export function startMetaReviewScheduler(intervalMs = 6 * 3600_000): void {
+  if (metaReviewTimer) return;
+  metaReviewTimer = setInterval(() => {
+    void runStudioMetaReview({ lookbackDays: 14, force: false }).catch((err) => {
+      console.error('[meta-review] Scheduler error:', (err as Error).message);
+    });
+  }, intervalMs);
 }
