@@ -88,6 +88,10 @@ import { workerHub, type WorkerUploadedFile } from './worker-hub.js';
 import { helperHubService } from './helper-hub-service.js';
 import { ensureClientAndProjectWorkspace } from './clients-sync.js';
 import {
+  mirrorRelayRulesToSkillsRepo,
+  writeProjectCloseoutToRecord,
+} from './github-sync.js';
+import {
   ensureDownloadedIfNeeded,
   extractStageArtifactsFromSummary,
   getMimeType,
@@ -2332,9 +2336,17 @@ export function completeProject(projectId: string): void {
   );
   logActivity('orchestrator', 'project.completed', 'Finished the project.', project.id);
   eventBus.publish({ type: 'project.updated', projectId: project.id });
+  const completedProject = getProjectWithStages(project.id);
+  if (completedProject) {
+    try {
+      writeProjectCloseoutToRecord(completedProject);
+    } catch (err) {
+      console.warn('[github-sync] project-record closeout skipped:', (err as Error).message);
+    }
+  }
   void dispatchWebhookEvent(
     'project.completed',
-    { project: getProjectWithStages(project.id) },
+    { project: completedProject },
     project.callback_url
   );
 }
@@ -2429,6 +2441,11 @@ export async function handleNeedsYouAnswer(params: {
       item.project_id,
       { ruleId: createdRule.id, itemId: item.id }
     );
+    try {
+      mirrorRelayRulesToSkillsRepo(listStudioRules());
+    } catch {
+      // Non-fatal
+    }
   }
 
   void dispatchWebhookEvent(
@@ -5506,6 +5523,11 @@ export function approveMetaProposal(
     null,
     { proposalId: id, ruleId: rule.id }
   );
+  try {
+    mirrorRelayRulesToSkillsRepo(listStudioRules());
+  } catch {
+    // Non-fatal
+  }
   eventBus.publish({ type: 'project.updated', projectId: 'rules' });
   return { proposal, rule };
 }

@@ -43,6 +43,7 @@ import {
   startProjectPipeline,
 } from '../services/orchestrator.js';
 import { eventBus } from '../services/event-bus.js';
+import { mirrorRelayRulesToSkillsRepo } from '../services/github-sync.js';
 import type { NeedsYouItem, ProjectAttachment } from '../../shared/types.js';
 
 export const yuehRouter = Router();
@@ -1033,6 +1034,11 @@ yuehRouter.post('/rules', requireYuehAuth, (req, res) => {
     body,
     review_by: typeof req.body?.review_by === 'string' && req.body.review_by.trim() ? req.body.review_by.trim() : null,
   });
+  try {
+    mirrorRelayRulesToSkillsRepo(listStudioRules());
+  } catch {
+    // Non-fatal
+  }
   res.status(201).json({ rule });
 });
 

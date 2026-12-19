@@ -99,6 +99,7 @@ import {
   resolveStageDeliverables,
 } from '../services/dropbox-preview.js';
 import { getHaceStatusInfo, pingHace } from '../services/hace.js';
+import { mirrorRelayRulesToSkillsRepo } from '../services/github-sync.js';
 import type { AppSettings, IntegrationKey } from '../../shared/types.js';
 
 export const apiRouter = Router();
@@ -1001,6 +1002,11 @@ apiRouter.post('/rules', (req, res) => {
     enabled: req.body?.enabled !== false,
     source_item_id: typeof req.body?.source_item_id === 'string' ? req.body.source_item_id : null,
   });
+  try {
+    mirrorRelayRulesToSkillsRepo(listStudioRules());
+  } catch {
+    // Non-fatal
+  }
   eventBus.publish({ type: 'project.updated', projectId: 'rules' });
   res.status(201).json({ rule });
 });
@@ -1010,6 +1016,11 @@ apiRouter.patch('/rules/:id', (req, res) => {
   if (!updated) {
     res.status(404).json({ error: 'Rule not found' });
     return;
+  }
+  try {
+    mirrorRelayRulesToSkillsRepo(listStudioRules());
+  } catch {
+    // Non-fatal
   }
   eventBus.publish({ type: 'project.updated', projectId: 'rules' });
   res.json({ rule: updated });
@@ -1021,6 +1032,11 @@ apiRouter.delete('/rules/:id', (req, res) => {
     return;
   }
   deleteStudioRule(String(req.params.id));
+  try {
+    mirrorRelayRulesToSkillsRepo(listStudioRules());
+  } catch {
+    // Non-fatal
+  }
   eventBus.publish({ type: 'project.updated', projectId: 'rules' });
   res.json({ ok: true });
 });

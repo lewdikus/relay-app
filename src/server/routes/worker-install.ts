@@ -264,14 +264,41 @@ function findGitRoot(startDir) {
   return null;
 }
 
+let skillsSyncInFlight = false;
 function syncSkillsRepo() {
+  if (skillsSyncInFlight) return;
   try {
     const env = buildEnv();
+    const base = expandHome(config.skillsDir || '~/Developer/skills/skills');
+    const repoRoot = findGitRoot(base) || expandHome('~/Developer/skills');
+    if (!repoRoot || !fs.existsSync(repoRoot)) return;
+    const syncScript = path.join(repoRoot, 'sync.sh');
+    if (fs.existsSync(syncScript)) {
+      skillsSyncInFlight = true;
+      const child = spawn('/bin/bash', [syncScript], {
+        env: { ...env, GIT_TERMINAL_PROMPT: '0' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let out = '';
+      child.stdout.on('data', (b) => { out += b.toString(); });
+      child.stderr.on('data', (b) => { out += b.toString(); });
+      const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch {} }, 45_000);
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        skillsSyncInFlight = false;
+        if (code === 0) {
+          console.log(\`[worker:\${config.agentId}] Skills & project-record synced via sync.sh (\${repoRoot}).\${out.trim() ? ' ' + out.trim() : ''}\`);
+        } else if (out.trim()) {
+          console.warn(\`[worker:\${config.agentId}] sync.sh exited \${code}: \${out.trim()}\`);
+        }
+      });
+      child.on('error', () => { clearTimeout(timer); skillsSyncInFlight = false; });
+      return;
+    }
+
     const gitBin = resolveBin('git', env);
     if (!hasBin('git', env)) return;
-    const base = expandHome(config.skillsDir || '~/Developer/skills/skills');
-    const repoRoot = findGitRoot(base);
-    if (!repoRoot) return;
+    skillsSyncInFlight = true;
     const statusChild = spawn(gitBin, ['-C', repoRoot, 'status', '--porcelain'], {
       env,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -279,18 +306,24 @@ function syncSkillsRepo() {
     let stOut = '';
     statusChild.stdout.on('data', (b) => { stOut += b.toString(); });
     statusChild.on('close', (code) => {
-      if (code !== 0 || stOut.trim()) return; // skip if dirty or error
+      if (code !== 0 || stOut.trim()) { skillsSyncInFlight = false; return; }
       const pullChild = spawn(gitBin, ['-C', repoRoot, 'pull', '--ff-only', '--quiet'], {
         env,
         stdio: ['ignore', 'ignore', 'pipe'],
       });
       pullChild.on('close', (pCode) => {
+        skillsSyncInFlight = false;
         if (pCode === 0) {
           console.log(\`[worker:\${config.agentId}] Skills repo synced (\${repoRoot}).\`);
+          if (fs.existsSync(syncScript)) syncSkillsRepo();
         }
       });
+      pullChild.on('error', () => { skillsSyncInFlight = false; });
     });
-  } catch {}
+    statusChild.on('error', () => { skillsSyncInFlight = false; });
+  } catch {
+    skillsSyncInFlight = false;
+  }
 }
 
 function collectReviewEvidence(cwd, writeScope, clientsDir, startedAtMs, env) {
@@ -796,6 +829,8 @@ function runTask(msg) {
   child.on('error', (err) => {
     activeProcs.delete(taskId);
     releaseTaskSlot(taskId);
+    // Keep skills + project-record synced across Macs after each completed task
+    syncSkillsRepo();
     try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
     safeSend({ type: 'task.error', taskId, error: \`Failed to launch \${bin}: \${err.message}\` });
   });
@@ -803,6 +838,8 @@ function runTask(msg) {
   child.on('close', async (code) => {
     activeProcs.delete(taskId);
     releaseTaskSlot(taskId);
+    // Keep skills + project-record synced across Macs after each completed task
+    syncSkillsRepo();
     if (useCodexJson && codexNdjsonBuf.trim().startsWith('{')) {
       try {
         const ev = JSON.parse(codexNdjsonBuf.trim());
@@ -1508,7 +1545,7 @@ async function startHelperMessagePump() {
 }
 
 syncSkillsRepo();
-setInterval(syncSkillsRepo, 6 * 60 * 60 * 1000);
+setInterval(syncSkillsRepo, 30 * 60 * 1000);
 connect();
 void startHelperMessagePump();
 `;
@@ -2588,7 +2625,33 @@ def main():
         retry = min(retry * 1.5, 15.0)
 
 
+def sync_skills_repo():
+    try:
+        env = build_env()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        skills_dir = os.path.expanduser(CONFIG.get("skillsDir") or "~/Developer/skills/skills")
+        repo_root = skills_dir
+        while repo_root and repo_root != os.path.dirname(repo_root):
+            if os.path.isdir(os.path.join(repo_root, ".git")):
+                break
+            repo_root = os.path.dirname(repo_root)
+        if not os.path.isdir(os.path.join(repo_root, ".git")):
+            repo_root = os.path.expanduser("~/Developer/skills")
+        sync_script = os.path.join(repo_root, "sync.sh")
+        if os.path.isfile(sync_script):
+            subprocess.run(["/bin/bash", sync_script], env=env, timeout=45, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _skills_sync_loop():
+    while True:
+        sync_skills_repo()
+        time.sleep(1800)
+
+
 if __name__ == "__main__":
+    threading.Thread(target=_skills_sync_loop, daemon=True).start()
     main()
 `;
 
@@ -3196,7 +3259,33 @@ def main():
             return
 
 
+def sync_skills_repo():
+    try:
+        env = build_env()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        skills_dir = os.path.expanduser(CONFIG.get("skillsDir") or "~/Developer/skills/skills")
+        repo_root = skills_dir
+        while repo_root and repo_root != os.path.dirname(repo_root):
+            if os.path.isdir(os.path.join(repo_root, ".git")):
+                break
+            repo_root = os.path.dirname(repo_root)
+        if not os.path.isdir(os.path.join(repo_root, ".git")):
+            repo_root = os.path.expanduser("~/Developer/skills")
+        sync_script = os.path.join(repo_root, "sync.sh")
+        if os.path.isfile(sync_script):
+            subprocess.run(["/bin/bash", sync_script], env=env, timeout=45, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _skills_sync_loop():
+    while True:
+        sync_skills_repo()
+        time.sleep(1800)
+
+
 if __name__ == "__main__":
+    threading.Thread(target=_skills_sync_loop, daemon=True).start()
     main()
 `;
 
