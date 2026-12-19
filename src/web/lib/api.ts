@@ -13,8 +13,14 @@ import type {
   OutboundWebhook,
   ProjectAttachment,
   ProjectBrief,
+  ProjectSchedule,
+  ProjectTemplate,
   ProjectWithStages,
+  ScheduleCadence,
   StageRecord,
+  StudioDigest,
+  StudioRule,
+  UsageAnalyticsReport,
 } from '@shared/types';
 
 export interface UiSettings extends AppSettings {
@@ -35,6 +41,9 @@ export interface BootstrapPayload {
   webhooks: OutboundWebhook[];
   haceStatus?: HaceStatusInfo;
   haceReviews?: HaceReviewRecord[];
+  rules?: StudioRule[];
+  templates?: ProjectTemplate[];
+  schedules?: ProjectSchedule[];
   simulatedAgents: string[];
   hubHost: string;
   hubPort: number;
@@ -246,11 +255,124 @@ export const api = {
     req<ClientsDirListing>(`/api/clients-dir?path=${encodeURIComponent(relPath)}`),
 
   // Needs you
-  answerItem: (itemId: string, body: { option_id: string; text?: string }) =>
+  answerItem: (
+    itemId: string,
+    body: {
+      option_id: string;
+      text?: string;
+      save_rule?: {
+        scope?: 'studio' | 'client';
+        client?: string;
+        title?: string;
+        body?: string;
+        review_by?: string | null;
+      };
+    }
+  ) =>
     req<{ ok: true; item: NeedsYouItem; project: ProjectWithStages | null }>(
       `/api/items/${itemId}/answer`,
       { method: 'POST', body: JSON.stringify(body) }
     ),
+
+  // Priority & Client-facing Hace
+  setProjectPriority: (projectId: string, priority: 0 | 1 | 2) =>
+    req<{ project: ProjectWithStages }>(`/api/projects/${projectId}/priority`, {
+      method: 'POST',
+      body: JSON.stringify({ priority }),
+    }),
+
+  sendStageToClientHace: (projectId: string, stageId: string, email: string) =>
+    req<{ review: HaceReviewRecord; project: ProjectWithStages | null }>(
+      `/api/projects/${projectId}/stages/${stageId}/hace-client-review`,
+      { method: 'POST', body: JSON.stringify({ email }) }
+    ),
+
+  // Studio Rules & Client Facts
+  listRules: () => req<{ rules: StudioRule[] }>('/api/rules'),
+
+  createRule: (body: {
+    scope: 'studio' | 'client';
+    client?: string;
+    title: string;
+    body: string;
+    review_by?: string | null;
+  }) =>
+    req<{ rule: StudioRule }>('/api/rules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateRule: (id: string, body: Partial<StudioRule>) =>
+    req<{ rule: StudioRule }>(`/api/rules/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteRule: (id: string) => req<{ ok: boolean }>(`/api/rules/${id}`, { method: 'DELETE' }),
+
+  // Templates & Recurring Schedules
+  listTemplates: () => req<{ templates: ProjectTemplate[] }>('/api/templates'),
+
+  saveProjectAsTemplate: (
+    projectId: string,
+    body?: { name?: string; description?: string; client?: string }
+  ) =>
+    req<{ template: ProjectTemplate }>(`/api/projects/${projectId}/save-template`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  deleteTemplate: (id: string) =>
+    req<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
+
+  launchTemplate: (
+    id: string,
+    body?: {
+      title?: string;
+      client?: string;
+      direction?: string;
+      priority?: 0 | 1 | 2;
+      auto_start?: boolean;
+    }
+  ) =>
+    req<{ project: ProjectWithStages }>(`/api/templates/${id}/launch`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  listSchedules: () => req<{ schedules: ProjectSchedule[] }>('/api/schedules'),
+
+  createSchedule: (body: {
+    name: string;
+    template_id: string;
+    client?: string;
+    cadence: ScheduleCadence;
+    day_of_week?: number | null;
+    day_of_month?: number | null;
+    time_hhmm: string;
+    auto_start: boolean;
+  }) =>
+    req<{ schedule: ProjectSchedule }>('/api/schedules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateSchedule: (id: string, body: Partial<ProjectSchedule>) =>
+    req<{ schedule: ProjectSchedule }>(`/api/schedules/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteSchedule: (id: string) =>
+    req<{ ok: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
+
+  // Usage Analytics & Studio Digest
+  getUsageAnalytics: (window: '7d' | '30d' | 'all' = '30d') =>
+    req<{ analytics: UsageAnalyticsReport; helper_usage: HelperUsageSummary }>(
+      `/api/analytics/usage?window=${window}`
+    ),
+
+  getStudioDigest: () => req<{ digest: StudioDigest }>('/api/digest'),
 
   withdrawItem: (itemId: string) =>
     req<{ item: NeedsYouItem }>(`/api/items/${itemId}/withdraw`, { method: 'POST' }),

@@ -76,6 +76,8 @@ export interface ProjectBrief {
   deliverables: string[];
   out_of_scope: string[];
   notes: string;
+  preflight_questions?: string[];
+  preflight_answers?: string;
   requirements_html?: string;
   success_criteria_html?: string;
 }
@@ -127,6 +129,7 @@ export interface ProjectRecord {
   execution_mode: 'team' | 'single';
   single_agent_id: string | null;
   state: ProjectState;
+  priority: 0 | 1 | 2;
   risk_tier: RiskTier;
   team_overrides: string;
   brief: ProjectBrief | null;
@@ -385,6 +388,7 @@ export interface HaceReviewRecord {
   project_id: string;
   stage_id: string;
   mode: 'real' | 'test';
+  audience: 'internal' | 'client';
   round_number: number;
   previous_review_id: string | null;
   status: 'uploading' | 'open' | 'completed' | 'expired' | 'canceled';
@@ -520,4 +524,170 @@ export interface HelperUsageSummary {
   per_agent: HelperUsageRow[];
   plans: Array<Record<string, unknown>>;
   basis_note: string;
+}
+
+// ---------- Studio Rules & Client Facts (empty by default, opt-in) ----------
+
+export interface StudioRule {
+  id: string;
+  scope: 'studio' | 'client';
+  client: string;
+  title: string;
+  body: string;
+  review_by: string | null;
+  enabled: boolean;
+  source_item_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+// ---------- Project Templates & Recurring Schedules (empty by default, opt-in) ----------
+
+export interface TemplateStageSpec {
+  title: string;
+  description: string;
+  owner: string;
+  deliverables: string[];
+  requires_approval: boolean;
+  risk_tier: RiskTier;
+  role: string;
+  effort: EffortLevel;
+  write_scope: string;
+  model_hint?: string | null;
+  provider_hint?: string | null;
+}
+
+export interface ProjectTemplate {
+  id: string;
+  name: string;
+  description: string;
+  client: string;
+  direction: string;
+  risk_tier: RiskTier;
+  execution_mode: 'team' | 'single';
+  single_agent_id: string | null;
+  stages: TemplateStageSpec[];
+  source_project_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ScheduleCadence = 'daily' | 'weekly' | 'biweekly' | 'monthly';
+
+export interface ProjectSchedule {
+  id: string;
+  name: string;
+  template_id: string;
+  client: string;
+  cadence: ScheduleCadence;
+  day_of_week: number | null;
+  day_of_month: number | null;
+  time_hhmm: string;
+  auto_start: boolean;
+  enabled: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+// ---------- Spend, Usage & Retry Analytics ----------
+
+export interface UsageAnalyticsTotals {
+  stages_total: number;
+  stages_completed: number;
+  stages_retried: number;
+  total_attempts: number;
+  review_rounds: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+}
+
+export interface UsageBreakdownRow {
+  key: string;
+  label: string;
+  sublabel?: string;
+  stages: number;
+  retried: number;
+  attempts: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number;
+}
+
+export interface RetriedStageRow {
+  project_id: string;
+  project_title: string;
+  stage_id: string;
+  stage_title: string;
+  owner: string;
+  attempts: number;
+  reviews: number;
+  cost_usd: number;
+  state: StageState;
+}
+
+export interface UsageAnalyticsReport {
+  window: '7d' | '30d' | 'all';
+  generated_at: string;
+  totals: UsageAnalyticsTotals;
+  by_project: UsageBreakdownRow[];
+  by_agent: UsageBreakdownRow[];
+  by_model: UsageBreakdownRow[];
+  top_retried_stages: RetriedStageRow[];
+}
+
+// ---------- Studio Daily Digest ----------
+
+export interface StudioDigest {
+  generated_at: string;
+  headline: string;
+  waiting_on_luke: Array<{
+    id: string;
+    project_id: string | null;
+    project_title: string | null;
+    kind: string;
+    title: string;
+    created_at: string;
+    hace_url?: string | null;
+  }>;
+  running_now: Array<{
+    project_id: string;
+    project_title: string;
+    priority: 0 | 1 | 2;
+    stage_id: string;
+    stage_title: string;
+    owner: string;
+    state: StageState;
+  }>;
+  queued_next: Array<{
+    project_id: string;
+    project_title: string;
+    priority: 0 | 1 | 2;
+    stage_id: string;
+    stage_title: string;
+    owner: string;
+  }>;
+  shipped_last_24h: Array<{
+    project_id: string;
+    project_title: string;
+    client: string;
+    completed_at: string;
+  }>;
+  rules_due_for_review: Array<{
+    id: string;
+    scope: 'studio' | 'client';
+    client: string;
+    title: string;
+    review_by: string;
+  }>;
+  agents: Array<{
+    id: string;
+    name: string;
+    status: AgentStatus;
+  }>;
+  spend_7d_usd: number;
 }

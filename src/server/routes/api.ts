@@ -9,15 +9,25 @@ import {
   createApiKey,
   createOutboundWebhook,
   createPairingCode,
+  createProjectSchedule,
+  createProjectTemplate,
+  createStudioRule,
+  createTemplateFromProject,
   deleteAgent,
   deleteOutboundWebhook,
   deleteProject,
+  deleteProjectSchedule,
+  deleteProjectTemplate,
   deleteStage,
+  deleteStudioRule,
   getAgent,
   getProject,
+  getProjectSchedule,
+  getProjectTemplate,
   getProjectWithStages,
   getSettings,
   getStage,
+  getStudioRule,
   listActivity,
   listAgents,
   listAllHaceReviews,
@@ -26,8 +36,11 @@ import {
   listChatTurns,
   listNeedsYouItems,
   listOutboundWebhooks,
+  listProjectSchedules,
+  listProjectTemplates,
   listProjects,
   listStages,
+  listStudioRules,
   makeId,
   recordUploadedFile,
   redeemAgentConnectCode,
@@ -36,16 +49,22 @@ import {
   UPLOADS_DIR,
   updateAgent,
   updateProject,
+  updateProjectSchedule,
+  updateProjectTemplate,
   updateSettings,
   updateStage,
+  updateStudioRule,
   withdrawItem,
 } from '../db/index.js';
 import {
   applyHaceReviewPoll,
   approveStageManually,
+  buildStudioDigest,
+  buildUsageAnalytics,
   cancelChatTurn,
   cancelStageHaceReview,
   copyProject,
+  createProjectFromTemplate,
   handleNeedsYouAnswer,
   intakeProject,
   moveStageAgent,
@@ -54,7 +73,9 @@ import {
   runIndependentReview,
   runStage,
   runStageAlternateProvider,
+  sendStageToClientHace,
   sendStageToHace,
+  setProjectPriority,
   skipStageManually,
   startChatTurn,
   startProjectPipeline,
@@ -136,6 +157,9 @@ apiRouter.get('/bootstrap', (_req, res) => {
     webhooks: listOutboundWebhooks(),
     haceStatus: getHaceStatusInfo(),
     haceReviews: listAllHaceReviews(100),
+    rules: listStudioRules(),
+    templates: listProjectTemplates(),
+    schedules: listProjectSchedules(),
     simulatedAgents: workerHub.getSimulatedAgentIds(),
     hubHost: os.hostname(),
     hubPort: port,
@@ -571,6 +595,17 @@ apiRouter.post('/items/:id/answer', async (req, res) => {
     text: typeof req.body?.text === 'string' ? req.body.text : undefined,
     device: 'relay-web',
     nonce: typeof req.body?.nonce === 'string' ? req.body.nonce : undefined,
+    save_rule:
+      req.body?.save_rule && typeof req.body.save_rule === 'object'
+        ? {
+            scope: req.body.save_rule.scope === 'client' ? 'client' : 'studio',
+            client: typeof req.body.save_rule.client === 'string' ? req.body.save_rule.client : undefined,
+            title: typeof req.body.save_rule.title === 'string' ? req.body.save_rule.title : undefined,
+            body: typeof req.body.save_rule.body === 'string' ? req.body.save_rule.body : undefined,
+            review_by:
+              typeof req.body.save_rule.review_by === 'string' ? req.body.save_rule.review_by : null,
+          }
+        : undefined,
   });
   if (!result.ok) {
     res.status(result.code).json({ error: result.error });
@@ -900,4 +935,227 @@ apiRouter.post('/computers/:id/switches/off', (req, res) => {
     : [];
   const [code, payload] = helperHubService.switchesOff(String(req.params.id), switches);
   res.status(code).json(payload);
+});
+
+// ---------- Project Priority & Client-Facing Hace Delivery ----------
+
+apiRouter.post('/projects/:id/priority', (req, res) => {
+  const raw = Number(req.body?.priority ?? 0);
+  const priority = (raw >= 2 ? 2 : raw === 1 ? 1 : 0) as 0 | 1 | 2;
+  const project = setProjectPriority(String(req.params.id), priority);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({ project });
+});
+
+apiRouter.post('/projects/:id/stages/:stageId/hace-client-review', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim();
+    const expiresDays = req.body?.expires_days ? Number(req.body.expires_days) : undefined;
+    const result = await sendStageToClientHace({
+      projectId: String(req.params.id),
+      stageId: String(req.params.stageId),
+      email,
+      expiresDays,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// ---------- Studio Rules & Client Facts (empty by default, opt-in) ----------
+
+apiRouter.get('/rules', (req, res) => {
+  const scope = req.query.scope === 'studio' || req.query.scope === 'client' ? req.query.scope : undefined;
+  const client = typeof req.query.client === 'string' ? req.query.client : undefined;
+  res.json({ rules: listStudioRules({ scope, client }) });
+});
+
+apiRouter.post('/rules', (req, res) => {
+  const title = String(req.body?.title || '').trim();
+  const body = String(req.body?.body || '').trim();
+  if (!title || !body) {
+    res.status(400).json({ error: 'Title and rule text are required.' });
+    return;
+  }
+  const scope = req.body?.scope === 'client' ? 'client' : 'studio';
+  const client = scope === 'client' ? String(req.body?.client || '').trim() : '';
+  if (scope === 'client' && !client) {
+    res.status(400).json({ error: 'Client name is required for client-scoped facts.' });
+    return;
+  }
+  const rule = createStudioRule({
+    scope,
+    client,
+    title,
+    body,
+    review_by: typeof req.body?.review_by === 'string' && req.body.review_by.trim() ? req.body.review_by.trim() : null,
+    enabled: req.body?.enabled !== false,
+    source_item_id: typeof req.body?.source_item_id === 'string' ? req.body.source_item_id : null,
+  });
+  eventBus.publish({ type: 'project.updated', projectId: 'rules' });
+  res.status(201).json({ rule });
+});
+
+apiRouter.patch('/rules/:id', (req, res) => {
+  const updated = updateStudioRule(String(req.params.id), req.body || {});
+  if (!updated) {
+    res.status(404).json({ error: 'Rule not found' });
+    return;
+  }
+  eventBus.publish({ type: 'project.updated', projectId: 'rules' });
+  res.json({ rule: updated });
+});
+
+apiRouter.delete('/rules/:id', (req, res) => {
+  if (!getStudioRule(String(req.params.id))) {
+    res.status(404).json({ error: 'Rule not found' });
+    return;
+  }
+  deleteStudioRule(String(req.params.id));
+  eventBus.publish({ type: 'project.updated', projectId: 'rules' });
+  res.json({ ok: true });
+});
+
+// ---------- Project Templates & Recurring Schedules (empty by default, opt-in) ----------
+
+apiRouter.get('/templates', (_req, res) => {
+  res.json({ templates: listProjectTemplates() });
+});
+
+apiRouter.post('/templates', (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({ error: 'Template name is required.' });
+    return;
+  }
+  const tpl = createProjectTemplate({
+    name,
+    description: String(req.body?.description || ''),
+    client: String(req.body?.client || ''),
+    direction: String(req.body?.direction || ''),
+    risk_tier: (Number(req.body?.risk_tier ?? 1) as 0 | 1 | 2),
+    execution_mode: req.body?.execution_mode === 'single' ? 'single' : 'team',
+    single_agent_id: typeof req.body?.single_agent_id === 'string' ? req.body.single_agent_id : null,
+    stages: Array.isArray(req.body?.stages) ? req.body.stages : [],
+    source_project_id: typeof req.body?.source_project_id === 'string' ? req.body.source_project_id : null,
+  });
+  res.status(201).json({ template: tpl });
+});
+
+apiRouter.post('/projects/:id/save-template', (req, res) => {
+  try {
+    const tpl = createTemplateFromProject(String(req.params.id), {
+      name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+      description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+      client: typeof req.body?.client === 'string' ? req.body.client : undefined,
+    });
+    res.status(201).json({ template: tpl });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.patch('/templates/:id', (req, res) => {
+  const tpl = updateProjectTemplate(String(req.params.id), req.body || {});
+  if (!tpl) {
+    res.status(404).json({ error: 'Template not found' });
+    return;
+  }
+  res.json({ template: tpl });
+});
+
+apiRouter.delete('/templates/:id', (req, res) => {
+  if (!getProjectTemplate(String(req.params.id))) {
+    res.status(404).json({ error: 'Template not found' });
+    return;
+  }
+  deleteProjectTemplate(String(req.params.id));
+  res.json({ ok: true });
+});
+
+apiRouter.post('/templates/:id/launch', async (req, res) => {
+  try {
+    const project = await createProjectFromTemplate({
+      templateId: String(req.params.id),
+      title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+      client: typeof req.body?.client === 'string' ? req.body.client : undefined,
+      direction: typeof req.body?.direction === 'string' ? req.body.direction : undefined,
+      links: Array.isArray(req.body?.links) ? req.body.links.map(String) : undefined,
+      priority:
+        req.body?.priority !== undefined
+          ? (Math.max(0, Math.min(2, Number(req.body.priority))) as 0 | 1 | 2)
+          : undefined,
+      autoStart: Boolean(req.body?.auto_start),
+      source: 'web',
+    });
+    res.status(201).json({ project });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.get('/schedules', (_req, res) => {
+  res.json({ schedules: listProjectSchedules() });
+});
+
+apiRouter.post('/schedules', (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  const template_id = String(req.body?.template_id || '').trim();
+  if (!name || !template_id) {
+    res.status(400).json({ error: 'Schedule name and template_id are required.' });
+    return;
+  }
+  if (!getProjectTemplate(template_id)) {
+    res.status(404).json({ error: 'Template not found' });
+    return;
+  }
+  const schedule = createProjectSchedule({
+    name,
+    template_id,
+    client: String(req.body?.client || ''),
+    cadence: req.body?.cadence,
+    day_of_week: req.body?.day_of_week !== undefined && req.body?.day_of_week !== null ? Number(req.body.day_of_week) : null,
+    day_of_month: req.body?.day_of_month !== undefined && req.body?.day_of_month !== null ? Number(req.body.day_of_month) : null,
+    time_hhmm: typeof req.body?.time_hhmm === 'string' ? req.body.time_hhmm : '09:00',
+    auto_start: Boolean(req.body?.auto_start),
+    enabled: req.body?.enabled !== false,
+  });
+  res.status(201).json({ schedule });
+});
+
+apiRouter.patch('/schedules/:id', (req, res) => {
+  const schedule = updateProjectSchedule(String(req.params.id), req.body || {});
+  if (!schedule) {
+    res.status(404).json({ error: 'Schedule not found' });
+    return;
+  }
+  res.json({ schedule });
+});
+
+apiRouter.delete('/schedules/:id', (req, res) => {
+  if (!getProjectSchedule(String(req.params.id))) {
+    res.status(404).json({ error: 'Schedule not found' });
+    return;
+  }
+  deleteProjectSchedule(String(req.params.id));
+  res.json({ ok: true });
+});
+
+// ---------- Spend, Usage & Retry Analytics + Daily Digest ----------
+
+apiRouter.get('/analytics/usage', (req, res) => {
+  const raw = String(req.query.window || '30d');
+  const win = raw === '7d' || raw === 'all' ? raw : '30d';
+  res.json({
+    analytics: buildUsageAnalytics(win),
+    helper_usage: helperHubService.getUsageSummary(),
+  });
+});
+
+apiRouter.get('/digest', (_req, res) => {
+  res.json({ digest: buildStudioDigest() });
 });

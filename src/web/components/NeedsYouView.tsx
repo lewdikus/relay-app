@@ -62,6 +62,10 @@ export function NeedsYouView({
   const [chosenOpt, setChosenOpt] = useState<string>('');
   const [optionTexts, setOptionTexts] = useState<Record<string, string>>({});
   const [otherText, setOtherText] = useState('');
+  const [preflightText, setPreflightText] = useState('');
+  const [saveAsRule, setSaveAsRule] = useState(false);
+  const [ruleScope, setRuleScope] = useState<'studio' | 'client'>('studio');
+  const [ruleReviewBy, setRuleReviewBy] = useState('');
   const [busy, setBusy] = useState(false);
   const [showFullReport, setShowFullReport] = useState(false);
   const [itemFiles, setItemFiles] = useState<DeliverableFile[]>([]);
@@ -126,10 +130,27 @@ export function NeedsYouView({
   const submitAnswer = async (item: NeedsYouItem, optionId: string, text?: string) => {
     setBusy(true);
     try {
-      await api.answerItem(item.id, { option_id: optionId, text: text?.trim() || undefined });
+      const proj = item.project_id ? projectMap.get(item.project_id) : null;
+      const trimmed = text?.trim() || undefined;
+      await api.answerItem(item.id, {
+        option_id: optionId,
+        text: trimmed,
+        save_rule:
+          saveAsRule && trimmed
+            ? {
+                scope: ruleScope === 'client' && proj?.client ? 'client' : 'studio',
+                client: ruleScope === 'client' ? proj?.client || undefined : undefined,
+                body: trimmed,
+                review_by: ruleReviewBy.trim() || null,
+              }
+            : undefined,
+      });
       setOptionTexts({});
       setOtherText('');
-      onNotify('Answer sent');
+      setPreflightText('');
+      setSaveAsRule(false);
+      setRuleReviewBy('');
+      onNotify(saveAsRule && trimmed ? 'Answer sent & saved as rule' : 'Answer sent');
       onRefresh();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not send answer');
@@ -337,11 +358,51 @@ export function NeedsYouView({
                       );
                     })()}
 
+                    {(() => {
+                      const linkedProj = selectedWaiting.project_id
+                        ? projectMap.get(selectedWaiting.project_id)
+                        : null;
+                      const metaQs = (selectedWaiting.meta as { preflight_questions?: string[] } | null)
+                        ?.preflight_questions;
+                      const preflightQs = Array.isArray(metaQs) && metaQs.length > 0
+                        ? metaQs
+                        : linkedProj?.brief?.preflight_questions || [];
+                      if (!preflightQs.length) return null;
+                      return (
+                        <div
+                          style={{
+                            border: '1px solid var(--rule)',
+                            borderRadius: 16,
+                            padding: '14px 16px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 10,
+                          }}
+                        >
+                          <span className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                            PRE-FLIGHT INPUTS (OPTIONAL — DROP LINKS/ANSWERS ONCE BEFORE STAGE 1)
+                          </span>
+                          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, lineHeight: 1.5, color: 'var(--text)' }}>
+                            {preflightQs.map((q, idx) => (
+                              <li key={idx}>{q}</li>
+                            ))}
+                          </ul>
+                          <textarea
+                            rows={2}
+                            value={preflightText}
+                            onChange={(e) => setPreflightText(e.target.value)}
+                            placeholder="Paste any missing links, logins, or answers here (optional)…"
+                            className="r-textarea"
+                          />
+                        </div>
+                      );
+                    })()}
+
                     <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 4 }}>
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => submitAnswer(selectedWaiting, 'approve')}
+                        onClick={() => submitAnswer(selectedWaiting, 'approve', preflightText)}
                         className={`r-btn-primary-lg${busy ? ' r-btn-working' : ''}`}
                       >
                         {busy && <RelayMark size={14} flip />}
@@ -952,27 +1013,101 @@ export function NeedsYouView({
                         chosenOpt === '__other__'
                           ? !otherText.trim()
                           : Boolean(selectedOpt?.input?.required && !activeText.trim());
+                      const linkedProj = selectedWaiting.project_id
+                        ? projectMap.get(selectedWaiting.project_id)
+                        : null;
                       return (
-                        <div>
-                          <button
-                            type="button"
-                            disabled={busy || !chosenOpt || missingRequiredText}
-                            onClick={() => {
-                              const targetOpt =
-                                chosenOpt === '__other__'
-                                  ? selectedWaiting.kind === 'agent_ask'
-                                    ? 'other'
-                                    : selectedWaiting.options.find((o) => o.id === 'revise')?.id ||
-                                      selectedWaiting.options.find((o) => o.id === 'retry')?.id ||
-                                      'other'
-                                  : chosenOpt;
-                              void submitAnswer(selectedWaiting, targetOpt, activeText);
-                            }}
-                            className={`r-btn-primary-lg${busy ? ' r-btn-working' : ''}`}
-                          >
-                            {busy && <RelayMark size={14} flip />}
-                            <span className="lbl">{busy ? 'Sending…' : 'Send answer'}</span>
-                          </button>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                          {activeText.trim().length > 0 && (
+                            <div
+                              style={{
+                                border: '1px solid var(--rule)',
+                                borderRadius: 14,
+                                padding: '10px 14px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 8,
+                              }}
+                            >
+                              <label
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  fontSize: 13,
+                                  color: 'var(--muted)',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={saveAsRule}
+                                  onChange={(e) => setSaveAsRule(e.target.checked)}
+                                />
+                                <span>Also save this direction as a standing rule</span>
+                              </label>
+                              {saveAsRule && (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingLeft: 22 }}>
+                                  <select
+                                    value={ruleScope}
+                                    onChange={(e) =>
+                                      setRuleScope(e.target.value === 'client' ? 'client' : 'studio')
+                                    }
+                                    style={{
+                                      padding: '5px 8px',
+                                      borderRadius: 8,
+                                      border: '1px solid var(--rule)',
+                                      background: 'var(--bg)',
+                                      color: 'var(--text)',
+                                      fontSize: 12,
+                                    }}
+                                  >
+                                    <option value="studio">Studio-wide (all projects)</option>
+                                    {linkedProj?.client && (
+                                      <option value="client">Client: {linkedProj.client}</option>
+                                    )}
+                                  </select>
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)' }}>
+                                    <span>Review by:</span>
+                                    <input
+                                      type="date"
+                                      value={ruleReviewBy}
+                                      onChange={(e) => setRuleReviewBy(e.target.value)}
+                                      style={{
+                                        padding: '4px 8px',
+                                        borderRadius: 8,
+                                        border: '1px solid var(--rule)',
+                                        background: 'var(--bg)',
+                                        color: 'var(--text)',
+                                        fontSize: 12,
+                                      }}
+                                    />
+                                  </label>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          <div>
+                            <button
+                              type="button"
+                              disabled={busy || !chosenOpt || missingRequiredText}
+                              onClick={() => {
+                                const targetOpt =
+                                  chosenOpt === '__other__'
+                                    ? selectedWaiting.kind === 'agent_ask'
+                                      ? 'other'
+                                      : selectedWaiting.options.find((o) => o.id === 'revise')?.id ||
+                                        selectedWaiting.options.find((o) => o.id === 'retry')?.id ||
+                                        'other'
+                                    : chosenOpt;
+                                void submitAnswer(selectedWaiting, targetOpt, activeText);
+                              }}
+                              className={`r-btn-primary-lg${busy ? ' r-btn-working' : ''}`}
+                            >
+                              {busy && <RelayMark size={14} flip />}
+                              <span className="lbl">{busy ? 'Sending…' : 'Send answer'}</span>
+                            </button>
+                          </div>
                         </div>
                       );
                     })()}

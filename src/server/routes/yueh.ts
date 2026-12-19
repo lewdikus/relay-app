@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   computeFileSha256,
+  createStudioRule,
   getNeedsYouItem,
   getProject,
   getProjectWithStages,
@@ -15,18 +16,28 @@ import {
   listAgents,
   listConversationTurnEvents,
   listNeedsYouItems,
+  listProjectTemplates,
   listProjects,
+  listStages,
+  listStudioRules,
   makeId,
   recordUploadedFile,
   redeemPairingCode,
   UPLOADS_DIR,
+  updateProject,
+  updateStage,
   verifyApiKey,
 } from '../db/index.js';
 import {
+  buildStudioDigest,
+  buildUsageAnalytics,
   cancelChatTurn,
+  createProjectFromTemplate,
   handleNeedsYouAnswer,
   intakeProject,
+  setProjectPriority,
   startChatTurn,
+  startProjectPipeline,
 } from '../services/orchestrator.js';
 import { eventBus } from '../services/event-bus.js';
 import type { NeedsYouItem, ProjectAttachment } from '../../shared/types.js';
@@ -489,6 +500,17 @@ async function handleAnswerRequest(rawItemId: string, req: Request, res: Respons
     device,
     answered_at: pressedAt,
     nonce,
+    save_rule:
+      req.body?.save_rule && typeof req.body.save_rule === 'object'
+        ? {
+            scope: req.body.save_rule.scope === 'client' ? 'client' : 'studio',
+            client: typeof req.body.save_rule.client === 'string' ? req.body.save_rule.client : undefined,
+            title: typeof req.body.save_rule.title === 'string' ? req.body.save_rule.title : undefined,
+            body: typeof req.body.save_rule.body === 'string' ? req.body.save_rule.body : undefined,
+            review_by:
+              typeof req.body.save_rule.review_by === 'string' ? req.body.save_rule.review_by : null,
+          }
+        : undefined,
   });
 
   if (!result.ok) {
@@ -907,4 +929,106 @@ yuehRouter.post('/agents/:agentId/turns/:turnId/cancel', requireYuehAuth, (req, 
     return;
   }
   res.json({ cancelled: true, turn_id: turn.id, status: turn.status });
+});
+
+// 11. Studio Daily Digest: GET /v0/digest
+yuehRouter.get('/digest', requireYuehAuth, (_req, res) => {
+  res.json(buildStudioDigest());
+});
+
+// 12. Spend & Usage Analytics: GET /v0/usage?window=7d|30d|all
+yuehRouter.get('/usage', requireYuehAuth, (req, res) => {
+  const raw = String(req.query.window || '7d');
+  const win = raw === '30d' || raw === 'all' ? raw : '7d';
+  res.json(buildUsageAnalytics(win));
+});
+
+// 13. Remote Project Controls: Priority / Pause / Resume
+yuehRouter.post('/projects/:id/priority', requireYuehAuth, (req, res) => {
+  const raw = Number(req.body?.priority ?? 0);
+  const priority = (raw >= 2 ? 2 : raw === 1 ? 1 : 0) as 0 | 1 | 2;
+  const project = setProjectPriority(String(req.params.id), priority);
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  res.json({ ok: true, project_id: project.id, priority: project.priority, state: project.state });
+});
+
+yuehRouter.post('/projects/:id/pause', requireYuehAuth, (req, res) => {
+  const project = updateProject(String(req.params.id), { state: 'paused' });
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  for (const st of listStages(project.id)) {
+    if (st.state === 'queued') {
+      updateStage(st.id, { state: 'pending' });
+    }
+  }
+  eventBus.publish({ type: 'project.updated', projectId: project.id });
+  res.json({ ok: true, project_id: project.id, state: 'paused' });
+});
+
+yuehRouter.post('/projects/:id/resume', requireYuehAuth, async (req, res) => {
+  try {
+    const project = await startProjectPipeline(String(req.params.id));
+    res.json({ ok: true, project_id: project.id, state: project.state });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// 14. Templates & Launch from Template (empty by default until Luke saves templates)
+yuehRouter.get('/templates', requireYuehAuth, (_req, res) => {
+  res.json({ templates: listProjectTemplates() });
+});
+
+yuehRouter.post('/projects/from-template', requireYuehAuth, async (req, res) => {
+  try {
+    const templateId = String(req.body?.template_id || '').trim();
+    if (!templateId) {
+      res.status(400).json({ error: 'template_id is required.' });
+      return;
+    }
+    const project = await createProjectFromTemplate({
+      templateId,
+      title: typeof req.body?.title === 'string' ? req.body.title : undefined,
+      client: typeof req.body?.client === 'string' ? req.body.client : undefined,
+      direction: typeof req.body?.direction === 'string' ? req.body.direction : undefined,
+      priority:
+        req.body?.priority !== undefined
+          ? (Math.max(0, Math.min(2, Number(req.body.priority))) as 0 | 1 | 2)
+          : undefined,
+      autoStart: Boolean(req.body?.auto_start),
+      source: 'yueh',
+    });
+    res.status(201).json({ ok: true, project_id: project.id, title: project.title, state: project.state });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+// 15. Studio Rules & Client Facts from Yueh (empty by default, opt-in)
+yuehRouter.get('/rules', requireYuehAuth, (_req, res) => {
+  res.json({ rules: listStudioRules() });
+});
+
+yuehRouter.post('/rules', requireYuehAuth, (req, res) => {
+  const title = String(req.body?.title || '').trim();
+  const body = String(req.body?.body || '').trim();
+  if (!title || !body) {
+    res.status(400).json({ error: 'title and body are required.' });
+    return;
+  }
+  const scope = req.body?.scope === 'client' ? 'client' : 'studio';
+  const client = scope === 'client' ? String(req.body?.client || '').trim() : '';
+  const rule = createStudioRule({
+    scope,
+    client,
+    title,
+    body,
+    review_by: typeof req.body?.review_by === 'string' && req.body.review_by.trim() ? req.body.review_by.trim() : null,
+  });
+  res.status(201).json({ rule });
 });

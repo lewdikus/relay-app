@@ -21,12 +21,17 @@ import type {
   ProjectAttachment,
   ProjectBrief,
   ProjectRecord,
+  ProjectSchedule,
+  ProjectTemplate,
   ProjectWithStages,
+  ScheduleCadence,
   StageArtifact,
   StageRecord,
   StageReviewEntry,
   StageStep,
   StatusDocSnapshot,
+  StudioRule,
+  TemplateStageSpec,
   TurnStatus,
   YuehStageSummary,
 } from '../../shared/types.js';
@@ -274,6 +279,54 @@ export function initDb(): void {
     CREATE INDEX IF NOT EXISTS idx_hace_stage ON hace_reviews(stage_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_hace_status ON hace_reviews(status);
     CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_events(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS studio_rules (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL DEFAULT 'studio',
+      client TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      review_by TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      source_item_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS project_templates (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      client TEXT NOT NULL DEFAULT '',
+      direction TEXT NOT NULL DEFAULT '',
+      risk_tier INTEGER NOT NULL DEFAULT 1,
+      execution_mode TEXT NOT NULL DEFAULT 'team',
+      single_agent_id TEXT,
+      stages TEXT NOT NULL DEFAULT '[]',
+      source_project_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS project_schedules (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      template_id TEXT NOT NULL REFERENCES project_templates(id) ON DELETE CASCADE,
+      client TEXT NOT NULL DEFAULT '',
+      cadence TEXT NOT NULL DEFAULT 'weekly',
+      day_of_week INTEGER,
+      day_of_month INTEGER,
+      time_hhmm TEXT NOT NULL DEFAULT '09:00',
+      auto_start INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_run_at TEXT,
+      next_run_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_rules_scope ON studio_rules(scope, enabled);
+    CREATE INDEX IF NOT EXISTS idx_schedules_enabled ON project_schedules(enabled, next_run_at);
   `);
 
   runColumnMigrations();
@@ -363,6 +416,8 @@ function runColumnMigrations(): void {
   ensureColumn('projects', 'status_snapshot', 'TEXT');
   ensureColumn('projects', 'reviewer_email', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('projects', 'handoff_notes', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('projects', 'priority', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('hace_reviews', 'audience', "TEXT NOT NULL DEFAULT 'internal'");
   ensureColumn('stages', 'risk_tier', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('stages', 'role', "TEXT NOT NULL DEFAULT 'builder_well_specified'");
   ensureColumn('stages', 'effort', "TEXT NOT NULL DEFAULT 'medium'");
@@ -1056,6 +1111,7 @@ function mapProject(row: Record<string, unknown>): ProjectRecord {
     execution_mode: (String(row.execution_mode || 'team') === 'single' ? 'single' : 'team'),
     single_agent_id: row.single_agent_id ? String(row.single_agent_id) : null,
     state: String(row.state) as ProjectRecord['state'],
+    priority: (Math.max(0, Math.min(2, Number(row.priority ?? 0))) as 0 | 1 | 2),
     risk_tier: (Number(row.risk_tier ?? 1) as 0 | 1 | 2),
     team_overrides: String(row.team_overrides || ''),
     brief: row.brief ? (JSON.parse(String(row.brief)) as ProjectBrief) : null,
@@ -1257,7 +1313,7 @@ export function updateProject(id: string, patch: Partial<ProjectRecord>): Projec
     UPDATE projects SET
       title = ?, direction = ?, client = ?, reviewer_email = ?, initiative_type = ?, folder_path = ?,
       initiative_owner = ?, status_snapshot = ?, handoff_notes = ?,
-      links = ?, attachments = ?, assignees = ?, state = ?, risk_tier = ?,
+      links = ?, attachments = ?, assignees = ?, state = ?, priority = ?, risk_tier = ?,
       team_overrides = ?, brief = ?, auto_advance = ?, callback_url = ?, updated_at = ?
     WHERE id = ?
   `).run(
@@ -1274,6 +1330,7 @@ export function updateProject(id: string, patch: Partial<ProjectRecord>): Projec
     JSON.stringify(merged.attachments),
     JSON.stringify(merged.assignees),
     merged.state,
+    Math.max(0, Math.min(2, Number(merged.priority ?? 0))),
     merged.risk_tier,
     merged.team_overrides || '',
     merged.brief ? JSON.stringify(merged.brief) : null,
@@ -1921,6 +1978,7 @@ function mapHaceReview(row: Record<string, unknown>): HaceReviewRecord {
     project_id: String(row.project_id),
     stage_id: String(row.stage_id),
     mode: String(row.mode || 'real') === 'test' ? 'test' : 'real',
+    audience: String(row.audience || 'internal') === 'client' ? 'client' : 'internal',
     round_number: Number(row.round_number || 1),
     previous_review_id: row.previous_review_id ? String(row.previous_review_id) : null,
     status: String(row.status || 'uploading') as HaceReviewRecord['status'],
@@ -1943,6 +2001,7 @@ export function createHaceReviewRecord(input: {
   project_id: string;
   stage_id: string;
   mode: 'real' | 'test';
+  audience?: 'internal' | 'client';
   round_number: number;
   previous_review_id?: string | null;
   status: HaceReviewRecord['status'];
@@ -1953,15 +2012,16 @@ export function createHaceReviewRecord(input: {
   const now = nowIso();
   db.prepare(`
     INSERT INTO hace_reviews (
-      id, project_id, stage_id, mode, round_number, previous_review_id,
+      id, project_id, stage_id, mode, audience, round_number, previous_review_id,
       status, decision, reviewer_email, identity, summary, comments,
       links, needs_you_item_id, decided_at, expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '[]', ?, ?, NULL, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '[]', ?, ?, NULL, ?, ?, ?)
   `).run(
     input.id,
     input.project_id,
     input.stage_id,
     input.mode,
+    input.audience === 'client' ? 'client' : 'internal',
     input.round_number,
     input.previous_review_id || null,
     input.status,
@@ -2570,4 +2630,452 @@ export function listActivity(projectId?: string, limit = 60): ActivityEvent[] {
     meta: JSON.parse(String(r.meta || '{}')),
     created_at: String(r.created_at),
   }));
+}
+
+// ---------- Studio Rules & Client Facts (empty by default, opt-in) ----------
+
+function mapStudioRule(row: Record<string, unknown>): StudioRule {
+  return {
+    id: String(row.id),
+    scope: String(row.scope || 'studio') === 'client' ? 'client' : 'studio',
+    client: String(row.client || ''),
+    title: String(row.title || ''),
+    body: String(row.body || ''),
+    review_by: row.review_by ? String(row.review_by) : null,
+    enabled: Boolean(row.enabled),
+    source_item_id: row.source_item_id ? String(row.source_item_id) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function listStudioRules(filter?: {
+  scope?: 'studio' | 'client';
+  client?: string;
+  enabledOnly?: boolean;
+}): StudioRule[] {
+  const rows = db
+    .prepare('SELECT * FROM studio_rules ORDER BY scope ASC, client ASC, created_at DESC')
+    .all() as Record<string, unknown>[];
+  let out = rows.map(mapStudioRule);
+  if (filter?.scope) out = out.filter((r) => r.scope === filter.scope);
+  if (filter?.client) {
+    const target = filter.client.trim().toLowerCase();
+    out = out.filter((r) => r.client.trim().toLowerCase() === target);
+  }
+  if (filter?.enabledOnly) out = out.filter((r) => r.enabled);
+  return out;
+}
+
+export function listActiveRulesForProject(clientName?: string | null): StudioRule[] {
+  const target = (clientName || '').trim().toLowerCase();
+  return listStudioRules({ enabledOnly: true }).filter((r) => {
+    if (r.scope === 'studio') return true;
+    if (!target) return false;
+    return r.client.trim().toLowerCase() === target;
+  });
+}
+
+export function getStudioRule(id: string): StudioRule | null {
+  const row = db.prepare('SELECT * FROM studio_rules WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapStudioRule(row) : null;
+}
+
+export function createStudioRule(input: {
+  scope?: 'studio' | 'client';
+  client?: string;
+  title: string;
+  body: string;
+  review_by?: string | null;
+  enabled?: boolean;
+  source_item_id?: string | null;
+}): StudioRule {
+  const id = makeId('rul');
+  const now = nowIso();
+  const scope = input.scope === 'client' ? 'client' : 'studio';
+  const client = scope === 'client' ? String(input.client || '').trim() : '';
+  db.prepare(`
+    INSERT INTO studio_rules (id, scope, client, title, body, review_by, enabled, source_item_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    scope,
+    client,
+    String(input.title || '').trim(),
+    String(input.body || '').trim(),
+    input.review_by ? String(input.review_by).trim() : null,
+    input.enabled === false ? 0 : 1,
+    input.source_item_id || null,
+    now,
+    now
+  );
+  return getStudioRule(id)!;
+}
+
+export function updateStudioRule(id: string, patch: Partial<StudioRule>): StudioRule | null {
+  const existing = getStudioRule(id);
+  if (!existing) return null;
+  const scope = patch.scope !== undefined ? (patch.scope === 'client' ? 'client' : 'studio') : existing.scope;
+  const client =
+    scope === 'client'
+      ? String(patch.client !== undefined ? patch.client : existing.client).trim()
+      : '';
+  const merged: StudioRule = {
+    ...existing,
+    ...patch,
+    scope,
+    client,
+    title: patch.title !== undefined ? String(patch.title).trim() : existing.title,
+    body: patch.body !== undefined ? String(patch.body).trim() : existing.body,
+    review_by:
+      patch.review_by !== undefined
+        ? patch.review_by
+          ? String(patch.review_by).trim()
+          : null
+        : existing.review_by,
+    enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : existing.enabled,
+    updated_at: nowIso(),
+  };
+  db.prepare(`
+    UPDATE studio_rules
+    SET scope = ?, client = ?, title = ?, body = ?, review_by = ?, enabled = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    merged.scope,
+    merged.client,
+    merged.title,
+    merged.body,
+    merged.review_by,
+    merged.enabled ? 1 : 0,
+    merged.updated_at,
+    id
+  );
+  return getStudioRule(id);
+}
+
+export function deleteStudioRule(id: string): boolean {
+  const res = db.prepare('DELETE FROM studio_rules WHERE id = ?').run(id);
+  return Number(res.changes) > 0;
+}
+
+// ---------- Project Templates (empty by default, opt-in) ----------
+
+function mapProjectTemplate(row: Record<string, unknown>): ProjectTemplate {
+  return {
+    id: String(row.id),
+    name: String(row.name || ''),
+    description: String(row.description || ''),
+    client: String(row.client || ''),
+    direction: String(row.direction || ''),
+    risk_tier: (Number(row.risk_tier ?? 1) as 0 | 1 | 2),
+    execution_mode: String(row.execution_mode || 'team') === 'single' ? 'single' : 'team',
+    single_agent_id: row.single_agent_id ? String(row.single_agent_id) : null,
+    stages: JSON.parse(String(row.stages || '[]')) as TemplateStageSpec[],
+    source_project_id: row.source_project_id ? String(row.source_project_id) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function listProjectTemplates(): ProjectTemplate[] {
+  const rows = db
+    .prepare('SELECT * FROM project_templates ORDER BY updated_at DESC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapProjectTemplate);
+}
+
+export function getProjectTemplate(id: string): ProjectTemplate | null {
+  const row = db.prepare('SELECT * FROM project_templates WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapProjectTemplate(row) : null;
+}
+
+export function createProjectTemplate(input: {
+  name: string;
+  description?: string;
+  client?: string;
+  direction?: string;
+  risk_tier?: 0 | 1 | 2;
+  execution_mode?: 'team' | 'single';
+  single_agent_id?: string | null;
+  stages: TemplateStageSpec[];
+  source_project_id?: string | null;
+}): ProjectTemplate {
+  const id = makeId('tpl');
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO project_templates (
+      id, name, description, client, direction, risk_tier, execution_mode,
+      single_agent_id, stages, source_project_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    String(input.name || '').trim(),
+    String(input.description || '').trim(),
+    String(input.client || '').trim(),
+    String(input.direction || '').trim(),
+    input.risk_tier ?? 1,
+    input.execution_mode === 'single' ? 'single' : 'team',
+    input.single_agent_id || null,
+    JSON.stringify(input.stages || []),
+    input.source_project_id || null,
+    now,
+    now
+  );
+  return getProjectTemplate(id)!;
+}
+
+export function updateProjectTemplate(
+  id: string,
+  patch: Partial<ProjectTemplate>
+): ProjectTemplate | null {
+  const existing = getProjectTemplate(id);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  db.prepare(`
+    UPDATE project_templates
+    SET name = ?, description = ?, client = ?, direction = ?, risk_tier = ?,
+        execution_mode = ?, single_agent_id = ?, stages = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    String(merged.name || '').trim(),
+    String(merged.description || '').trim(),
+    String(merged.client || '').trim(),
+    String(merged.direction || '').trim(),
+    merged.risk_tier,
+    merged.execution_mode === 'single' ? 'single' : 'team',
+    merged.single_agent_id || null,
+    JSON.stringify(merged.stages || []),
+    merged.updated_at,
+    id
+  );
+  return getProjectTemplate(id);
+}
+
+export function deleteProjectTemplate(id: string): boolean {
+  const res = db.prepare('DELETE FROM project_templates WHERE id = ?').run(id);
+  return Number(res.changes) > 0;
+}
+
+export function createTemplateFromProject(
+  projectId: string,
+  overrides?: { name?: string; description?: string; client?: string }
+): ProjectTemplate {
+  const proj = getProjectWithStages(projectId);
+  if (!proj) throw new Error('Project not found');
+  const stages: TemplateStageSpec[] = proj.stages.map((s) => ({
+    title: s.title,
+    description: s.description,
+    owner: s.owner,
+    deliverables: Array.isArray(s.deliverables) ? s.deliverables : [],
+    requires_approval: Boolean(s.requires_approval),
+    risk_tier: s.risk_tier,
+    role: s.role,
+    effort: s.effort,
+    write_scope: s.write_scope,
+    model_hint: s.model_hint || null,
+    provider_hint: s.provider_hint || null,
+  }));
+  return createProjectTemplate({
+    name: overrides?.name?.trim() || proj.title,
+    description: overrides?.description?.trim() || proj.brief?.summary || '',
+    client: overrides?.client !== undefined ? overrides.client.trim() : proj.client,
+    direction: proj.direction,
+    risk_tier: proj.risk_tier,
+    execution_mode: proj.execution_mode,
+    single_agent_id: proj.single_agent_id,
+    stages,
+    source_project_id: proj.id,
+  });
+}
+
+// ---------- Project Schedules (empty by default, opt-in) ----------
+
+export function computeNextScheduleRun(
+  params: {
+    cadence: ScheduleCadence;
+    day_of_week?: number | null;
+    day_of_month?: number | null;
+    time_hhmm?: string;
+  },
+  fromDate: Date = new Date()
+): string {
+  const match = String(params.time_hhmm || '09:00').match(/^(\d{1,2}):(\d{2})$/);
+  const hours = match ? Math.max(0, Math.min(23, Number(match[1]))) : 9;
+  const minutes = match ? Math.max(0, Math.min(59, Number(match[2]))) : 0;
+
+  const candidate = new Date(fromDate.getTime());
+  candidate.setSeconds(0, 0);
+  candidate.setHours(hours, minutes, 0, 0);
+
+  if (params.cadence === 'daily') {
+    if (candidate.getTime() <= fromDate.getTime()) {
+      candidate.setDate(candidate.getDate() + 1);
+    }
+    return candidate.toISOString();
+  }
+
+  if (params.cadence === 'weekly' || params.cadence === 'biweekly') {
+    const targetDow =
+      typeof params.day_of_week === 'number' && params.day_of_week >= 0 && params.day_of_week <= 6
+        ? params.day_of_week
+        : 1; // Monday default
+    let delta = (targetDow - candidate.getDay() + 7) % 7;
+    if (delta === 0 && candidate.getTime() <= fromDate.getTime()) {
+      delta = params.cadence === 'biweekly' ? 14 : 7;
+    } else if (delta === 0 && params.cadence === 'biweekly') {
+      // keep today if still in future
+    }
+    candidate.setDate(candidate.getDate() + delta);
+    return candidate.toISOString();
+  }
+
+  // monthly
+  const targetDom =
+    typeof params.day_of_month === 'number' && params.day_of_month >= 1 && params.day_of_month <= 28
+      ? params.day_of_month
+      : 1;
+  candidate.setDate(targetDom);
+  if (candidate.getTime() <= fromDate.getTime()) {
+    candidate.setMonth(candidate.getMonth() + 1, targetDom);
+  }
+  return candidate.toISOString();
+}
+
+function mapProjectSchedule(row: Record<string, unknown>): ProjectSchedule {
+  const cadenceRaw = String(row.cadence || 'weekly');
+  const cadence: ScheduleCadence =
+    cadenceRaw === 'daily' || cadenceRaw === 'biweekly' || cadenceRaw === 'monthly'
+      ? cadenceRaw
+      : 'weekly';
+  return {
+    id: String(row.id),
+    name: String(row.name || ''),
+    template_id: String(row.template_id),
+    client: String(row.client || ''),
+    cadence,
+    day_of_week: row.day_of_week !== null && row.day_of_week !== undefined ? Number(row.day_of_week) : null,
+    day_of_month: row.day_of_month !== null && row.day_of_month !== undefined ? Number(row.day_of_month) : null,
+    time_hhmm: String(row.time_hhmm || '09:00'),
+    auto_start: Boolean(row.auto_start),
+    enabled: Boolean(row.enabled),
+    last_run_at: row.last_run_at ? String(row.last_run_at) : null,
+    next_run_at: row.next_run_at ? String(row.next_run_at) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function listProjectSchedules(): ProjectSchedule[] {
+  const rows = db
+    .prepare('SELECT * FROM project_schedules ORDER BY enabled DESC, next_run_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapProjectSchedule);
+}
+
+export function getProjectSchedule(id: string): ProjectSchedule | null {
+  const row = db.prepare('SELECT * FROM project_schedules WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapProjectSchedule(row) : null;
+}
+
+export function createProjectSchedule(input: {
+  name: string;
+  template_id: string;
+  client?: string;
+  cadence?: ScheduleCadence;
+  day_of_week?: number | null;
+  day_of_month?: number | null;
+  time_hhmm?: string;
+  auto_start?: boolean;
+  enabled?: boolean;
+}): ProjectSchedule {
+  const id = makeId('sch');
+  const now = nowIso();
+  const cadence: ScheduleCadence = input.cadence || 'weekly';
+  const time_hhmm = String(input.time_hhmm || '09:00').trim();
+  const nextRun = computeNextScheduleRun({
+    cadence,
+    day_of_week: input.day_of_week ?? 1,
+    day_of_month: input.day_of_month ?? 1,
+    time_hhmm,
+  });
+  db.prepare(`
+    INSERT INTO project_schedules (
+      id, name, template_id, client, cadence, day_of_week, day_of_month,
+      time_hhmm, auto_start, enabled, last_run_at, next_run_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+  `).run(
+    id,
+    String(input.name || '').trim(),
+    input.template_id,
+    String(input.client || '').trim(),
+    cadence,
+    input.day_of_week ?? null,
+    input.day_of_month ?? null,
+    time_hhmm,
+    input.auto_start ? 1 : 0,
+    input.enabled === false ? 0 : 1,
+    nextRun,
+    now,
+    now
+  );
+  return getProjectSchedule(id)!;
+}
+
+export function updateProjectSchedule(
+  id: string,
+  patch: Partial<ProjectSchedule>
+): ProjectSchedule | null {
+  const existing = getProjectSchedule(id);
+  if (!existing) return null;
+  const merged = { ...existing, ...patch, updated_at: nowIso() };
+  const recomputeNext =
+    patch.cadence !== undefined ||
+    patch.day_of_week !== undefined ||
+    patch.day_of_month !== undefined ||
+    patch.time_hhmm !== undefined ||
+    (patch.enabled === true && !existing.enabled);
+  const nextRun =
+    patch.next_run_at !== undefined
+      ? patch.next_run_at
+      : recomputeNext
+        ? computeNextScheduleRun({
+            cadence: merged.cadence,
+            day_of_week: merged.day_of_week,
+            day_of_month: merged.day_of_month,
+            time_hhmm: merged.time_hhmm,
+          })
+        : merged.next_run_at;
+  db.prepare(`
+    UPDATE project_schedules
+    SET name = ?, template_id = ?, client = ?, cadence = ?, day_of_week = ?,
+        day_of_month = ?, time_hhmm = ?, auto_start = ?, enabled = ?,
+        last_run_at = ?, next_run_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    String(merged.name || '').trim(),
+    merged.template_id,
+    String(merged.client || '').trim(),
+    merged.cadence,
+    merged.day_of_week,
+    merged.day_of_month,
+    merged.time_hhmm,
+    merged.auto_start ? 1 : 0,
+    merged.enabled ? 1 : 0,
+    merged.last_run_at,
+    nextRun,
+    merged.updated_at,
+    id
+  );
+  return getProjectSchedule(id);
+}
+
+export function deleteProjectSchedule(id: string): boolean {
+  const res = db.prepare('DELETE FROM project_schedules WHERE id = ?').run(id);
+  return Number(res.changes) > 0;
 }

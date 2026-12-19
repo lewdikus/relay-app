@@ -3,6 +3,7 @@ import {
   Bot,
   Folder,
   Inbox,
+  Layers,
   Menu,
   MessageSquare,
   Monitor,
@@ -17,11 +18,12 @@ import { ProjectsView } from './components/ProjectsView';
 import { NeedsYouView } from './components/NeedsYouView';
 import { AgentsView } from './components/AgentsView';
 import { ChatView } from './components/ChatView';
+import { StudioView } from './components/StudioView';
 import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { NewProjectDrawer } from './components/NewProjectDrawer';
 import { RelayMark, ToastHost, type ToastItem } from './components/RelayPrimitives';
 
-type NavTab = 'projects' | 'needs-you' | 'agents' | 'chat' | 'settings';
+type NavTab = 'projects' | 'needs-you' | 'agents' | 'chat' | 'studio' | 'settings';
 
 function applyAppearance(mode: AppearanceMode): void {
   const root = document.documentElement;
@@ -318,6 +320,7 @@ export function App() {
     { id: 'needs-you', label: 'Needs you', icon: Inbox, badge: waitingCount || undefined },
     { id: 'agents', label: 'Agents', icon: Bot },
     { id: 'chat', label: 'Chat', icon: MessageSquare },
+    { id: 'studio', label: 'Studio', icon: Layers },
   ];
 
   return (
@@ -763,6 +766,25 @@ export function App() {
           />
         )}
 
+        {tab === 'studio' && (
+          <StudioView
+            projects={state.projects}
+            rules={state.rules || []}
+            templates={state.templates || []}
+            schedules={state.schedules || []}
+            onOpenProject={(id) => {
+              setSelectedProjectId(id);
+              setTab('projects');
+            }}
+            onOpenNeedsYouItem={(itemId) => {
+              setNeedsYouItemId(itemId);
+              setTab('needs-you');
+            }}
+            onNotify={notify}
+            onRefresh={() => void load()}
+          />
+        )}
+
         {tab === 'settings' && (
           <SettingsView
             settings={state.settings}
@@ -786,6 +808,7 @@ export function App() {
       <NewProjectDrawer
         open={newProjectOpen}
         agents={state.agents}
+        templates={state.templates || []}
         defaultReviewerEmail={state.settings.hace_default_reviewer_email || 'luke@joinamply.com'}
         onClose={() => setNewProjectOpen(false)}
         onCreated={(proj) => {

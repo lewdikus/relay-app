@@ -513,9 +513,11 @@ export async function openHaceReviewForStage(params: {
   stageId: string;
   reviewers?: string | string[];
   mode?: HaceMode;
+  audience?: 'internal' | 'client';
   expiresDays?: number;
 }): Promise<HaceReviewRecord> {
   const mode: HaceMode = params.mode || 'real';
+  const audience: 'internal' | 'client' = params.audience === 'client' ? 'client' : 'internal';
   const creds = getHaceCreds(mode);
   if (!creds) {
     throw new Error(`Hace (${mode}) credentials are not configured.`);
@@ -532,8 +534,10 @@ export async function openHaceReviewForStage(params: {
     throw new Error('At least one valid reviewer email is required.');
   }
 
-  // Track previous round in the same mode (previous_review_id must belong to the same Hace project!)
-  const priorSameMode = listHaceReviewsForStage(stage.id).filter((r) => r.mode === mode);
+  // Track previous round in the same mode + audience (client reviews never cancel internal rounds)
+  const priorSameMode = listHaceReviewsForStage(stage.id).filter(
+    (r) => r.mode === mode && r.audience === audience
+  );
   const latestPrior = priorSameMode[priorSameMode.length - 1] || null;
   const roundNumber = latestPrior ? latestPrior.round_number + 1 : 1;
 
@@ -932,6 +936,7 @@ export async function openHaceReviewForStage(params: {
     project_id: project.id,
     stage_id: stage.id,
     mode,
+    audience,
     round_number: roundNumber,
     previous_review_id: latestPrior?.id || null,
     status,

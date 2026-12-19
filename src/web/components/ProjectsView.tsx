@@ -393,6 +393,32 @@ export function ProjectsView({
     onNotify('Project copied');
   };
 
+  const handleSaveAsTemplate = async () => {
+    if (!selected) return;
+    setProjectMenuOpen(false);
+    const name = window.prompt('Template name:', selected.title);
+    if (name === null) return;
+    try {
+      await api.saveProjectAsTemplate(selected.id, { name: name.trim() || selected.title });
+      onRefresh();
+      onNotify(`Saved template "${name.trim() || selected.title}"`);
+    } catch (err) {
+      onNotify((err as Error).message);
+    }
+  };
+
+  const handleChangePriority = async (priority: 0 | 1 | 2) => {
+    if (!selected) return;
+    setProjectMenuOpen(false);
+    try {
+      await api.setProjectPriority(selected.id, priority);
+      onRefresh();
+      onNotify(`Priority set to ${priority === 2 ? 'Urgent' : priority === 1 ? 'High' : 'Normal'}`);
+    } catch (err) {
+      onNotify((err as Error).message);
+    }
+  };
+
   const handleDeleteProject = async () => {
     if (!selected) return;
     const deletedId = selected.id;
@@ -857,6 +883,52 @@ export function ProjectsView({
                     <Copy size={15} strokeWidth={1.6} />
                     Copy as a new project
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveAsTemplate()}
+                    className="m-row text-left"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      padding: '9px 12px',
+                      borderRadius: 12,
+                      fontSize: 14,
+                    }}
+                  >
+                    <Folder size={15} strokeWidth={1.6} />
+                    Save as template
+                  </button>
+                  <div
+                    style={{
+                      padding: '8px 12px',
+                      borderTop: '1px solid var(--rule)',
+                      marginTop: 4,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>Queue priority</span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      {([
+                        { v: 0 as const, lbl: 'Normal' },
+                        { v: 1 as const, lbl: 'High' },
+                        { v: 2 as const, lbl: 'Urgent' },
+                      ]).map((opt) => (
+                        <button
+                          key={opt.v}
+                          type="button"
+                          onClick={() => void handleChangePriority(opt.v)}
+                          className={(selected.priority ?? 0) === opt.v ? 'r-btn-secondary' : 'r-btn-quiet'}
+                          style={{ fontSize: 11, padding: '3px 7px' }}
+                        >
+                          {opt.lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -2321,7 +2393,7 @@ export function ProjectsView({
                     </div>
                   </div>
                 ) : (
-                  <div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       onClick={() => setShowHaceSendBox(true)}
@@ -2330,6 +2402,44 @@ export function ProjectsView({
                       <Send size={14} strokeWidth={1.6} />
                       <span className="lbl">
                         {stageHaceReviews.length > 0 ? 'Send new round to Hace' : 'Send to Hace'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy === 'hace-client-send'}
+                      onClick={async () => {
+                        const clientEmail = window.prompt(
+                          'Client reviewer email (client comments will come to your Needs you inbox first before any agent runs):'
+                        );
+                        if (!clientEmail || !clientEmail.trim()) return;
+                        setBusy('hace-client-send');
+                        try {
+                          const res = await api.sendStageToClientHace(
+                            selected.id,
+                            openStage.id,
+                            clientEmail.trim()
+                          );
+                          const url = res.review.links?.[0]?.url;
+                          if (url && navigator.clipboard) {
+                            void navigator.clipboard.writeText(url);
+                          }
+                          onRefresh();
+                          onNotify(
+                            url
+                              ? `Client Hace link created & copied for ${clientEmail.trim()}`
+                              : `Client Hace review created for ${clientEmail.trim()}`
+                          );
+                        } catch (err) {
+                          onNotify((err as Error).message);
+                        } finally {
+                          setBusy(null);
+                        }
+                      }}
+                      className="r-btn-quiet"
+                    >
+                      <ExternalLink size={14} strokeWidth={1.6} />
+                      <span className="lbl">
+                        {busy === 'hace-client-send' ? 'Creating client link…' : 'Send to client in Hace'}
                       </span>
                     </button>
                   </div>

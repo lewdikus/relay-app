@@ -6,26 +6,32 @@ import {
   appendChatTurnEvent,
   appendStageLog,
   attachHaceReviewToItem,
+  computeNextScheduleRun,
   createChatTurn,
   createNeedsYouItem,
   createProjectRecord,
+  createStudioRule,
   findChatTurnByIdempotencyKey,
   findProjectByIdempotencyKey,
   getAgent,
   getChatTurn,
   getNeedsYouItem,
   getProject,
+  getProjectTemplate,
   getProjectWithStages,
   getSettings,
   getStage,
   listActiveHaceReviews,
+  listActiveRulesForProject,
   listAgents,
   listAnsweredDecisionsForProject,
   listConversationHistory,
   listHaceReviewsForStage,
   listNeedsYouItems,
+  listProjectSchedules,
   listProjects,
   listStages,
+  listStudioRules,
   listWaitingItemsForStage,
   logActivity,
   makeId,
@@ -38,6 +44,7 @@ import {
   updateHaceReview,
   updateNeedsYouBody,
   updateProject,
+  updateProjectSchedule,
   updateStage,
   withdrawItem,
   withdrawWaitingItemsForProject,
@@ -53,9 +60,13 @@ import type {
   ProjectBrief,
   ProjectRecord,
   ProjectWithStages,
+  RetriedStageRow,
   StageArtifact,
   StageRecord,
   StageUsageMetrics,
+  StudioDigest,
+  UsageAnalyticsReport,
+  UsageBreakdownRow,
   YuehStageSummary,
 } from '../../shared/types.js';
 import {
@@ -379,7 +390,8 @@ Rules:
 5. Set requires_approval: true ONLY on real human checkpoints: Stage 1 / decision stages (architecture, scope, direction, concept picks), client-facing visual previews, and final pre-launch / deploy / spend / irreversible stages. Leave mid-project internal build stages as requires_approval: false so they auto-advance once tests and independent review pass.
 6. Assign a role and effort (low | medium | high | xhigh) per stage, keeping the lightest process that keeps risk acceptable.
 7. Write all stage titles in plain sentence case (e.g. "Brand identity and visual direction", "Build and launch the site"), never Title Case.
-8. Return ONLY valid JSON matching this exact schema (no markdown fences):
+8. Include "preflight_questions": an array of 0 to 4 ultra-concise questions ONLY for genuinely missing blocking inputs (missing URLs, Figma links, logins, brand constraints, or assets) that are NOT already answered in the direction, links, attachments, or saved studio/client rules below. Return [] if nothing is missing.
+9. Return ONLY valid JSON matching this exact schema (no markdown fences):
 {
   "risk_tier": 1,
   "brief": {
@@ -389,7 +401,8 @@ Rules:
     "success_criteria": ["string"],
     "deliverables": ["string"],
     "out_of_scope": ["string"],
-    "notes": "string"
+    "notes": "string",
+    "preflight_questions": ["string"]
   },
   "stages": [
     {
@@ -406,6 +419,14 @@ Rules:
   ]
 }`;
 
+  const activeRules = listActiveRulesForProject(project.client);
+  const rulesBlock =
+    activeRules.length > 0
+      ? `\n\nSaved Studio & Client Rules (already known — honor these and do NOT ask Luke for them again):\n${activeRules
+          .map((r) => `- [${r.scope === 'client' ? `Client: ${r.client}` : 'Studio'}] ${r.title}: ${r.body}`)
+          .join('\n')}`
+      : '';
+
   const userPrompt = `Project Title: ${project.title}
 Client: ${project.client || 'Internal'}
 Requested Risk Tier: Tier ${project.risk_tier}
@@ -414,7 +435,7 @@ Links: ${project.links.length ? project.links.join(', ') : 'None'}
 Attachments: ${project.attachments.length ? project.attachments.map((a) => a.name).join(', ') : 'None'}
 Available Agents: ${eligibleIds.join(', ')}${
     project.team_overrides ? `\nTeam Overrides:\n${project.team_overrides}` : ''
-  }${revisionNote ? `\n\nRevision requested by Luke:\n${revisionNote}` : ''}`;
+  }${rulesBlock}${revisionNote ? `\n\nRevision requested by Luke:\n${revisionNote}` : ''}`;
 
   let plan: PlanOutput | null = null;
   const completion = await generateCompletion({
@@ -505,16 +526,34 @@ Available Agents: ${eligibleIds.join(', ')}${
     const stageListText = savedStages
       .map((s, i) => `${i + 1}. ${s.title} (${agentDisplayName(s.owner)})`)
       .join('\n');
+    const preflightList = Array.isArray(plan.brief.preflight_questions)
+      ? plan.brief.preflight_questions.map((q) => String(q || '').trim()).filter(Boolean).slice(0, 4)
+      : [];
+    const preflightSection =
+      preflightList.length > 0
+        ? `\n\nPre-flight questions (optional — drop links/answers now to avoid mid-project pauses):\n${preflightList.map((q) => `• ${q}`).join('\n')}`
+        : '';
 
     const item = createNeedsYouItem({
       project_id: project.id,
       kind: 'brief_approval',
       title: `Approve brief: ${project.title}`,
-      body: `${plan.brief.summary}\n\nPlanned stages:\n${stageListText}`,
+      body: `${plan.brief.summary}\n\nPlanned stages:\n${stageListText}${preflightSection}`,
       risk: 'low',
       machine: os.hostname(),
       options: [
-        { id: 'approve', label: 'Approve & Start', style: 'primary' },
+        preflightList.length > 0
+          ? {
+              id: 'approve',
+              label: 'Approve & Start',
+              style: 'primary',
+              input: {
+                type: 'text',
+                label: 'Pre-flight links or answers (optional)',
+                required: false,
+              },
+            }
+          : { id: 'approve', label: 'Approve & Start', style: 'primary' },
         {
           id: 'revise',
           label: 'Revise Brief',
@@ -524,6 +563,7 @@ Available Agents: ${eligibleIds.join(', ')}${
         { id: 'pause', label: 'Hold Project', style: 'destructive' },
       ],
       answer_mode: 'phone',
+      meta: preflightList.length > 0 ? { preflight_questions: preflightList } : {},
       require_face_id: false,
       expires_at: hoursFromNowIso(24),
       files: project.attachments,
@@ -1200,7 +1240,10 @@ export function drainQueuedStagesForAgent(agentId: string): boolean {
     }
   }
   if (candidates.length === 0) return false;
-  candidates.sort((a, b) => a.ts - b.ts);
+  // Higher project priority runs first (Urgent=2 > High=1 > Normal=0); FIFO within same priority
+  candidates.sort(
+    (a, b) => (b.project.priority ?? 0) - (a.project.priority ?? 0) || a.ts - b.ts
+  );
   const next = candidates[0];
   logActivity(
     'orchestrator',
@@ -2324,6 +2367,13 @@ export async function handleNeedsYouAnswer(params: {
   device?: string;
   answered_at?: string;
   nonce?: string;
+  save_rule?: {
+    scope?: 'studio' | 'client';
+    client?: string;
+    title?: string;
+    body?: string;
+    review_by?: string | null;
+  };
 }): Promise<
   | { ok: true; item: NeedsYouItem; project: ProjectWithStages | null }
   | { ok: false; code: number; error: string }
@@ -2344,6 +2394,35 @@ export async function handleNeedsYouAnswer(params: {
   eventBus.publish({ type: 'item.updated', itemId: item.id });
 
   const project = item.project_id ? getProject(item.project_id) : null;
+
+  // Optional opt-in rule promotion ("Save as studio rule" toggle on Needs You answer)
+  if (params.save_rule && (params.save_rule.body?.trim() || params.text?.trim())) {
+    const ruleBody = (params.save_rule.body || params.text || '').trim();
+    const ruleScope = params.save_rule.scope === 'client' ? 'client' : 'studio';
+    const ruleClient =
+      ruleScope === 'client'
+        ? (params.save_rule.client || project?.client || '').trim()
+        : '';
+    const ruleTitle =
+      (params.save_rule.title || '').trim() ||
+      (ruleBody.length > 64 ? `${ruleBody.slice(0, 61).trimEnd()}…` : ruleBody);
+    const createdRule = createStudioRule({
+      scope: ruleScope,
+      client: ruleClient,
+      title: ruleTitle,
+      body: ruleBody,
+      review_by: params.save_rule.review_by || null,
+      source_item_id: item.id,
+    });
+    logActivity(
+      'luke',
+      'rule.created',
+      `Saved ${createdRule.scope === 'client' ? `${createdRule.client} client` : 'studio'} rule: ${createdRule.title}`,
+      item.project_id,
+      { ruleId: createdRule.id, itemId: item.id }
+    );
+  }
+
   void dispatchWebhookEvent(
     'approval.answered',
     { item, option_id: params.option_id, text: params.text || null },
@@ -2356,6 +2435,30 @@ export async function handleNeedsYouAnswer(params: {
   if (project) {
     if (item.kind === 'brief_approval') {
       if (params.option_id === 'approve') {
+        if (trimmedAnswerText) {
+          const updatedBrief: ProjectBrief | null = project.brief
+            ? {
+                ...project.brief,
+                preflight_answers: trimmedAnswerText,
+                notes: project.brief.notes
+                  ? `${project.brief.notes}\n\nPre-flight answers from Luke:\n${trimmedAnswerText}`
+                  : `Pre-flight answers from Luke:\n${trimmedAnswerText}`,
+              }
+            : null;
+          if (updatedBrief) {
+            updateProject(project.id, { brief: updatedBrief });
+          }
+          await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, 'Pre-flight answers');
+          const firstStage = listStages(project.id).find(
+            (s) => s.state === 'pending' || s.state === 'ready'
+          );
+          if (firstStage) {
+            queuedStageFeedback.set(
+              firstStage.id,
+              `Pre-flight inputs from Luke before Stage 1:\n${trimmedAnswerText}`
+            );
+          }
+        }
         await startProjectPipeline(project.id);
       } else if (params.option_id === 'revise' || (isCustomOption && trimmedAnswerText)) {
         await planProject(project.id, trimmedAnswerText || 'Please refine the brief and stages.');
@@ -2382,18 +2485,32 @@ export async function handleNeedsYouAnswer(params: {
       } else if (params.option_id === 'revise' || (isCustomOption && trimmedAnswerText)) {
         const targetStage = getStage(targetStageId);
         const reviewNote = targetStage?.review_summary?.trim() || '';
-        const revisionText = trimmedAnswerText
-          ? reviewNote
-            ? `${trimmedAnswerText}\n\nIndependent review findings to address:\n${reviewNote}`
-            : trimmedAnswerText
-          : reviewNote
-            ? `Address the independent review findings and complete all unfinished work:\n\n${reviewNote}`
+        const clientHaceFeedback =
+          typeof (item.meta as { client_hace_feedback?: unknown } | null)?.client_hace_feedback ===
+          'string'
+            ? String((item.meta as { client_hace_feedback?: string }).client_hace_feedback).trim()
+            : '';
+        const baseRevisionParts: string[] = [];
+        if (trimmedAnswerText) baseRevisionParts.push(`Luke's direction:\n${trimmedAnswerText}`);
+        if (clientHaceFeedback) {
+          baseRevisionParts.push(`Approved client feedback from Hace to address:\n${clientHaceFeedback}`);
+        } else if (reviewNote) {
+          baseRevisionParts.push(`Independent review findings to address:\n${reviewNote}`);
+        }
+        const revisionText =
+          baseRevisionParts.length > 0
+            ? baseRevisionParts.join('\n\n')
             : 'Luke requested revisions.';
-        if (trimmedAnswerText) {
+        if (trimmedAnswerText || clientHaceFeedback) {
           void (async () => {
-            await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, item.title, {
-              includeStageId: targetStageId,
-            });
+            await syncPendingPlanFromFeedback(
+              project.id,
+              trimmedAnswerText || clientHaceFeedback,
+              item.title,
+              {
+                includeStageId: targetStageId,
+              }
+            );
             await runStage(project.id, targetStageId, revisionText);
           })();
         } else {
@@ -2695,8 +2812,22 @@ function buildStageHandoffPrompt(
       `### What Success Looks Like`,
       ...brief.success_criteria.map((c) => `- ${c}`)
     );
+    if (brief.preflight_answers?.trim()) {
+      parts.push(``, `### Pre-Flight Inputs from Luke`, brief.preflight_answers.trim());
+    }
   } else if (project.direction) {
     parts.push(``, `### Original Direction`, project.direction);
+  }
+
+  const activeRules = listActiveRulesForProject(project.client);
+  if (activeRules.length > 0) {
+    parts.push(
+      ``,
+      `### Studio & Client Rules (Always Honor)`,
+      ...activeRules.map(
+        (r) => `- [${r.scope === 'client' ? `Client: ${r.client}` : 'Studio'}] ${r.title}: ${r.body}`
+      )
+    );
   }
 
   if (project.team_overrides) {
@@ -4188,6 +4319,85 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
       record.decision === 'approved_with_changes' ||
       (record.decision === 'approved' && (hasComments || summaryRequestsRevision)));
 
+  // Client-facing Hace reviews NEVER auto-dispatch agents directly from external feedback.
+  // Approvals log an update for Luke; changes/comments always gate through a Needs-you card first.
+  if (record.audience === 'client') {
+    const who = record.reviewer_email || 'Client reviewer';
+    if (record.status === 'completed' && !treatAsRevision && record.decision === 'approved') {
+      const infoItem = createNeedsYouItem({
+        project_id: project.id,
+        stage_id: stage.id,
+        kind: 'info',
+        title: `Client approved in Hace: ${stage.title}`,
+        body: summaryText
+          ? `${who} approved "${stage.title}" (Client Round ${record.round_number}).\n\nClient note: ${summaryText}`
+          : `${who} approved "${stage.title}" (Client Round ${record.round_number}).`,
+        risk: 'low',
+        machine: os.hostname(),
+        options: [],
+        answer_mode: 'phone',
+        expires_at: hoursFromNowIso(24 * 7),
+        stages: stagesToYuehSummary(listStages(project.id)),
+      });
+      eventBus.publish({ type: 'item.updated', itemId: infoItem.id });
+      logActivity(
+        'orchestrator',
+        'hace.client_approved',
+        `Client (${who}) approved ${stage.title.toLowerCase()} in Hace (Round ${record.round_number}).`,
+        project.id,
+        { stageId: stage.id, reviewId: record.id }
+      );
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      return { review: record, changed: true, project: getProjectWithStages(project.id) };
+    }
+
+    if (treatAsRevision) {
+      const feedback = formatHaceChangesFeedback(record);
+      const ownerName = agentDisplayName(stage.owner);
+      const gateItem = createNeedsYouItem({
+        project_id: project.id,
+        stage_id: stage.id,
+        kind: 'stage_approval',
+        title: `Client feedback in Hace: ${stage.title}`,
+        body: `${who} left ${record.comments.length} comment${record.comments.length === 1 ? '' : 's'} on Client Round ${record.round_number}.\n\n${feedback.slice(0, 950)}`,
+        risk: 'medium',
+        machine: getAgent(stage.owner)?.machine_name || os.hostname(),
+        options: [
+          {
+            id: 'revise',
+            label: `Send to ${ownerName} with client notes`,
+            style: 'primary',
+            input: {
+              type: 'text',
+              label: 'Extra guidance for the agent (optional)',
+              required: false,
+            },
+          },
+          { id: 'approve', label: 'Ignore client notes / keep as-is', style: 'default' },
+          { id: 'pause', label: 'Pause project', style: 'destructive' },
+        ],
+        answer_mode: 'phone',
+        expires_at: hoursFromNowIso(24 * 7),
+        stages: stagesToYuehSummary(listStages(project.id)),
+        meta: {
+          client_hace_feedback: feedback,
+          client_hace_review_id: record.id,
+          client_reviewer_email: who,
+        },
+      });
+      logActivity(
+        'orchestrator',
+        'hace.client_feedback',
+        `Client (${who}) sent feedback in Hace on ${stage.title.toLowerCase()} — gated in Needs you for Luke.`,
+        project.id,
+        { stageId: stage.id, reviewId: record.id, itemId: gateItem.id }
+      );
+      eventBus.publish({ type: 'item.updated', itemId: gateItem.id });
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      return { review: record, changed: true, project: getProjectWithStages(project.id) };
+    }
+  }
+
   if (record.status === 'completed' && record.decision === 'approved' && !treatAsRevision) {
     updateStage(stage.id, { state: 'completed', completed_at: stage.completed_at || nowIso() });
     updateProject(project.id, { state: 'in_progress' });
@@ -4309,9 +4519,15 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
 let hacePollTimer: ReturnType<typeof setInterval> | null = null;
 let hacePollInFlight = false;
 
-async function closeOpenHaceReviewsForStage(stageId: string, reason: string): Promise<number> {
+async function closeOpenHaceReviewsForStage(
+  stageId: string,
+  reason: string,
+  includeClient = false
+): Promise<number> {
   const open = listHaceReviewsForStage(stageId).filter(
-    (r) => r.status === 'open' || r.status === 'uploading'
+    (r) =>
+      (r.status === 'open' || r.status === 'uploading') &&
+      (includeClient || r.audience !== 'client')
   );
   let closed = 0;
   for (const rev of open) {
@@ -4337,17 +4553,18 @@ export async function pollAllActiveHaceReviews(): Promise<void> {
     for (const rev of active) {
       const project = getProject(rev.project_id);
       const stage = getStage(rev.stage_id);
+      if (!project || !stage) {
+        await closeOpenHaceReviewsForStage(rev.stage_id, 'Project or stage removed in Relay', true);
+        continue;
+      }
       if (
-        !project ||
-        !stage ||
-        project.state === 'completed' ||
-        stage.state === 'completed' ||
-        stage.state === 'skipped'
+        rev.audience !== 'client' &&
+        (project.state === 'completed' || stage.state === 'completed' || stage.state === 'skipped')
       ) {
         await closeOpenHaceReviewsForStage(rev.stage_id, 'Stage already completed or skipped in Relay');
         continue;
       }
-      if (project.state === 'paused') {
+      if (rev.audience !== 'client' && project.state === 'paused') {
         continue;
       }
       try {
@@ -4680,4 +4897,523 @@ export function startStageWatchdog(intervalMs = 120_000): void {
       }
     }, intervalMs);
   }
+}
+
+// ---------- Priority Queue Control ----------
+
+export function setProjectPriority(
+  projectId: string,
+  priority: 0 | 1 | 2
+): ProjectWithStages | null {
+  const normalized = (Math.max(0, Math.min(2, Number(priority) || 0)) as 0 | 1 | 2);
+  const updated = updateProject(projectId, { priority: normalized });
+  if (!updated) return null;
+  const label = normalized === 2 ? 'Urgent' : normalized === 1 ? 'High' : 'Normal';
+  logActivity('luke', 'project.priority', `Set priority to ${label} for ${updated.title}.`, updated.id, {
+    priority: normalized,
+  });
+  eventBus.publish({ type: 'project.updated', projectId: updated.id });
+  return getProjectWithStages(updated.id);
+}
+
+// ---------- Client-Facing Hace Delivery Loop ----------
+
+export async function sendStageToClientHace(params: {
+  projectId: string;
+  stageId: string;
+  email: string;
+  expiresDays?: number;
+}): Promise<{ review: HaceReviewRecord; project: ProjectWithStages | null }> {
+  const email = String(params.email || '').trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('A valid client email address is required.');
+  }
+  const project = getProject(params.projectId);
+  const stage = getStage(params.stageId);
+  if (!project || !stage || stage.project_id !== project.id) {
+    throw new Error('Project or stage not found.');
+  }
+  const review = await openHaceReviewForStage({
+    projectId: project.id,
+    stageId: stage.id,
+    reviewers: [email],
+    mode: 'real',
+    audience: 'client',
+    expiresDays: params.expiresDays || 14,
+  });
+
+  const linkUrl = review.links[0]?.url || '';
+  const infoItem = createNeedsYouItem({
+    project_id: project.id,
+    stage_id: stage.id,
+    kind: 'info',
+    title: `Client Hace link ready: ${stage.title}`,
+    body: `Share this private Round ${review.round_number} Hace review link with ${email}:\n${linkUrl}\n\nAny comments or change requests from ${email} will come to your Needs you inbox first before any agent runs.`,
+    risk: 'low',
+    machine: os.hostname(),
+    options: [],
+    answer_mode: 'phone',
+    expires_at: review.expires_at,
+    stages: stagesToYuehSummary(listStages(project.id)),
+    meta: {
+      hace_review_id: review.id,
+      hace_round: review.round_number,
+      hace_links: review.links,
+      hace_audience: 'client',
+      client_reviewer_email: email,
+    },
+  });
+  updateHaceReview(review.id, { needs_you_item_id: infoItem.id });
+  eventBus.publish({ type: 'item.updated', itemId: infoItem.id });
+  logActivity(
+    'luke',
+    'hace.client_opened',
+    `Opened client Hace review Round ${review.round_number} for ${stage.title.toLowerCase()} (${email}).`,
+    project.id,
+    { stageId: stage.id, reviewId: review.id, email }
+  );
+  eventBus.publish({ type: 'project.updated', projectId: project.id });
+  return { review, project: getProjectWithStages(project.id) };
+}
+
+// ---------- Templates & Recurring Schedules ----------
+
+export async function createProjectFromTemplate(params: {
+  templateId: string;
+  title?: string;
+  client?: string;
+  direction?: string;
+  links?: string[];
+  priority?: 0 | 1 | 2;
+  autoStart?: boolean;
+  source?: ProjectRecord['source'];
+}): Promise<ProjectWithStages> {
+  const tpl = getProjectTemplate(params.templateId);
+  if (!tpl) throw new Error('Template not found');
+
+  const title = (params.title || '').trim() || tpl.name;
+  const client = params.client !== undefined ? params.client.trim() : tpl.client;
+  const direction = (params.direction || '').trim() || tpl.direction || tpl.description;
+  const assignees = Array.from(new Set(tpl.stages.map((s) => s.owner.toLowerCase()).filter(Boolean)));
+
+  const project = createProjectRecord({
+    title,
+    direction,
+    client,
+    source: params.source || 'web',
+    links: params.links || [],
+    assignees,
+    execution_mode: tpl.execution_mode,
+    single_agent_id: tpl.single_agent_id,
+    risk_tier: tpl.risk_tier,
+    auto_advance: true,
+  });
+
+  if (params.priority) {
+    updateProject(project.id, { priority: params.priority });
+  }
+
+  try {
+    const workspace = ensureClientAndProjectWorkspace({
+      client,
+      projectTitle: title,
+      projectId: project.id,
+      initiativeType: 'project',
+    });
+    if (workspace?.folderPath) {
+      updateProject(project.id, {
+        folder_path: workspace.folderPath,
+        initiative_owner: assignees[0] || null,
+      });
+    }
+  } catch {
+    // Non-fatal workspace creation
+  }
+
+  const maxAttempts = getSettings().max_attempts_default || 3;
+  const brief: ProjectBrief = {
+    summary: tpl.description || direction || `Project created from template "${tpl.name}".`,
+    goals: [title],
+    requirements: direction ? [direction] : [],
+    success_criteria: ['All template stages completed and verified.'],
+    deliverables: tpl.stages.flatMap((s) => s.deliverables || []),
+    out_of_scope: [],
+    notes: `Created from template "${tpl.name}" (${tpl.id}).`,
+  };
+  updateProject(project.id, { brief });
+
+  const savedStages = replaceProjectStages(
+    project.id,
+    tpl.stages.map((s) => ({
+      title: s.title,
+      description: s.description,
+      owner: s.owner,
+      deliverables: s.deliverables || [],
+      requires_approval: Boolean(s.requires_approval),
+      risk_tier: s.risk_tier ?? 1,
+      role: s.role || 'builder_well_specified',
+      effort: s.effort || 'medium',
+      write_scope: s.write_scope || '',
+      max_attempts: maxAttempts,
+      review_status: ((s.risk_tier ?? 1) === 2
+        ? 'required'
+        : (s.risk_tier ?? 1) === 1
+          ? 'recommended'
+          : 'none') as StageRecord['review_status'],
+      provider_hint: (s.provider_hint as StageRecord['provider_hint']) || null,
+      model_hint: s.model_hint || null,
+    }))
+  );
+
+  logActivity(
+    'orchestrator',
+    'project.from_template',
+    `Created "${title}" from template "${tpl.name}" (${savedStages.length} stages).`,
+    project.id,
+    { templateId: tpl.id }
+  );
+
+  if (params.autoStart) {
+    return startProjectPipeline(project.id);
+  }
+
+  updateProject(project.id, { state: 'brief_review' });
+  const stageListText = savedStages
+    .map((s, i) => `${i + 1}. ${s.title} (${agentDisplayName(s.owner)})`)
+    .join('\n');
+  const item = createNeedsYouItem({
+    project_id: project.id,
+    kind: 'brief_approval',
+    title: `Approve brief: ${title}`,
+    body: `${brief.summary}\n\nPlanned stages (from template "${tpl.name}"):\n${stageListText}`,
+    risk: 'low',
+    machine: os.hostname(),
+    options: [
+      {
+        id: 'approve',
+        label: 'Approve & Start',
+        style: 'primary',
+        input: { type: 'text', label: 'Extra context or links (optional)', required: false },
+      },
+      {
+        id: 'revise',
+        label: 'Revise Brief',
+        style: 'default',
+        input: { type: 'text', label: 'What should change in the brief?', required: true },
+      },
+      { id: 'pause', label: 'Hold Project', style: 'destructive' },
+    ],
+    answer_mode: 'phone',
+    expires_at: hoursFromNowIso(48),
+    stages: stagesToYuehSummary(savedStages),
+  });
+  eventBus.publish({ type: 'item.updated', itemId: item.id });
+  eventBus.publish({ type: 'project.updated', projectId: project.id });
+  return getProjectWithStages(project.id)!;
+}
+
+let scheduleTimer: ReturnType<typeof setInterval> | null = null;
+let scheduleSweepInFlight = false;
+
+export async function runDueProjectSchedules(): Promise<string[]> {
+  const now = new Date();
+  const nowMs = now.getTime();
+  const launched: string[] = [];
+  for (const sch of listProjectSchedules()) {
+    if (!sch.enabled) continue;
+    if (!sch.next_run_at) continue;
+    const dueMs = new Date(sch.next_run_at).getTime();
+    if (!Number.isFinite(dueMs) || dueMs > nowMs) continue;
+
+    // Advance next_run_at BEFORE launching so a transient error never tight-loops
+    const nextRun = computeNextScheduleRun(
+      {
+        cadence: sch.cadence,
+        day_of_week: sch.day_of_week,
+        day_of_month: sch.day_of_month,
+        time_hhmm: sch.time_hhmm,
+      },
+      new Date(nowMs + 60_000)
+    );
+    updateProjectSchedule(sch.id, { last_run_at: now.toISOString(), next_run_at: nextRun });
+
+    try {
+      const dateTag = now.toISOString().slice(0, 10);
+      const proj = await createProjectFromTemplate({
+        templateId: sch.template_id,
+        title: `${sch.name} (${dateTag})`,
+        client: sch.client || undefined,
+        autoStart: sch.auto_start,
+        source: 'api',
+      });
+      launched.push(proj.id);
+      logActivity(
+        'orchestrator',
+        'schedule.triggered',
+        `Recurring schedule "${sch.name}" created "${proj.title}".`,
+        proj.id,
+        { scheduleId: sch.id, templateId: sch.template_id }
+      );
+    } catch (err) {
+      logActivity(
+        'orchestrator',
+        'schedule.error',
+        `Recurring schedule "${sch.name}" failed: ${(err as Error).message}`,
+        null,
+        { scheduleId: sch.id }
+      );
+    }
+  }
+  return launched;
+}
+
+export function startScheduleRunner(intervalMs = 60_000): void {
+  if (scheduleTimer) return;
+  scheduleTimer = setInterval(async () => {
+    if (scheduleSweepInFlight) return;
+    scheduleSweepInFlight = true;
+    try {
+      await runDueProjectSchedules();
+    } catch (err) {
+      console.error('[schedule] Runner error:', (err as Error).message);
+    } finally {
+      scheduleSweepInFlight = false;
+    }
+  }, intervalMs);
+}
+
+// ---------- Spend, Usage & Retry Analytics ----------
+
+export function buildUsageAnalytics(window: '7d' | '30d' | 'all' = '30d'): UsageAnalyticsReport {
+  const now = Date.now();
+  const cutoffMs =
+    window === '7d'
+      ? now - 7 * 86_400_000
+      : window === '30d'
+        ? now - 30 * 86_400_000
+        : 0;
+
+  const projects = listProjects();
+  const agentsMap = new Map(listAgents().map((a) => [a.id.toLowerCase(), a]));
+
+  const totals = {
+    stages_total: 0,
+    stages_completed: 0,
+    stages_retried: 0,
+    total_attempts: 0,
+    review_rounds: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    cost_usd: 0,
+  };
+
+  const byProject = new Map<string, UsageBreakdownRow>();
+  const byAgent = new Map<string, UsageBreakdownRow>();
+  const byModel = new Map<string, UsageBreakdownRow>();
+  const retriedStages: RetriedStageRow[] = [];
+
+  const bump = (
+    map: Map<string, UsageBreakdownRow>,
+    key: string,
+    label: string,
+    sublabel: string | undefined,
+    st: StageRecord,
+    cost: number,
+    inTok: number,
+    outTok: number,
+    cacheTok: number
+  ) => {
+    const row = map.get(key) || {
+      key,
+      label,
+      sublabel,
+      stages: 0,
+      retried: 0,
+      attempts: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cost_usd: 0,
+    };
+    row.stages += 1;
+    if (st.attempt_count > 1) row.retried += 1;
+    row.attempts += st.attempt_count || 0;
+    row.input_tokens += inTok;
+    row.output_tokens += outTok;
+    row.cache_read_tokens += cacheTok;
+    row.cost_usd += cost;
+    map.set(key, row);
+  };
+
+  for (const proj of projects) {
+    const stages = listStages(proj.id);
+    for (const st of stages) {
+      const ts = st.updated_at ? new Date(st.updated_at).getTime() : 0;
+      if (cutoffMs > 0 && ts < cutoffMs) continue;
+      if (st.state === 'pending' && st.attempt_count === 0 && !st.usage) continue;
+
+      const u = st.usage;
+      const inTok = Number(u?.input_tokens || 0);
+      const outTok = Number(u?.output_tokens || 0);
+      const cacheTok = Number(u?.cache_read_tokens || 0);
+      const cost = Number(u?.cost_usd || 0);
+      const reviewCount = Array.isArray(st.reviews) ? st.reviews.length : 0;
+
+      totals.stages_total += 1;
+      if (st.state === 'completed') totals.stages_completed += 1;
+      if (st.attempt_count > 1) totals.stages_retried += 1;
+      totals.total_attempts += st.attempt_count || 0;
+      totals.review_rounds += reviewCount;
+      totals.input_tokens += inTok;
+      totals.output_tokens += outTok;
+      totals.cache_read_tokens += cacheTok;
+      totals.cost_usd += cost;
+
+      bump(byProject, proj.id, proj.title, proj.client || 'Internal', st, cost, inTok, outTok, cacheTok);
+
+      const ownerKey = (st.owner || 'orchestrator').toLowerCase();
+      const agentRec = agentsMap.get(ownerKey);
+      bump(
+        byAgent,
+        ownerKey,
+        agentRec?.name || capitalize(ownerKey),
+        agentRec?.title || undefined,
+        st,
+        cost,
+        inTok,
+        outTok,
+        cacheTok
+      );
+
+      const prov = u?.provider || st.author_provider || st.provider_hint || 'unknown';
+      const mod = u?.model || st.model_hint || 'default';
+      const modelKey = `${prov}/${mod}`;
+      bump(byModel, modelKey, mod, prov, st, cost, inTok, outTok, cacheTok);
+
+      if (st.attempt_count > 1 || reviewCount > 1) {
+        retriedStages.push({
+          project_id: proj.id,
+          project_title: proj.title,
+          stage_id: st.id,
+          stage_title: st.title,
+          owner: agentRec?.name || capitalize(ownerKey),
+          attempts: st.attempt_count,
+          reviews: reviewCount,
+          cost_usd: Number(cost.toFixed(4)),
+          state: st.state,
+        });
+      }
+    }
+  }
+
+  const sortRows = (rows: UsageBreakdownRow[]) =>
+    rows
+      .map((r) => ({ ...r, cost_usd: Number(r.cost_usd.toFixed(4)) }))
+      .sort((a, b) => b.cost_usd - a.cost_usd || b.attempts - a.attempts || b.stages - a.stages);
+
+  totals.cost_usd = Number(totals.cost_usd.toFixed(4));
+  retriedStages.sort((a, b) => b.attempts - a.attempts || b.reviews - a.reviews || b.cost_usd - a.cost_usd);
+
+  return {
+    window,
+    generated_at: nowIso(),
+    totals,
+    by_project: sortRows(Array.from(byProject.values())),
+    by_agent: sortRows(Array.from(byAgent.values())),
+    by_model: sortRows(Array.from(byModel.values())),
+    top_retried_stages: retriedStages.slice(0, 12),
+  };
+}
+
+// ---------- Studio Daily Digest (Relay & Yueh) ----------
+
+export function buildStudioDigest(): StudioDigest {
+  const projects = listProjects();
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
+  const waiting = listNeedsYouItems({ state: 'waiting', limit: 30 }).items;
+  const runningNow: StudioDigest['running_now'] = [];
+  const queuedNext: StudioDigest['queued_next'] = [];
+  const shipped24h: StudioDigest['shipped_last_24h'] = [];
+  const cutoff24h = Date.now() - 86_400_000;
+
+  for (const proj of projects) {
+    if (proj.state === 'completed' && proj.updated_at) {
+      const ts = new Date(proj.updated_at).getTime();
+      if (ts >= cutoff24h) {
+        shipped24h.push({
+          project_id: proj.id,
+          project_title: proj.title,
+          client: proj.client || 'Internal',
+          completed_at: proj.updated_at,
+        });
+      }
+    }
+    if (proj.state === 'completed' || proj.state === 'paused') continue;
+    for (const st of listStages(proj.id)) {
+      if (st.state === 'running') {
+        runningNow.push({
+          project_id: proj.id,
+          project_title: proj.title,
+          priority: proj.priority ?? 0,
+          stage_id: st.id,
+          stage_title: st.title,
+          owner: st.owner,
+          state: st.state,
+        });
+      } else if (st.state === 'queued') {
+        queuedNext.push({
+          project_id: proj.id,
+          project_title: proj.title,
+          priority: proj.priority ?? 0,
+          stage_id: st.id,
+          stage_title: st.title,
+          owner: st.owner,
+        });
+      }
+    }
+  }
+  queuedNext.sort((a, b) => b.priority - a.priority);
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const rulesDue = listStudioRules({ enabledOnly: true })
+    .filter((r) => Boolean(r.review_by) && String(r.review_by) <= todayIso)
+    .map((r) => ({
+      id: r.id,
+      scope: r.scope,
+      client: r.client,
+      title: r.title,
+      review_by: String(r.review_by),
+    }));
+
+  const usage7d = buildUsageAnalytics('7d');
+  const headlineParts: string[] = [];
+  if (waiting.length > 0) headlineParts.push(`${waiting.length} waiting on you`);
+  if (runningNow.length > 0) headlineParts.push(`${runningNow.length} running`);
+  if (queuedNext.length > 0) headlineParts.push(`${queuedNext.length} queued`);
+  if (shipped24h.length > 0) headlineParts.push(`${shipped24h.length} shipped in last 24h`);
+  const headline = headlineParts.length > 0 ? headlineParts.join(' · ') : 'Studio is quiet and ready.';
+
+  return {
+    generated_at: nowIso(),
+    headline,
+    waiting_on_luke: waiting.map((it) => {
+      const meta = (it.meta || {}) as { hace_links?: Array<{ url?: string }> };
+      return {
+        id: it.id,
+        project_id: it.project_id,
+        project_title: it.project_id ? projectMap.get(it.project_id)?.title || null : null,
+        kind: it.kind,
+        title: it.title,
+        created_at: it.created_at,
+        hace_url: meta.hace_links?.[0]?.url || null,
+      };
+    }),
+    running_now: runningNow,
+    queued_next: queuedNext,
+    shipped_last_24h: shipped24h,
+    rules_due_for_review: rulesDue,
+    agents: listAgents().map((a) => ({ id: a.id, name: a.name, status: a.status })),
+    spend_7d_usd: usage7d.totals.cost_usd,
+  };
 }

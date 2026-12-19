@@ -2,11 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, FileText, Link2, Paperclip, X } from 'lucide-react';
 import { api } from '../lib/api';
 import { RelayMark } from './RelayPrimitives';
-import type { AgentRecord, ProjectAttachment, ProjectWithStages } from '@shared/types';
+import type { AgentRecord, ProjectAttachment, ProjectTemplate, ProjectWithStages } from '@shared/types';
 
 interface Props {
   open: boolean;
   agents: AgentRecord[];
+  templates?: ProjectTemplate[];
   defaultReviewerEmail?: string;
   onClose: () => void;
   onCreated: (project: ProjectWithStages) => void;
@@ -15,6 +16,7 @@ interface Props {
 export function NewProjectDrawer({
   open,
   agents,
+  templates = [],
   defaultReviewerEmail = 'luke@joinamply.com',
   onClose,
   onCreated,
@@ -212,6 +214,48 @@ export function NewProjectDrawer({
           style={{ padding: '18px 24px', display: 'flex', flexDirection: 'column', gap: 16 }}
         >
           {error && <div style={{ fontSize: 13, color: 'var(--red)' }}>{error}</div>}
+
+          {templates.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <span className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                OR LAUNCH FROM A SAVED TEMPLATE
+              </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {templates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    disabled={submitting}
+                    onClick={async () => {
+                      setSubmitting(true);
+                      setError(null);
+                      try {
+                        const res = await api.launchTemplate(tpl.id, {
+                          title: title.trim() || tpl.name,
+                          client: client.trim() || tpl.client || undefined,
+                          direction: direction.trim() || undefined,
+                          auto_start: false,
+                        });
+                        setTitle('');
+                        setClient('');
+                        setDirection('');
+                        onCreated(res.project);
+                        onClose();
+                      } catch (err) {
+                        setError((err as Error).message);
+                      } finally {
+                        setSubmitting(false);
+                      }
+                    }}
+                    className="r-btn-secondary"
+                    style={{ fontSize: 12, padding: '5px 10px' }}
+                  >
+                    {tpl.name} ({tpl.stages.length} stages)
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
