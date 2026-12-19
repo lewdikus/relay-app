@@ -1189,6 +1189,7 @@ export async function startProjectPipeline(projectId: string): Promise<ProjectWi
 }
 
 const queuedStageFeedback = new Map<string, string>();
+const transientStageRetryCounts = new Map<string, { busy75: number; resume130: number }>();
 
 const inFlightOrchestratorStages = new Set<string>();
 const alertedSilentTaskIds = new Set<string>();
@@ -1551,9 +1552,9 @@ export async function runStage(
     }) => {
       finishStageExecution(project.id, stage.id, result);
     },
-    onError: (errMsg: string) => {
+    onError: (errMsg: string, exitCode?: number | null) => {
       deferredStageAsks.delete(stage.id);
-      failStageExecution(project.id, stage.id, errMsg);
+      failStageExecution(project.id, stage.id, errMsg, exitCode);
     },
   };
 
@@ -2008,6 +2009,7 @@ async function finishStageExecutionAsync(
   const stage = getStage(stageId);
   if (!project || !stage) return;
 
+  transientStageRetryCounts.delete(stage.id);
   // Withdraw any earlier false-alarm silent/failed alerts now that the stage finished cleanly
   for (const wid of withdrawWaitingItemsForStage(stage.id, ['stage_failed'])) {
     eventBus.publish({ type: 'item.updated', itemId: wid });
@@ -2342,11 +2344,82 @@ async function finishStageExecutionAsync(
   advanceProjectPipeline(project.id);
 }
 
-function failStageExecution(projectId: string, stageId: string, errMsg: string): void {
+function failStageExecution(
+  projectId: string,
+  stageId: string,
+  errMsg: string,
+  exitCode?: number | null
+): void {
   const project = getProject(projectId);
   const stage = getStage(stageId);
   if (!project || !stage) return;
 
+  const isBusy75 =
+    exitCode === 75 ||
+    /\bexit(?:ed with)?\s+code\s+75\b|same output is already (?:being )?render/i.test(errMsg);
+  const isStopped130 =
+    exitCode === 130 ||
+    /\bexit(?:ed with)?\s+code\s+130\b|Stopped\.\s*Run the same command again to continue/i.test(errMsg);
+
+  if (project.state !== 'paused' && (isBusy75 || (isStopped130 && !isPaidGenerationStage(stage)))) {
+    const counts = transientStageRetryCounts.get(stage.id) || { busy75: 0, resume130: 0 };
+    if (isBusy75 && counts.busy75 < 5) {
+      counts.busy75 += 1;
+      transientStageRetryCounts.set(stage.id, counts);
+      const delayMs = 20_000;
+      const note = `Output or lock busy (exit 75, retry ${counts.busy75}/5) — retrying in 20s`;
+      appendStageLog(stage.id, `\n[hub] ${note}: ${errMsg}\n`);
+      updateStage(stage.id, {
+        state: 'queued',
+        error_message: null,
+        attempt_count: Math.max(0, stage.attempt_count - 1),
+        steps: [...(stage.steps || []), { time: shortClock(), text: note }].slice(-20),
+      });
+      logActivity('orchestrator', 'stage.retry_later', note, project.id, {
+        stageId: stage.id,
+        exitCode: 75,
+        retry: counts.busy75,
+      });
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      setTimeout(() => {
+        const curProj = getProject(project.id);
+        const curStage = getStage(stage.id);
+        if (curProj && curProj.state !== 'paused' && curStage?.state === 'queued') {
+          drainQueuedStagesForAgent(curStage.owner);
+        }
+      }, delayMs);
+      return;
+    }
+
+    if (isStopped130 && counts.resume130 < 3) {
+      counts.resume130 += 1;
+      transientStageRetryCounts.set(stage.id, counts);
+      const note = `Stopped cleanly (exit 130, resume ${counts.resume130}/3) — resuming from finished frames`;
+      appendStageLog(stage.id, `\n[hub] ${note}: ${errMsg}\n`);
+      updateStage(stage.id, {
+        state: 'queued',
+        error_message: null,
+        attempt_count: Math.max(0, stage.attempt_count - 1),
+        steps: [...(stage.steps || []), { time: shortClock(), text: note }].slice(-20),
+      });
+      logActivity('orchestrator', 'stage.resuming', note, project.id, {
+        stageId: stage.id,
+        exitCode: 130,
+        resume: counts.resume130,
+      });
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      setTimeout(() => {
+        const curProj = getProject(project.id);
+        const curStage = getStage(stage.id);
+        if (curProj && curProj.state !== 'paused' && curStage?.state === 'queued') {
+          drainQueuedStagesForAgent(curStage.owner);
+        }
+      }, 3_000);
+      return;
+    }
+  }
+
+  transientStageRetryCounts.delete(stage.id);
   appendStageLog(stage.id, `\n[error] ${errMsg}\n`);
   updateStage(stage.id, {
     state: 'failed',
@@ -3015,6 +3088,21 @@ function buildStageHandoffPrompt(
     `- Keep permanent memory clean: Log project decisions in this project's STATUS.md / Context/ folder. Only write verified environment, path, or tool/CLI facts to MEMORY.md — never write one-off creative or project-specific feedback into MEMORY.md.`,
     `- Principles over rigidity: When writing or applying a reusable skill, use clear pass/fail exit criteria and note exceptions — never hardcode project-specific names, temporary paths, or padded review round counts from a single run.`
   );
+
+  if (
+    /\b(render|motion|animation|video|explainer|reel|storyboard|animatic|screenshot|capture)\b/i.test(
+      `${stage.title}\n${stage.description}\n${(stage.deliverables || []).join('\n')}`
+    )
+  ) {
+    parts.push(
+      ``,
+      `### Shared Video Renderer (Use Instead of Writing a New Renderer)`,
+      `- Call: \`node ~/Developer/skills/skills/video-production/scripts/render.mjs <page.html> --out <file> --job "$RELAY_TASK_ID" --log <file.jsonl>\` (respects \`STUDIO_RENDER_WORKERS\` automatically).`,
+      `- Exit \`75\` means the same output is already rendering: wait 20 seconds and retry (do not treat as a failure).`,
+      `- Exit \`130\` means stopped cleanly: re-run the exact same command to resume from finished frames.`,
+      `- Exit \`2\` means bad options, missing tool, or sandbox block: stop and report the exact error.`
+    );
+  }
 
   if (isPaidGenerationStage(stage)) {
     parts.push(

@@ -41,7 +41,7 @@ export interface TaskCallbacks {
     usage?: StageUsageMetrics | null;
     reviewEvidence?: string;
   }) => void;
-  onError: (error: string) => void;
+  onError: (error: string, exitCode?: number | null) => void;
   onAsk?: (ask: {
     kind?: 'question' | 'secret' | 'account';
     title: string;
@@ -567,7 +567,8 @@ class WorkerHub {
           this.activeTasks.delete(taskId);
           this.syncAgentBusyState(task.agentId);
           eventBus.publish({ type: 'agent.updated', agentId: task.agentId });
-          task.callbacks.onError(String(msg.error || 'Worker task failed'));
+          const exitCode = typeof msg.exitCode === 'number' ? msg.exitCode : null;
+          task.callbacks.onError(String(msg.error || 'Worker task failed'), exitCode);
         }
       }
     });

@@ -676,6 +676,7 @@ function runTask(msg) {
     RELAY_MEMORY_DIR: expandHome(String(ctx.memoryDir || config.memoryDir || '')),
     RELAY_HANDOFFS_DIR: expandHome(String(ctx.handoffsDir || config.handoffsDir || '')),
     RELAY_ACCOUNT_NAME: String(ctx.accountName || config.agentId || ''),
+    STUDIO_RENDER_WORKERS: String(execSlot.limit > 1 ? 4 : 6),
   });
 
   const installedProviders = detectInstalledProviders(env);
@@ -711,8 +712,7 @@ function runTask(msg) {
     args = [
       'exec',
       '--json',
-      '--sandbox',
-      'danger-full-access',
+      '--dangerously-bypass-approvals-and-sandbox',
       '--skip-git-repo-check',
       '--ephemeral',
       '--color',
@@ -1114,6 +1114,7 @@ function runTask(msg) {
       safeSend({
         type: 'task.error',
         taskId,
+        exitCode: typeof code === 'number' ? code : null,
         error: stderr.trim() || finalOut || \`Process exited with code \${code}\`,
       });
     }
@@ -2068,6 +2069,7 @@ def _run_task_locked(ws, msg):
         "RELAY_MEMORY_DIR": expand_home(str(ctx.get("memoryDir") or CONFIG.get("memoryDir") or "")),
         "RELAY_HANDOFFS_DIR": expand_home(str(ctx.get("handoffsDir") or CONFIG.get("handoffsDir") or "")),
         "RELAY_ACCOUNT_NAME": str(ctx.get("accountName") or CONFIG.get("agentId") or ""),
+        "STUDIO_RENDER_WORKERS": "4" if STAGE_MAX_SLOTS[0] > 1 else "6",
     })
 
     installed_providers = detect_installed_providers(env)
@@ -2097,7 +2099,7 @@ def _run_task_locked(ws, msg):
         bin_path = resolve_bin("codex", env)
         fd, tmp_codex_out = tempfile.mkstemp(prefix="relay-worker-codex-", suffix=".txt")
         os.close(fd)
-        args = [bin_path, "exec", "--json", "--sandbox", "danger-full-access", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
+        args = [bin_path, "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
         if model and model not in ("default", "codex-default"):
             args += ["-m", model]
         args += ["-c", f'model_reasoning_effort="{normalize_effort(effort)}"', "-"]
@@ -2395,6 +2397,7 @@ def _run_task_locked(ws, msg):
         ws.send_json({
             "type": "task.error",
             "taskId": task_id,
+            "exitCode": code if isinstance(code, int) else None,
             "error": final_out or f"Process exited with code {code}",
         })
 
