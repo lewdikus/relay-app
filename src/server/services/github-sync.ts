@@ -203,7 +203,7 @@ export function writeProjectCloseoutToRecord(project: ProjectWithStages): {
     (s) => `- Stage ${s.position}: ${s.title} (${s.owner})`
   );
   const whereItLives = project.folder_path
-    ? `Dropbox: \`Clients/${project.folder_path}\` (Relay \`${project.id}\`)`
+    ? `Studio Drive: \`~/Studio/Clients/${project.folder_path}\` (Relay \`${project.id}\`)`
     : `Relay \`${project.id}\``;
 
   if (fs.existsSync(readmePath)) {

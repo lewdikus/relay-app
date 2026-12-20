@@ -1285,7 +1285,7 @@ export function formatHaceChangesFeedback(review: HaceReviewRecord): string {
   }
   lines.push(
     '',
-    'Address every comment above, update the deliverable files in Dropbox, and summarize what changed for the next review round.'
+    'Address every comment above, update the deliverable files inside $RELAY_CLIENTS_DIR (Studio Drive ~/Studio/Clients, never Dropbox), and summarize what changed for the next review round.'
   );
   return lines.join('\n');
 }
