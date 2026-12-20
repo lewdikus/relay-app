@@ -1190,6 +1190,7 @@ export async function startProjectPipeline(projectId: string): Promise<ProjectWi
 
 const queuedStageFeedback = new Map<string, string>();
 const transientStageRetryCounts = new Map<string, { busy75: number; resume130: number }>();
+const stageAutoFixCycleCounts = new Map<string, number>();
 
 const inFlightOrchestratorStages = new Set<string>();
 const alertedSilentTaskIds = new Set<string>();
@@ -2180,20 +2181,23 @@ async function finishStageExecutionAsync(
     reviewNeedsChanges &&
     /no second provider/i.test(reviewedStage.review_summary || '');
 
-  // Auto-fix loop: when independent review asks for changes and retries remain, send findings
-  // straight back to the agent instead of interrupting Luke with a premature Needs-you sign-off card.
+  // Auto-fix loop: when independent review asks for changes and auto-fix rounds remain in the
+  // current cycle, send findings straight back to the agent instead of interrupting Luke.
   const latestProject = getProject(project.id);
   const autoFixRounds = Math.max(0, Math.min(5, settings.auto_fix_review_rounds ?? 2));
-  const maxAutoAttempts = Math.min(reviewedStage.max_attempts || 3, 1 + autoFixRounds);
+  const usedAutoFixesThisCycle = stageAutoFixCycleCounts.get(stage.id) || 0;
+  const hardAttemptCeiling = Math.max(reviewedStage.max_attempts || 3, 10);
   const paidStage = isPaidGenerationStage(reviewedStage);
   if (
     reviewNeedsChanges &&
     !missingSecondProvider &&
     !paidStage &&
     latestProject?.state !== 'paused' &&
-    reviewedStage.attempt_count < maxAutoAttempts
+    usedAutoFixesThisCycle < autoFixRounds &&
+    reviewedStage.attempt_count < hardAttemptCeiling
   ) {
-    const fixRound = reviewedStage.attempt_count;
+    const fixRound = usedAutoFixesThisCycle + 1;
+    stageAutoFixCycleCounts.set(stage.id, fixRound);
     const conciseReview = (reviewedStage.review_summary || 'Independent review requested changes.')
       .replace(/\s*VERDICT:\s*CHANGES_REQUESTED\s*$/i, '')
       .trim()
@@ -2220,6 +2224,9 @@ async function finishStageExecutionAsync(
     });
     return;
   }
+
+  // Clear per-cycle counter once review passes or escalates to Luke
+  stageAutoFixCycleCounts.delete(stage.id);
 
   // Decide whether this stage actually requires Luke's sign-off under Settings.approval_cadence
   const hasVisualDeliverables =
@@ -2727,6 +2734,8 @@ export async function handleNeedsYouAnswer(params: {
           'string'
             ? String((item.meta as { client_hace_feedback?: string }).client_hace_feedback).trim()
             : '';
+        // Fresh auto-fix budget for this manual revision cycle so Relay resolves minor reviewer follow-ups before paging Luke again
+        stageAutoFixCycleCounts.delete(targetStageId);
         const baseRevisionParts: string[] = [];
         if (trimmedAnswerText) baseRevisionParts.push(`Luke's direction:\n${trimmedAnswerText}`);
         if (clientHaceFeedback) {
@@ -3358,12 +3367,21 @@ function buildDeliverableEvidenceForReview(
 
   const deliverables = resolveStageDeliverables(project, stage).filter((d) => d.kind !== 'folder');
   if (deliverables.length > 0) {
+    const isSkillStage = isSkillAuthoringStage(stage);
     const fileList: string[] = [];
     const excerpts: string[] = [];
     let excerptBytes = 0;
-    const MAX_EXCERPT_BYTES = 7500;
+    const MAX_EXCERPT_BYTES = isSkillStage ? 22000 : 12000;
+    const PER_FILE_BUDGET = isSkillStage ? 4000 : 2500;
 
-    for (const d of deliverables.slice(0, 25)) {
+    // Prioritize SKILL.md and markdown docs first so multi-file skill reviews see all key docs on Round 1
+    const orderedDeliverables = [...deliverables].sort((a, b) => {
+      const score = (name: string) =>
+        /^skill\.md$/i.test(name) ? 0 : /\.md$/i.test(name) ? 1 : 2;
+      return score(a.name) - score(b.name);
+    });
+
+    for (const d of orderedDeliverables.slice(0, 25)) {
       const resolved = resolveSafeClientsPath(d.relPath);
       if (!resolved || resolved.stat.isDirectory()) continue;
       fileList.push(`- Clients/${d.relPath} (${resolved.stat.size} bytes)`);
@@ -3372,7 +3390,7 @@ function buildDeliverableEvidenceForReview(
         try {
           ensureDownloadedIfNeeded(resolved.absPath);
           const content = fs.readFileSync(resolved.absPath, 'utf8');
-          const budget = Math.min(2000, MAX_EXCERPT_BYTES - excerptBytes);
+          const budget = Math.min(PER_FILE_BUDGET, MAX_EXCERPT_BYTES - excerptBytes);
           const snippet = content.length > budget ? `${content.slice(0, budget)}\n...[truncated]` : content;
           excerpts.push(`#### Clients/${d.relPath}\n${snippet}`);
           excerptBytes += snippet.length;
@@ -3389,7 +3407,7 @@ function buildDeliverableEvidenceForReview(
     }
   }
 
-  return sections.join('\n\n').slice(0, 14000);
+  return sections.join('\n\n').slice(0, 28000);
 }
 
 // Section 4: Independent Cross-Provider Review (scaled to Risk Tier)
@@ -3463,8 +3481,21 @@ export async function runIndependentReview(
     return getProjectWithStages(project.id)!;
   }
 
+  const priorReviewCount = (stage.reviews || []).length;
+  const priorBlockedSummary =
+    priorReviewCount > 0 && stage.review_status === 'blocked' && stage.review_summary
+      ? stage.review_summary
+          .replace(/\s*VERDICT:\s*CHANGES_REQUESTED\s*$/i, '')
+          .trim()
+          .slice(0, 2200)
+      : '';
+
+  const followUpDirective = priorBlockedSummary
+    ? `\n\nFOLLOW-UP REVIEW RULE (Review #${priorReviewCount + 1} — DO NOT MOVE THE GOALPOSTS): A previous review already audited this stage and listed specific must-fix items. Your primary job now is to verify whether those previous must-fix items were fixed and check for severe new regressions (broken files, factual errors, data loss). Do NOT fail this follow-up review over brand-new minor wording, polish, rounding, or secondary style nitpicks that were not raised in the previous review. If the previous must-fix items are fixed cleanly and no severe regression was introduced, return VERDICT: PASS.`
+    : '';
+
   const skillAuditDirective = isSkillStage
-    ? `\n\nSKILL GENERALIZATION AUDIT (REQUIRED — this stage writes or updates a reusable skill): Scrutinize the skill strictly for over-fitting to this single project run. You MUST flag VERDICT: CHANGES_REQUESTED if the skill contains ANY of: (1) run-specific accidents or padded iteration counts baked into the process (e.g. "run 8 review rounds" instead of concise pass/fail exit criteria), (2) hardcoded client/project names, one-off filenames, specific music tracks, exact frame counts, or temporary folder quirks that won't generalize, (3) rigid "always/never" absolutes without context or "when to skip / exception" guidance, or (4) bloated run-transcript storytelling instead of a crisp, reusable high-level playbook.`
+    ? `\n\nSKILL GENERALIZATION AUDIT (this stage writes or updates a reusable skill): Check for real generalization blockers only: (1) run-specific accidents or padded review round counts baked into the process instead of clear pass/fail exit criteria, (2) hardcoded client/project names, one-off filenames, specific music tracks, or temporary folder quirks in reusable instructions, (3) rigid "always/never" absolutes with no exception or skip guidance, or (4) bloated run-transcript storytelling instead of a reusable playbook. Ignore trivial phrasing or rounding nitpicks once these real blockers are clean.`
     : '';
 
   const baseEvidence = buildDeliverableEvidenceForReview(project, stage, workerReviewEvidence);
@@ -3518,8 +3549,8 @@ export async function runIndependentReview(
 
     const fallbackRes = await generateCompletion({
       role: 'independent_review',
-      system: `You are running an independent review of a completed stage. Check requirements, missing edge cases, clarity, and handoff readiness concisely.${skillAuditDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed." or "One small note on button contrast."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`,
-      prompt: `Project: ${project.title}\nStage: ${stage.title} (${stage.owner})\nWrite Scope: ${stage.write_scope}\nDeliverables: ${stage.deliverables.join(', ')}\n\nStage Output:\n${stage.output_summary || stage.live_log.slice(-2500)}${evidenceBlock ? `\n\nActual Diff & Deliverable Evidence:\n${evidenceBlock}` : ''}`,
+      system: `You are running an independent review of a completed stage. Check requirements, missing edge cases, clarity, and handoff readiness concisely.${skillAuditDirective}${followUpDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed." or "One small note on button contrast."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`,
+      prompt: `Project: ${project.title}\nStage: ${stage.title} (${stage.owner})\nWrite Scope: ${stage.write_scope}\nDeliverables: ${stage.deliverables.join(', ')}${priorBlockedSummary ? `\n\nPrevious Review Must-Fix Items to Verify:\n${priorBlockedSummary}` : ''}\n\nStage Output:\n${stage.output_summary || stage.live_log.slice(-2500)}${evidenceBlock ? `\n\nActual Diff & Deliverable Evidence:\n${evidenceBlock}` : ''}`,
       maxTokens: 1200,
     });
 
@@ -3561,7 +3592,7 @@ export async function runIndependentReview(
     (stage.risk_tier === 2
       ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work explicitly scheduled in upcoming stages (such as live production deployment, rollout, 24-hour soak tests, or full integration testing). (2) If the author ran on a remote Mac whose local files aren't mounted here, judge the provided git diff evidence, stage summary, and actual test outputs — do NOT fail solely because remote source paths are unreadable from the hub.`
       : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff inside THIS stage's scope. Do NOT fail a mid-project stage for work scheduled in upcoming stages, and do NOT fail solely because remote machine files aren't mounted locally when diff evidence and test results are present.`) +
-    `${skillAuditDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
+    `${skillAuditDirective}${followUpDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
 
   const reviewPrompt = `Project: ${project.title} (${project.client || 'Internal'})
 Stage Roadmap (judge ONLY the current stage; do not demand work assigned to upcoming stages):
@@ -3569,7 +3600,9 @@ ${roadmapBlock}
 
 Stage Under Review: ${stage.position}. ${stage.title} (Owner: ${stage.owner}, Author provider: ${stage.author_provider || 'unknown'})
 Write Scope: ${stage.write_scope || 'n/a'}
-Expected Deliverables: ${stage.deliverables.join('; ')}
+Expected Deliverables: ${stage.deliverables.join('; ')}${
+    priorBlockedSummary ? `\n\nPrevious Review Must-Fix Items to Verify:\n${priorBlockedSummary}` : ''
+  }
 
 Stage Output & Summary:
 ${stage.output_summary || '(No output summary)'}
@@ -4753,6 +4786,7 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
 
     if (record.round_number < MAX_HACE_AUTO_ROUNDS) {
       updateStage(stage.id, { requires_approval: true });
+      stageAutoFixCycleCounts.delete(stage.id);
       await syncPendingPlanFromFeedback(project.id, feedback, stage.title, {
         includeStageId: stage.id,
       });
