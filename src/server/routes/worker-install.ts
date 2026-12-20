@@ -2140,6 +2140,18 @@ async function runStudioDriveSyncPass(_reason) {
               const curSha = sha256FileSync(abs);
               if (!tracked || curSha === tracked.sha256) {
                 fs.rmSync(abs, { force: true });
+                let curDir = path.dirname(abs);
+                const resolvedRoot = path.resolve(rootDir);
+                while (path.resolve(curDir).startsWith(resolvedRoot + path.sep)) {
+                  const entries = fs.readdirSync(curDir);
+                  if (entries.length === 0 || (entries.length === 1 && entries[0] === '.DS_Store')) {
+                    if (entries.length === 1) fs.rmSync(path.join(curDir, '.DS_Store'), { force: true });
+                    fs.rmdirSync(curDir);
+                    curDir = path.dirname(curDir);
+                  } else {
+                    break;
+                  }
+                }
               }
             } catch {}
           }
@@ -3873,6 +3885,17 @@ def drive_sync_once():
                             cur_sha = drive_sha256_file(abs_p)
                             if not tracked or cur_sha == tracked.get("sha256"):
                                 os.remove(abs_p)
+                                cur_dir = os.path.dirname(abs_p)
+                                resolved_root = os.path.realpath(root_dir)
+                                while os.path.realpath(cur_dir).startswith(resolved_root + os.sep):
+                                    entries = os.listdir(cur_dir)
+                                    if len(entries) == 0 or entries == [".DS_Store"]:
+                                        if entries == [".DS_Store"]:
+                                            os.remove(os.path.join(cur_dir, ".DS_Store"))
+                                        os.rmdir(cur_dir)
+                                        cur_dir = os.path.dirname(cur_dir)
+                                    else:
+                                        break
                         except Exception:
                             pass
                     state["files"].pop(rel, None)
