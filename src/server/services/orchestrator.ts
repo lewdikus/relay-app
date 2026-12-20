@@ -3248,7 +3248,7 @@ function buildStageHandoffPrompt(
       : `Work inside the shared Dropbox Clients folder ($RELAY_CLIENTS_DIR) in your domain scope (skip any folder starting with "_").`,
     ...(project.folder_path
       ? [
-          `- Required for review and Hace upload: Save all deliverables, Hace HTML boards, images, audio sketches, and rendered videos inside Dropbox under ${effectiveWriteScope} (never only in a local Desktop folder), and list their Clients/... paths in your summary so Relay can verify and publish them to Hace automatically.`,
+          `- Review & final deliverables in Dropbox: Save ONLY review round packages (Hace HTML boards with web-sized assets, review MP4 cuts, screenshots, docs) and final deliverables inside Dropbox under ${effectiveWriteScope}, and list their Clients/... paths in your summary so Relay can verify and publish them to Hace. Keep heavy working media (raw footage, ProRes intermediates, frame PNG sequences, Blender caches, and raw multitrack WAV stems) on local storage (such as Adam-Media), never in Dropbox.`,
         ]
       : []),
     ``,
