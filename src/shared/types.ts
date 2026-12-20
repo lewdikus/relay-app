@@ -429,6 +429,7 @@ export interface HaceReviewRecord {
   comments: HaceReviewComment[];
   links: HaceReviewLink[];
   needs_you_item_id: string | null;
+  bundle_sha256?: string | null;
   decided_at: string | null;
   expires_at: string;
   created_at: string;

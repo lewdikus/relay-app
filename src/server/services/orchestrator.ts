@@ -457,7 +457,10 @@ Rules:
    - 0 (trivial): internal tweaks, formatting, docs, non-security config.
    - 1 (normal): features, refactors, bug fixes, or ANY client-facing output.
    - 2 (high-stakes): auth, payments, data loss, sandboxing, secrets, or anything public/irreversible.
-5. Set requires_approval: true ONLY on real human checkpoints: Stage 1 / decision stages (architecture, scope, direction, concept picks), client-facing visual previews, and final pre-launch / deploy / spend / irreversible stages. Leave mid-project internal build stages as requires_approval: false so they auto-advance once tests and independent review pass. Do NOT create a separate "Independent review" stage — Relay already runs automatic cross-provider review after stages.
+5. Split stages cleanly into **Verifiable** vs. **Taste / Creative** checkpoints:
+   - **Verifiable work** (code, tests, builds, signing, SEO audits, migrations, repo scaffolds): set requires_approval: false so Relay runs tests + independent review and auto-advances without interrupting Luke.
+   - **Taste / creative milestones** (creative direction, mood boards, homepage concepts, design systems, storyboards, animatics, production proofs, rough cuts, final grade/mix/master) and **irreversible public actions** (launch, deploy, DNS cutover, paid spend, client handoff): set requires_approval: true so Luke always reviews them in Hace before downstream polish begins.
+   - Do NOT create a separate "Independent review" stage — Relay already runs automatic cross-provider review after stages.
 6. Assign a role and effort (low | medium | high | xhigh) per stage, keeping the lightest process that keeps risk acceptable.
 7. Write all stage titles in plain sentence case (e.g. "Brand identity and visual direction", "Build and launch the site"), never Title Case.
 8. Include "preflight_questions": an array of 0 to 4 ultra-concise questions ONLY for genuinely missing blocking inputs (missing URLs, Figma links, logins, brand constraints, or assets) that are NOT already answered in the direction, links, attachments, or saved studio/client rules below. Return [] if nothing is missing.
@@ -563,7 +566,7 @@ Available Agents: ${eligibleIds.join(', ')}${
     const isCheckpoint =
       idx === 0 ||
       idx === totalPlannedStages - 1 ||
-      /(architecture|scope|decision|concept|direction|design|brief|rollout|launch|deploy|publish|release|pilot|security review|client review)/i.test(
+      /(architecture|scope|decision|concept|direction|design|brief|rollout|launch|deploy|publish|release|pilot|security review|client review|proof|rough\s+cut|animatic|storyboard|style\s*frame|mood\s*board|homepage|grade|mix|master|cut|preview|visual)/i.test(
         s.title
       );
     const requiresApproval =
@@ -2519,7 +2522,7 @@ async function finishStageExecutionAsync(
   const isHumanCheckpoint =
     reviewedStage.position === 1 ||
     reviewedStage.position === maxPosition ||
-    /(architecture|scope|decision|concept|direction|design|brief|rollout|launch|deploy|publish|release|pilot|security review|client review)/i.test(
+    /(architecture|scope|decision|concept|direction|design|brief|rollout|launch|deploy|publish|release|pilot|security review|client review|proof|rough\s+cut|animatic|storyboard|style\s*frame|mood\s*board|homepage|grade|mix|master|cut|preview|visual)/i.test(
       reviewedStage.title
     );
   const autonomyMode = (latestProject?.autonomy_mode || project.autonomy_mode || 'checkpoints') as
@@ -3599,6 +3602,20 @@ function buildStageHandoffPrompt(
   );
 
   if (
+    /\b(concept|direction|storyboard|animatic|proof|rough\s+cut|wireframe|prototype|sketch|mood\s*board)\b/i.test(
+      `${stage.title}\n${stage.description}`
+    )
+  ) {
+    parts.push(
+      ``,
+      `### Creative Draft Speed vs. Final Polish`,
+      `- Get a watchable/viewable draft in front of Luke quickly (~15 to 30 minutes) before sinking hours into final-quality polish.`,
+      `- For animatics, proofs, and rough cuts: use fast preview rendering (Blender EEVEE/Workbench, low-sample/half-res proxy, or \`render.mjs --draft\`). Skip full Cycles batch renders, ProRes proxy encodes, and DaVinci Resolve conforms until the final master stage after Luke approves the rough cut (exception: one short look-dev still or clip when shader/lighting look-dev is the explicit goal).`,
+      `- Cap internal pre-delivery self-checks to at most 1 quick pass (fix obvious broken frames, crashes, or continuity jumps), then let Luke review in Hace. Do NOT run 3 internal multi-model re-render loops before Luke has reacted.`
+    );
+  }
+
+  if (
     /\b(render|motion|animation|video|explainer|reel|storyboard|animatic|screenshot|capture)\b/i.test(
       `${stage.title}\n${stage.description}\n${(stage.deliverables || []).join('\n')}`
     )
@@ -3730,7 +3747,7 @@ function buildStageHandoffPrompt(
     `## 5. Limits, Approvals & Reply Format`,
     `- Use your own domain expertise, local agent folder, skills repo (~/Developer/skills/skills/), standing rules (~/Developer/skills/rules/RULES.md), and shared Clients folder.`,
     `- Approvals: routine decisions inside the brief, permissions and budget are yours. Sends, posts, spend, anything a client sees, and Amply OS deletes/money/access changes require Luke's approval first.`,
-    `- Asking Luke for a blocking decision (pauses the pipeline before the next stage runs): if you need Luke to confirm a choice, approve spend, or decide something before downstream work starts, include a single line in your reply starting with \`RELAY_ASK_JSON:\` followed by compact single-line JSON:`,
+    `- Asking Luke for a blocking decision (pauses the pipeline before the next stage runs): ONLY emit \`RELAY_ASK_JSON:\` for (1) real taste/creative choices (picking a direction, approving rough cut or visual proof), (2) missing credentials/access or paid external spend, or (3) irreversible public actions (production deploy, DNS switch, client delivery). NEVER interrupt Luke for local engineering or process choices you can safely solve yourself (such as working from a clean local scratch copy when a folder has no git repo, picking a temp folder, or asking to re-check a prior stage Relay already marked PASSED). Format as a single line starting with \`RELAY_ASK_JSON:\`:`,
     `  RELAY_ASK_JSON:{"title":"Short decision title","body":"Concise context, recommendation, and trade-offs.","options":[{"id":"confirm","label":"Confirm recommendation","style":"primary"},{"id":"changes","label":"Approve with changes","style":"default","input":{"type":"text","label":"What should change?","required":true}},{"id":"pause","label":"Pause project","style":"destructive"}]}`,
     `  Include \`"input":{"type":"text","label":"...","required":true}\` on any option where Luke needs to write changes or a reply. Relay will hold the next stage, send the question to Luke's Needs you inbox (and Yueh), and pass his decision and text into the next stage automatically. Only emit \`RELAY_ASK_JSON:\` when a real decision from Luke is needed before the next stage runs.`,
     `- Requesting a missing credential, API key, or account sign-in (NEVER ask Luke to paste a secret or token into chat or Needs you): emit \`RELAY_ASK_JSON:\` with \`"kind":"secret"\` (for API keys/tokens) or \`"kind":"account"\` (for CLI/OAuth logins like \`gh auth login\` or \`vercel login\`) and numbered \`"steps"\` explaining where to place it on your Mac:`,

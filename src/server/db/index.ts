@@ -511,6 +511,7 @@ function runColumnMigrations(): void {
   ensureColumn('projects', 'priority', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('projects', 'autonomy_mode', "TEXT NOT NULL DEFAULT 'checkpoints'");
   ensureColumn('hace_reviews', 'audience', "TEXT NOT NULL DEFAULT 'internal'");
+  ensureColumn('hace_reviews', 'bundle_sha256', 'TEXT');
   ensureColumn('stages', 'risk_tier', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('stages', 'role', "TEXT NOT NULL DEFAULT 'builder_well_specified'");
   ensureColumn('stages', 'effort', "TEXT NOT NULL DEFAULT 'medium'");
@@ -2160,6 +2161,7 @@ function mapHaceReview(row: Record<string, unknown>): HaceReviewRecord {
     comments: JSON.parse(String(row.comments || '[]')) as HaceReviewComment[],
     links: JSON.parse(String(row.links || '[]')) as HaceReviewLink[],
     needs_you_item_id: row.needs_you_item_id ? String(row.needs_you_item_id) : null,
+    bundle_sha256: row.bundle_sha256 ? String(row.bundle_sha256) : null,
     decided_at: row.decided_at ? String(row.decided_at) : null,
     expires_at: String(row.expires_at),
     created_at: String(row.created_at),
@@ -2178,6 +2180,7 @@ export function createHaceReviewRecord(input: {
   status: HaceReviewRecord['status'];
   links: HaceReviewLink[];
   needs_you_item_id?: string | null;
+  bundle_sha256?: string | null;
   expires_at: string;
 }): HaceReviewRecord {
   const now = nowIso();
@@ -2185,8 +2188,8 @@ export function createHaceReviewRecord(input: {
     INSERT INTO hace_reviews (
       id, project_id, stage_id, mode, audience, round_number, previous_review_id,
       status, decision, reviewer_email, identity, summary, comments,
-      links, needs_you_item_id, decided_at, expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '[]', ?, ?, NULL, ?, ?, ?)
+      links, needs_you_item_id, bundle_sha256, decided_at, expires_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '[]', ?, ?, ?, NULL, ?, ?, ?)
   `).run(
     input.id,
     input.project_id,
@@ -2198,6 +2201,7 @@ export function createHaceReviewRecord(input: {
     input.status,
     JSON.stringify(input.links || []),
     input.needs_you_item_id || null,
+    input.bundle_sha256 || null,
     input.expires_at,
     now,
     now

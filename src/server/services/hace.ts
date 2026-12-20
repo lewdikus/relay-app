@@ -810,6 +810,32 @@ export async function openHaceReviewForStage(params: {
     );
   }
 
+  // Compute a deterministic bundle hash so Relay never silently uploads the exact same Round N bundle as Round N+1.
+  const bundleHasher = crypto.createHash('sha256');
+  if (nativeVideoUpload) {
+    const vidHash = crypto.createHash('sha256').update(fs.readFileSync(nativeVideoUpload.absPath)).digest('hex');
+    bundleHasher.update(`video:${nativeVideoUpload.name}:${nativeVideoUpload.size}:${vidHash}\n`);
+  }
+  if (preview) {
+    bundleHasher.update(`preview:${preview.page}\n`);
+    for (const f of [...preview.files].sort((a, b) => a.path.localeCompare(b.path))) {
+      bundleHasher.update(`pf:${f.path}:${f.sha256}\n`);
+    }
+  }
+  for (const s of [...screenshots].sort((a, b) => a.name.localeCompare(b.name))) {
+    bundleHasher.update(`ss:${s.name}:${s.sha256}\n`);
+  }
+  const bundleSha256 = bundleHasher.digest('hex');
+  if (
+    latestPrior &&
+    latestPrior.bundle_sha256 &&
+    latestPrior.bundle_sha256 === bundleSha256
+  ) {
+    throw new Error(
+      `Refused to open Hace Round ${roundNumber}: the review files are byte-for-byte identical to Round ${latestPrior.round_number} (${bundleSha256.slice(0, 12)}). Check whether the agent wrote to the wrong folder or failed to rebuild the files.`
+    );
+  }
+
   const expiresDays = Math.min(Math.max(Number(params.expiresDays) || 14, 1), 89);
   const expiresAt = new Date(Date.now() + expiresDays * 24 * 3600 * 1000).toISOString();
 
@@ -990,6 +1016,7 @@ export async function openHaceReviewForStage(params: {
     previous_review_id: latestPrior?.id || null,
     status,
     links: created.links || [],
+    bundle_sha256: bundleSha256,
     expires_at: expiresAt,
   });
 
