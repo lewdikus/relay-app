@@ -190,6 +190,13 @@ export interface StageExportCheck {
   audio_codec: string | null;
   has_audio: boolean;
   issues: string[];
+  review_frames?: {
+    cut_pairs_path: string | null;
+    cut_pairs_count: number;
+    dense_strip_path: string | null;
+    dense_fps: number;
+    cuts_sec: number[];
+  } | null;
 }
 
 export interface StageRecord {

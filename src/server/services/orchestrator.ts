@@ -3600,6 +3600,88 @@ const REVIEW_TEXT_EXTS = new Set([
   '.toml',
 ]);
 
+const REVIEW_TRANSCRIPT_FILE_RE = /(?:review|critique|audit|codex|claude|gemini|blind|verdict).*\.md$/i;
+const BLOCKING_VERDICT_RE =
+  /\bREVISE\s+BEFORE\s+LUKE\b|\bVERDICT\s*:\s*(?:REVISE|CHANGES_REQUESTED|BLOCK(?:ED)?|FAIL(?:ED)?)\b|\bSTATUS\s*:\s*(?:REVISE\s+BEFORE\s+LUKE|CHANGES_REQUESTED|BLOCKED)\b/i;
+const RECHECK_PASSED_RE =
+  /\b(?:re-?check|rev\s*[2-9]|round\s*[2-9]|verification)[^.\n]{0,80}\b(?:pass(?:ed)?|approved|clear(?:ed)?|resolved|verified)\b|\ball\s+must[- ]fix(?:es)?[^.\n]{0,60}\b(?:resolved|fixed|gone|cleared|verified)\b|\bVERDICT\s*:\s*(?:PASS|APPROVED|READY\s+FOR\s+LUKE)\b/i;
+const DEFERRED_MUST_FIX_RE =
+  /\b(?:defer(?:red|ring)?|push(?:ed|ing)?|postpon(?:ed|ing)?|mov(?:ed|ing)?|punted?)\b[^.\n]{0,90}\b(?:must[- ]fix|revise\s+before\s+luke|blocking\s+(?:visual|audio|continuity|defect|issue))\b[^.\n]{0,70}\bstage\s*\d+\b/i;
+
+export function checkUnresolvedReviewerMustFixes(
+  project: ProjectRecord,
+  stage: StageRecord
+): string[] {
+  const issues: string[] = [];
+  const summary = String(stage.output_summary || '');
+  const lukeApprovedDeferral = /\bluke\s+(?:explicitly\s+)?approved\s+deferr/i.test(summary);
+
+  if (!lukeApprovedDeferral && DEFERRED_MUST_FIX_RE.test(summary)) {
+    issues.push(
+      'Stage summary defers a reviewer Must-Fix / blocking defect to a later stage without Luke approval. Fix it in this stage and run a re-check with the same reviewer first.'
+    );
+  }
+
+  const deliverables = resolveStageDeliverables(project, stage).filter(
+    (d) =>
+      d.kind !== 'folder' &&
+      REVIEW_TRANSCRIPT_FILE_RE.test(d.name) &&
+      !/^(?:status|readme)\.md$/i.test(d.name)
+  );
+  if (deliverables.length === 0) return issues;
+
+  const transcripts: Array<{ relPath: string; name: string; mtimeMs: number; text: string }> = [];
+  for (const d of deliverables.slice(0, 20)) {
+    const resolved = resolveSafeClientsPath(d.relPath);
+    if (!resolved || resolved.stat.isDirectory() || resolved.stat.size <= 0) continue;
+    try {
+      ensureDownloadedIfNeeded(resolved.absPath);
+      const text = fs.readFileSync(resolved.absPath, 'utf8');
+      transcripts.push({
+        relPath: d.relPath,
+        name: d.name,
+        mtimeMs: resolved.stat.mtimeMs,
+        text,
+      });
+    } catch {
+      // skip unreadable file
+    }
+  }
+
+  if (transcripts.length === 0) return issues;
+
+  // Check if any transcript has a blocking REVISE / CHANGES_REQUESTED verdict with no matching re-check pass
+  const recheckConfirmedGlobally =
+    transcripts.some((t) => RECHECK_PASSED_RE.test(t.text) && !BLOCKING_VERDICT_RE.test(t.text.slice(-1500))) ||
+    /\bre-?check[^.\n]{0,80}\b(?:pass(?:ed)?|confirmed|resolved|cleared|ready\s+for\s+luke)\b/i.test(summary);
+
+  for (const t of transcripts) {
+    if (!BLOCKING_VERDICT_RE.test(t.text)) continue;
+    const hasLaterPassInSameFile = RECHECK_PASSED_RE.test(t.text.slice(-1500)) && !BLOCKING_VERDICT_RE.test(t.text.slice(-600));
+    const hasNewerRecheckFile = transcripts.some(
+      (other) =>
+        other.relPath !== t.relPath &&
+        other.mtimeMs >= t.mtimeMs &&
+        RECHECK_PASSED_RE.test(other.text)
+    );
+    if (!hasLaterPassInSameFile && !hasNewerRecheckFile && !recheckConfirmedGlobally && !lukeApprovedDeferral) {
+      issues.push(
+        `Reviewer transcript Clients/${t.relPath} has an unresolved REVISE / Must-Fix verdict with no confirmed same-reviewer re-check pass. Fix all Must-Fix items and re-verify before handing off to Hace or Luke.`
+      );
+    }
+  }
+
+  return issues;
+}
+
+function isVideoOrAnimationStage(stage: StageRecord, hasExportCheck: boolean): boolean {
+  if (hasExportCheck) return true;
+  const hay = `${stage.title}\n${stage.description}\n${(stage.deliverables || []).join('\n')}`;
+  return /\b(video|animatic|animation|storyboard|motion|resolve|cut|reel|footage|blender|three\.js|mp4|mov)\b/i.test(
+    hay
+  );
+}
+
 function runMechanicalPreChecks(
   project: ProjectRecord,
   stage: StageRecord
@@ -3621,6 +3703,8 @@ function runMechanicalPreChecks(
       issues.push(`Declared artifact is empty (0 bytes): ${rawPath}`);
     }
   }
+
+  issues.push(...checkUnresolvedReviewerMustFixes(project, stage));
 
   return issues.length > 0 ? { ok: false, issues } : { ok: true };
 }
@@ -3768,9 +3852,16 @@ export async function runIndependentReview(
     ? `\n\nSKILL GENERALIZATION AUDIT (this stage writes or updates a reusable skill): Check for real generalization blockers only: (1) run-specific accidents or padded review round counts baked into the process instead of clear pass/fail exit criteria, (2) hardcoded client/project names, one-off filenames, specific music tracks, or temporary folder quirks in reusable instructions, (3) rigid "always/never" absolutes with no exception or skip guidance, or (4) bloated run-transcript storytelling instead of a reusable playbook. Ignore trivial phrasing or rounding nitpicks once these real blockers are clean.`
     : '';
 
+  const videoAuditDirective = isVideoOrAnimationStage(stage, Boolean(exportCheck))
+    ? `\n\nVIDEO / ANIMATION QA PROTOCOL: Check three things cleanly: (1) Hard Must-Fix Gate — if any sub-reviewer logged a Must-Fix or REVISE BEFORE LUKE item that was deferred to a later stage without Luke's explicit approval, or lacks a confirmed re-check pass from that same reviewer, return VERDICT: CHANGES_REQUESTED. (2) Visual Sampling & Continuity — verify the producer used cut pairs (last frame of shot A beside first frame of shot B) and a 4-6 fps dense motion strip rather than 1 fps sampling alone, and for scenes with hands, characters, or physical props verify a 3-ratio proportion table was checked before opinions (pure 2D UI/typography clips skip the proportion table). (3) Brief Compliance — check explicit creative constraints from the brief one by one.`
+    : '';
+
   const baseEvidence = buildDeliverableEvidenceForReview(project, stage, workerReviewEvidence);
+  const reviewFramesBlock = exportCheck?.review_frames
+    ? `\n- Cut-pair contact sheet (${exportCheck.review_frames.cut_pairs_count} cuts): ${exportCheck.review_frames.cut_pairs_path ? `Clients/${exportCheck.review_frames.cut_pairs_path}` : 'none (single continuous shot)'}\n- Dense motion strip (${exportCheck.review_frames.dense_fps} fps): ${exportCheck.review_frames.dense_strip_path ? `Clients/${exportCheck.review_frames.dense_strip_path}` : 'not generated'}`
+    : '';
   const evidenceBlock = exportCheck
-    ? `${baseEvidence}\n\n### Automated Video Export Verification (ffprobe + SHA-256)\n- ${formatExportCheckSummary(exportCheck)}\n- Full SHA-256: ${exportCheck.sha256}`.trim()
+    ? `${baseEvidence}\n\n### Automated Video Export Verification (ffprobe + SHA-256 + Review Frames)\n- ${formatExportCheckSummary(exportCheck)}\n- Full SHA-256: ${exportCheck.sha256}${reviewFramesBlock}`.trim()
     : baseEvidence;
 
   const alt = pickIndependentReviewerProvider(stage.author_provider);
@@ -3819,7 +3910,7 @@ export async function runIndependentReview(
 
     const fallbackRes = await generateCompletion({
       role: 'independent_review',
-      system: `You are running an independent review of a completed stage. Check requirements, missing edge cases, clarity, and handoff readiness concisely.${skillAuditDirective}${followUpDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed." or "One small note on button contrast."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`,
+      system: `You are running an independent review of a completed stage. Check requirements, missing edge cases, clarity, and handoff readiness concisely.${skillAuditDirective}${videoAuditDirective}${followUpDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed." or "One small note on button contrast."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`,
       prompt: `Project: ${project.title}\nStage: ${stage.title} (${stage.owner})\nWrite Scope: ${stage.write_scope}\nDeliverables: ${stage.deliverables.join(', ')}${priorBlockedSummary ? `\n\nPrevious Review Must-Fix Items to Verify:\n${priorBlockedSummary}` : ''}\n\nStage Output:\n${stage.output_summary || stage.live_log.slice(-2500)}${evidenceBlock ? `\n\nActual Diff & Deliverable Evidence:\n${evidenceBlock}` : ''}`,
       maxTokens: 1200,
     });
@@ -3862,7 +3953,7 @@ export async function runIndependentReview(
     (stage.risk_tier === 2
       ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work explicitly scheduled in upcoming stages (such as live production deployment, rollout, 24-hour soak tests, or full integration testing). (2) If the author ran on a remote Mac whose local files aren't mounted here, judge the provided git diff evidence, stage summary, and actual test outputs — do NOT fail solely because remote source paths are unreadable from the hub.`
       : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff inside THIS stage's scope. Do NOT fail a mid-project stage for work scheduled in upcoming stages, and do NOT fail solely because remote machine files aren't mounted locally when diff evidence and test results are present.`) +
-    `${skillAuditDirective}${followUpDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
+    `${skillAuditDirective}${videoAuditDirective}${followUpDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
 
   const reviewPrompt = `Project: ${project.title} (${project.client || 'Internal'})
 Stage Roadmap (judge ONLY the current stage; do not demand work assigned to upcoming stages):

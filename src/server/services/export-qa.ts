@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ProjectRecord, StageExportCheck, StageRecord } from '../../shared/types.js';
 import {
@@ -81,6 +82,46 @@ function pickPrimaryVideoExport(
     name: best.name,
     size: best.size,
   };
+}
+
+function generateReviewFramesForVideo(
+  absPath: string,
+  relPath: string
+): StageExportCheck['review_frames'] {
+  const scriptPath = path.join(
+    os.homedir(),
+    'Developer',
+    'skills',
+    'skills',
+    'video-production',
+    'scripts',
+    'review-frames.mjs'
+  );
+  if (!fs.existsSync(scriptPath)) return null;
+
+  const outDir = path.join(path.dirname(absPath), 'review-frames');
+  try {
+    const stdout = execFileSync(
+      process.execPath,
+      [scriptPath, absPath, '--out', outDir, '--fps', '5', '--json'],
+      { encoding: 'utf8', timeout: 60_000, maxBuffer: 2 * 1024 * 1024 }
+    );
+    const parsed = JSON.parse(stdout) as {
+      cuts_sec?: number[];
+      cut_pairs?: { path?: string; pairs?: number } | null;
+      dense_strip?: { path?: string; fps?: number } | null;
+    };
+    const relDir = path.posix.join(path.posix.dirname(relPath), 'review-frames');
+    return {
+      cut_pairs_path: parsed.cut_pairs?.path ? path.posix.join(relDir, 'cut-pairs.jpg') : null,
+      cut_pairs_count: Number(parsed.cut_pairs?.pairs || 0),
+      dense_strip_path: parsed.dense_strip?.path ? path.posix.join(relDir, 'dense-strip.jpg') : null,
+      dense_fps: Number(parsed.dense_strip?.fps || 5),
+      cuts_sec: Array.isArray(parsed.cuts_sec) ? parsed.cuts_sec : [],
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function verifyVideoExportFile(params: {
@@ -212,6 +253,11 @@ export async function verifyVideoExportFile(params: {
     }
   }
 
+  let reviewFrames: StageExportCheck['review_frames'] = null;
+  if (issues.length === 0) {
+    reviewFrames = generateReviewFramesForVideo(params.absPath, params.relPath);
+  }
+
   return {
     ok: issues.length === 0,
     verified_at,
@@ -227,6 +273,7 @@ export async function verifyVideoExportFile(params: {
     audio_codec: audioCodec,
     has_audio: hasAudio,
     issues,
+    review_frames: reviewFrames,
   };
 }
 
@@ -252,5 +299,17 @@ export function formatExportCheckSummary(check: StageExportCheck): string {
   const video = check.video_codec || 'unknown video codec';
   const shortHash = check.sha256 ? check.sha256.slice(0, 16) : 'none';
   const status = check.ok ? 'PASS' : `FAIL (${check.issues.join('; ')})`;
-  return `${check.file_name} [${status}] — ${dims} @ ${fps}, ${dur}, video=${video}, ${audio}, sha256=${shortHash}…`;
+  const framesNote = check.review_frames
+    ? ` | QA sheets: ${[
+        check.review_frames.cut_pairs_path
+          ? `cut-pairs (${check.review_frames.cut_pairs_count} cuts: Clients/${check.review_frames.cut_pairs_path})`
+          : null,
+        check.review_frames.dense_strip_path
+          ? `dense-strip (${check.review_frames.dense_fps}fps: Clients/${check.review_frames.dense_strip_path})`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(', ')}`
+    : '';
+  return `${check.file_name} [${status}] — ${dims} @ ${fps}, ${dur}, video=${video}, ${audio}, sha256=${shortHash}…${framesNote}`;
 }
