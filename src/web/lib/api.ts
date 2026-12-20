@@ -220,6 +220,10 @@ export const api = {
 
   getProjectFiles: (projectId: string) =>
     req<{ files: DeliverableFile[] }>(`/api/projects/${projectId}/files`),
+  openProjectFolder: (projectId: string) =>
+    req<{ ok: boolean; path?: string }>(`/api/projects/${projectId}/open-folder`, {
+      method: 'POST',
+    }),
 
   getStageFiles: (projectId: string, stageId: string) =>
     req<{ files: DeliverableFile[] }>(`/api/projects/${projectId}/stages/${stageId}/files`),

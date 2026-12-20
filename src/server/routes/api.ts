@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { execFile } from 'node:child_process';
 import multer from 'multer';
 import os from 'node:os';
 import path from 'node:path';
@@ -254,6 +255,27 @@ apiRouter.get('/projects/:id/files', (req, res) => {
     }
   }
   res.json({ files: [...seen.values()] });
+});
+
+apiRouter.post('/projects/:id/open-folder', (req, res) => {
+  const project = getProject(String(req.params.id));
+  if (!project) {
+    res.status(404).json({ error: 'Project not found' });
+    return;
+  }
+  const rel = String(project.folder_path || '').replace(/^clients\//i, '').replace(/^\/+/, '');
+  const resolved = rel ? resolveSafeClientsPath(rel) : null;
+  if (!resolved) {
+    res.status(404).json({ error: 'Project folder not found in Dropbox Clients.' });
+    return;
+  }
+  execFile('/usr/bin/open', [resolved.absPath], (err) => {
+    if (err) {
+      res.status(500).json({ error: err.message });
+      return;
+    }
+    res.json({ ok: true, path: resolved.absPath });
+  });
 });
 
 apiRouter.get('/projects/:id/stages/:stageId/files', (req, res) => {

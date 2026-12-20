@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Copy, ExternalLink, KeyRound } from 'lucide-react';
+import { ChevronRight, Copy, ExternalLink, FolderOpen, KeyRound } from 'lucide-react';
 import type { AgentRecord, NeedsYouItem, ProjectWithStages } from '@shared/types';
 import { api, type DeliverableFile } from '../lib/api';
 import { DeliverableIcon, FilePreviewModal } from './FilePreviewModal';
@@ -113,13 +113,18 @@ export function NeedsYouView({
   }, [selectedWaiting?.id]);
 
   useEffect(() => {
-    if (!selectedWaiting?.project_id || !selectedWaiting?.stage_id) {
+    const isDelivery = Boolean(
+      (selectedWaiting?.meta as { delivery_summary?: boolean } | null)?.delivery_summary
+    );
+    if (!selectedWaiting?.project_id || (!selectedWaiting?.stage_id && !isDelivery)) {
       setItemFiles([]);
       return;
     }
     let cancelled = false;
-    api
-      .getStageFiles(selectedWaiting.project_id, selectedWaiting.stage_id)
+    const req = selectedWaiting.stage_id
+      ? api.getStageFiles(selectedWaiting.project_id, selectedWaiting.stage_id)
+      : api.getProjectFiles(selectedWaiting.project_id);
+    req
       .then((res) => {
         if (!cancelled) setItemFiles(res.files || []);
       })
@@ -129,7 +134,7 @@ export function NeedsYouView({
     return () => {
       cancelled = true;
     };
-  }, [selectedWaiting?.project_id, selectedWaiting?.stage_id]);
+  }, [selectedWaiting?.id, selectedWaiting?.project_id, selectedWaiting?.stage_id]);
 
   const submitAnswer = async (item: NeedsYouItem, optionId: string, text?: string) => {
     setBusy(true);
@@ -661,17 +666,27 @@ export function NeedsYouView({
                       {selectedWaiting.title}
                     </h2>
                     {(() => {
-                      const rawLinks = (
-                        selectedWaiting.meta as {
-                          hace_links?: Array<{ email: string; url: string }>;
-                          hace_round?: number;
-                        } | null
-                      )?.hace_links;
+                      const meta = selectedWaiting.meta as {
+                        delivery_summary?: boolean;
+                        dropbox_url?: string | null;
+                        live_links?: Array<{ label: string; url: string }>;
+                        hace_links?: Array<{ email: string; url: string }>;
+                        hace_round?: number;
+                      } | null;
+                      const rawLinks = meta?.hace_links;
                       const haceLinks = Array.isArray(rawLinks)
                         ? rawLinks.filter((l) => l && typeof l.url === 'string' && l.url.startsWith('http'))
                         : [];
+                      const liveLinks = Array.isArray(meta?.live_links)
+                        ? meta!.live_links.filter((l) => l && typeof l.url === 'string' && l.url.startsWith('http'))
+                        : [];
+                      const dropboxUrl =
+                        typeof meta?.dropbox_url === 'string' && meta.dropbox_url.startsWith('http')
+                          ? meta.dropbox_url
+                          : null;
+                      const isDelivery = Boolean(meta?.delivery_summary);
                       const displayBody =
-                        haceLinks.length > 0
+                        haceLinks.length > 0 && !isDelivery
                           ? selectedWaiting.body
                               .replace(/\n*Review interactive preview in Hace:[\s\S]*$/i, '')
                               .replace(/\n*Review links \(private[^\n]*\):[\s\S]*?(?=\n\nOnce a reviewer|$)/i, '')
@@ -691,8 +706,50 @@ export function NeedsYouView({
                           >
                             {renderBodyWithLinks(displayBody)}
                           </p>
-                          {haceLinks.length > 0 && (
+                          {(haceLinks.length > 0 || dropboxUrl || liveLinks.length > 0 || (isDelivery && selectedWaiting.project_id)) && (
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                              {isDelivery && selectedWaiting.project_id && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void api
+                                      .openProjectFolder(selectedWaiting.project_id!)
+                                      .then(() => onNotify('Opened project folder in Finder'))
+                                      .catch((e) =>
+                                        onNotify(e instanceof Error ? e.message : 'Could not open folder')
+                                      );
+                                  }}
+                                  className="r-btn-secondary"
+                                >
+                                  <FolderOpen size={14} strokeWidth={1.7} />
+                                  <span className="lbl">Open in Finder</span>
+                                </button>
+                              )}
+                              {dropboxUrl && (
+                                <a
+                                  href={dropboxUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="r-btn-secondary"
+                                  style={{ textDecoration: 'none' }}
+                                >
+                                  <ExternalLink size={14} strokeWidth={1.7} />
+                                  <span className="lbl">Open in Dropbox</span>
+                                </a>
+                              )}
+                              {liveLinks.slice(0, 4).map((l) => (
+                                <a
+                                  key={l.url}
+                                  href={l.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="r-btn-secondary"
+                                  style={{ textDecoration: 'none' }}
+                                >
+                                  <ExternalLink size={14} strokeWidth={1.7} />
+                                  <span className="lbl">{l.label}</span>
+                                </a>
+                              ))}
                               {haceLinks.map((l) => (
                                 <React.Fragment key={l.url}>
                                   <a
@@ -1009,13 +1066,14 @@ export function NeedsYouView({
                         );
                       })}
 
-                      {/* "Something else" choice card revealing input when checked */}
-                      <div
-                        className="r-choice"
-                        data-checked={chosenOpt === '__other__'}
-                        style={{ borderRadius: 24, padding: '16px 20px' }}
-                        onClick={() => setChosenOpt('__other__')}
-                      >
+                      {/* "Something else" choice card (hidden on simple delivery acknowledgment cards) */}
+                      {!(selectedWaiting.meta as { delivery_summary?: boolean } | null)?.delivery_summary && (
+                        <div
+                          className="r-choice"
+                          data-checked={chosenOpt === '__other__'}
+                          style={{ borderRadius: 24, padding: '16px 20px' }}
+                          onClick={() => setChosenOpt('__other__')}
+                        >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                           <span
                             style={{
@@ -1060,7 +1118,8 @@ export function NeedsYouView({
                             />
                           </div>
                         )}
-                      </div>
+                        </div>
+                      )}
                     </div>
 
                     {(() => {

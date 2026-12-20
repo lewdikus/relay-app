@@ -2541,6 +2541,130 @@ export function advanceProjectPipeline(projectId: string): void {
   }
 }
 
+function buildDropboxFolderWebUrl(folderPath: string | null | undefined): string | null {
+  const clean = String(folderPath || '')
+    .replace(/^clients\//i, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (!clean) return null;
+  const encoded = clean
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return `https://www.dropbox.com/home/Yueh%20Team%20Folder/Clients/${encoded}`;
+}
+
+function buildProjectDeliveryPackage(
+  project: ProjectRecord,
+  stages: StageRecord[]
+): {
+  body: string;
+  folderPath: string | null;
+  dropboxUrl: string | null;
+  liveLinks: Array<{ label: string; url: string }>;
+  haceLinks: Array<{ email: string; url: string }>;
+} {
+  const seenFiles = new Map<string, ReturnType<typeof resolveStageDeliverables>[number]>();
+  const seenUrls = new Set<string>();
+  const liveLinks: Array<{ label: string; url: string }> = [];
+  const haceLinks: Array<{ email: string; url: string }> = [];
+  const seenHace = new Set<string>();
+  const verifiedExports: string[] = [];
+
+  for (let i = stages.length - 1; i >= 0; i--) {
+    const st = stages[i];
+    if (st.export_check) {
+      verifiedExports.push(formatExportCheckSummary(st.export_check));
+    }
+    for (const f of resolveStageDeliverables(project, st)) {
+      if (f.kind === 'folder') continue;
+      if (!seenFiles.has(f.relPath)) seenFiles.set(f.relPath, f);
+    }
+    for (const art of st.artifacts || []) {
+      const url = art.url?.trim();
+      if (url && /^https?:\/\//i.test(url) && !/localhost|127\.0\.0\.1/i.test(url) && !seenUrls.has(url)) {
+        seenUrls.add(url);
+        liveLinks.push({ label: art.name || url, url });
+      }
+    }
+    const summaryUrls = String(st.output_summary || '').match(/https?:\/\/[^\s<>"')\]]+/gi) || [];
+    for (const raw of summaryUrls) {
+      const url = raw.replace(/[.,);:]+$/, '');
+      if (
+        !/localhost|127\.0\.0\.1|review\.hace\.cloud/i.test(url) &&
+        !seenUrls.has(url) &&
+        liveLinks.length < 8
+      ) {
+        seenUrls.add(url);
+        try {
+          const host = new URL(url).hostname.replace(/^www\./, '');
+          liveLinks.push({ label: host, url });
+        } catch {
+          liveLinks.push({ label: url, url });
+        }
+      }
+    }
+    for (const rev of listHaceReviewsForStage(st.id)) {
+      for (const l of rev.links || []) {
+        if (l.url && !seenHace.has(l.url) && haceLinks.length < 3) {
+          seenHace.add(l.url);
+          haceLinks.push({ email: l.email || 'Hace', url: l.url });
+        }
+      }
+    }
+  }
+
+  const folderPath = project.folder_path || null;
+  const dropboxUrl = buildDropboxFolderWebUrl(folderPath);
+
+  // Surface final media, HTML, PDFs, and key docs first
+  const priorityScore = (name: string): number => {
+    const ext = path.extname(name).toLowerCase();
+    if (['.mp4', '.mov', '.webm'].includes(ext)) return 0;
+    if (['.html', '.htm'].includes(ext)) return 1;
+    if (['.pdf', '.pptx', '.docx', '.xlsx'].includes(ext)) return 2;
+    if (['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext)) return 3;
+    if (/^(skill|status|readme)\.md$/i.test(name)) return 4;
+    return 5;
+  };
+  const topFiles = [...seenFiles.values()]
+    .sort((a, b) => priorityScore(a.name) - priorityScore(b.name))
+    .slice(0, 12);
+
+  const lines: string[] = [
+    `All ${stages.length} stage${stages.length === 1 ? '' : 's'} are approved and complete.`,
+  ];
+
+  if (dropboxUrl && folderPath) {
+    lines.push('', `Dropbox folder: Clients/${folderPath}`, dropboxUrl);
+  } else if (folderPath) {
+    lines.push('', `Dropbox folder: Clients/${folderPath}`);
+  }
+
+  if (liveLinks.length > 0) {
+    lines.push('', 'Links:', ...liveLinks.map((l) => `- ${l.label}: ${l.url}`));
+  }
+
+  if (verifiedExports.length > 0) {
+    lines.push('', 'Verified exports:', ...verifiedExports.slice(0, 3).map((x) => `- ${x}`));
+  }
+
+  if (topFiles.length > 0) {
+    lines.push(
+      '',
+      `Final files (${seenFiles.size} total):`,
+      ...topFiles.map((f) => `- Clients/${f.relPath}`)
+    );
+  }
+
+  return {
+    body: lines.join('\n'),
+    folderPath,
+    dropboxUrl,
+    liveLinks,
+    haceLinks,
+  };
+}
+
 export function completeProject(projectId: string): void {
   const project = getProject(projectId);
   if (!project) return;
@@ -2548,12 +2672,33 @@ export function completeProject(projectId: string): void {
     eventBus.publish({ type: 'item.updated', itemId: wid });
   }
   updateProject(project.id, { state: 'completed' });
-  createProjectInfoItem(
-    project.id,
-    `${project.title} is done`,
-    `All ${listStages(project.id).length} stages finished.`
-  );
-  logActivity('orchestrator', 'project.completed', 'Finished the project.', project.id);
+  const stages = listStages(project.id);
+  const delivery = buildProjectDeliveryPackage(project, stages);
+
+  const deliveryItem = createNeedsYouItem({
+    project_id: project.id,
+    stage_id: null,
+    kind: 'agent_ask',
+    title: `Delivered: ${project.title}`,
+    body: delivery.body,
+    risk: 'low',
+    machine: os.hostname(),
+    options: [{ id: 'dismiss', label: 'Got it', style: 'primary' }],
+    answer_mode: 'phone',
+    expires_at: hoursFromNowIso(168),
+    meta: {
+      delivery_summary: true,
+      wake_agent: false,
+      folder_path: delivery.folderPath,
+      dropbox_url: delivery.dropboxUrl,
+      live_links: delivery.liveLinks,
+      hace_links: delivery.haceLinks,
+    },
+    stages: stagesToYuehSummary(stages),
+  });
+  eventBus.publish({ type: 'item.updated', itemId: deliveryItem.id });
+
+  logActivity('orchestrator', 'project.completed', 'Finished the project and delivered final assets to Needs you.', project.id);
   eventBus.publish({ type: 'project.updated', projectId: project.id });
   const completedProject = getProjectWithStages(project.id);
   if (completedProject) {
@@ -2565,7 +2710,7 @@ export function completeProject(projectId: string): void {
   }
   void dispatchWebhookEvent(
     'project.completed',
-    { project: completedProject },
+    { project: completedProject, delivery_item: deliveryItem },
     project.callback_url
   );
 }
@@ -2808,6 +2953,11 @@ export async function handleNeedsYouAnswer(params: {
         advanceProjectPipeline(project.id);
       }
     } else if (item.kind === 'agent_ask') {
+      const itemMeta = (item.meta || {}) as { delivery_summary?: boolean };
+      if (itemMeta.delivery_summary === true) {
+        // Final delivery acknowledgment card: project is already completed; never re-open or re-run it
+        return item;
+      }
       const chosenOption = item.options.find((o) => o.id === params.option_id);
       const chosenLabel = isCustomOption
         ? trimmedAnswerText || 'Custom answer'
