@@ -63,6 +63,8 @@ export function NeedsYouView({
   const [optionTexts, setOptionTexts] = useState<Record<string, string>>({});
   const [otherText, setOtherText] = useState('');
   const [preflightText, setPreflightText] = useState('');
+  const [askingBriefChanges, setAskingBriefChanges] = useState(false);
+  const [briefChangeText, setBriefChangeText] = useState('');
   const [saveAsRule, setSaveAsRule] = useState(false);
   const [ruleScope, setRuleScope] = useState<'studio' | 'client'>('studio');
   const [ruleReviewBy, setRuleReviewBy] = useState('');
@@ -104,6 +106,8 @@ export function NeedsYouView({
       setChosenOpt(primary?.id || '');
       setOptionTexts({});
       setOtherText('');
+      setAskingBriefChanges(false);
+      setBriefChangeText('');
       setShowFullReport(false);
     }
   }, [selectedWaiting?.id]);
@@ -148,6 +152,8 @@ export function NeedsYouView({
       setOptionTexts({});
       setOtherText('');
       setPreflightText('');
+      setAskingBriefChanges(false);
+      setBriefChangeText('');
       setSaveAsRule(false);
       setRuleReviewBy('');
       onNotify(saveAsRule && trimmed ? 'Answer sent & saved as rule' : 'Answer sent');
@@ -398,26 +404,82 @@ export function NeedsYouView({
                       );
                     })()}
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 4 }}>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => submitAnswer(selectedWaiting, 'approve', preflightText)}
-                        className={`r-btn-primary-lg${busy ? ' r-btn-working' : ''}`}
+                    {askingBriefChanges && (
+                      <div
+                        style={{
+                          padding: '14px 16px',
+                          borderRadius: 12,
+                          border: '1px solid var(--border)',
+                          background: 'var(--surface)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 10,
+                        }}
                       >
-                        {busy && <RelayMark size={14} flip />}
-                        <span className="lbl">{busy ? 'Starting…' : 'Approve and start'}</span>
-                      </button>
-                      {selectedWaiting.project_id && (
+                        <textarea
+                          rows={3}
+                          autoFocus
+                          value={briefChangeText}
+                          onChange={(e) => setBriefChangeText(e.target.value)}
+                          placeholder="Tell Relay what to change in the brief or stages…"
+                          className="r-textarea"
+                        />
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <button
+                            type="button"
+                            disabled={busy || !briefChangeText.trim()}
+                            onClick={() => submitAnswer(selectedWaiting, 'revise', briefChangeText.trim())}
+                            className={`r-btn-primary-lg${busy ? ' r-btn-working' : ''}`}
+                          >
+                            {busy && <RelayMark size={14} flip />}
+                            <span className="lbl">{busy ? 'Re-planning…' : 'Send changes'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setAskingBriefChanges(false);
+                              setBriefChangeText('');
+                            }}
+                            className="r-btn-secondary-lg"
+                          >
+                            <span className="lbl">Cancel</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {!askingBriefChanges && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 4, flexWrap: 'wrap' }}>
                         <button
                           type="button"
-                          onClick={() => onEditProjectBrief(selectedWaiting.project_id!)}
+                          disabled={busy}
+                          onClick={() => submitAnswer(selectedWaiting, 'approve', preflightText)}
+                          className={`r-btn-primary-lg${busy ? ' r-btn-working' : ''}`}
+                        >
+                          {busy && <RelayMark size={14} flip />}
+                          <span className="lbl">{busy ? 'Starting…' : 'Approve and start'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setAskingBriefChanges(true)}
                           className="r-btn-secondary-lg"
                         >
-                          <span className="lbl">Change the brief</span>
+                          <span className="lbl">Ask for changes</span>
                         </button>
-                      )}
-                    </div>
+                        {selectedWaiting.project_id && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onEditProjectBrief(selectedWaiting.project_id!)}
+                            className="r-btn-secondary-lg"
+                          >
+                            <span className="lbl">Edit brief</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ) : selectedWaiting.kind === 'secret_ask' ||
                   selectedWaiting.kind === 'account_ask' ||
