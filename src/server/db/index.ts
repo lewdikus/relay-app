@@ -527,6 +527,7 @@ function runColumnMigrations(): void {
   ensureColumn('agents', 'max_concurrent_stages', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('stages', 'provider_hint', 'TEXT');
   ensureColumn('stages', 'resource_locks', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('stages', 'depends_on', 'TEXT DEFAULT NULL');
   ensureColumn('stages', 'paid_api', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('stages', 'export_check', 'TEXT');
   ensureColumn('stages', 'usage', 'TEXT');
@@ -1261,6 +1262,17 @@ function mapStage(row: Record<string, unknown>): StageRecord {
         return [];
       }
     })(),
+    depends_on: (() => {
+      if (row.depends_on === null || row.depends_on === undefined || row.depends_on === '') {
+        return null;
+      }
+      try {
+        const parsed = JSON.parse(String(row.depends_on));
+        return Array.isArray(parsed) ? parsed.map((x) => String(x)).filter(Boolean) : null;
+      } catch {
+        return null;
+      }
+    })(),
     paid_api: Boolean(row.paid_api),
     export_check: (() => {
       if (!row.export_check) return null;
@@ -1498,32 +1510,50 @@ export function replaceProjectStages(
     provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
     model_hint?: string | null;
     resource_locks?: string[];
+    depends_on?: string[] | null;
+    depends_on_positions?: number[] | null;
     paid_api?: boolean;
   }>
 ): StageRecord[] {
   db.prepare('DELETE FROM stages WHERE project_id = ?').run(projectId);
   const now = nowIso();
+  const ids = stages.map(() => makeId('stg'));
   const insert = db.prepare(`
     INSERT INTO stages (
       id, project_id, position, title, description, owner, state, deliverables,
       requires_approval, risk_tier, role, effort, write_scope, attempt_count,
       max_attempts, author_provider, review_status, review_summary, reviewer_provider,
-      provider_hint, model_hint, resource_locks, paid_api, output_summary, artifacts, live_log,
+      provider_hint, model_hint, resource_locks, depends_on, paid_api, output_summary, artifacts, live_log,
       error_message, started_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
   `);
   stages.forEach((s, idx) => {
     const tier = s.risk_tier ?? 1;
     const defaultReview: StageRecord['review_status'] =
       tier === 2 ? 'required' : tier === 1 ? 'recommended' : 'none';
+    let resolvedDeps: string[] | null = null;
+    if (Array.isArray(s.depends_on)) {
+      resolvedDeps = s.depends_on.map((x) => String(x)).filter(Boolean);
+    } else if (Array.isArray(s.depends_on_positions)) {
+      resolvedDeps = Array.from(
+        new Set(
+          s.depends_on_positions
+            .map((p) => Number(p))
+            .filter((p) => Number.isInteger(p) && p >= 1 && p < idx + 1)
+            .map((p) => ids[p - 1])
+            .filter(Boolean)
+        )
+      );
+    }
+    const isInitialReady = idx === 0 || (Array.isArray(resolvedDeps) && resolvedDeps.length === 0);
     insert.run(
-      makeId('stg'),
+      ids[idx],
       projectId,
       idx + 1,
       s.title,
       s.description,
       s.owner,
-      idx === 0 ? 'ready' : 'pending',
+      isInitialReady ? 'ready' : 'pending',
       JSON.stringify(s.deliverables || []),
       s.requires_approval || tier === 2 ? 1 : 0,
       tier,
@@ -1535,6 +1565,7 @@ export function replaceProjectStages(
       s.provider_hint || null,
       s.model_hint || null,
       JSON.stringify(s.resource_locks || []),
+      resolvedDeps !== null ? JSON.stringify(resolvedDeps) : null,
       s.paid_api ? 1 : 0,
       now,
       now
@@ -1558,6 +1589,7 @@ export function addStage(
     provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
     model_hint?: string | null;
     resource_locks?: string[];
+    depends_on?: string[] | null;
     paid_api?: boolean;
   }
 ): StageRecord {
@@ -1573,9 +1605,9 @@ export function addStage(
       id, project_id, position, title, description, owner, state, deliverables,
       requires_approval, risk_tier, role, effort, write_scope, attempt_count,
       max_attempts, author_provider, review_status, review_summary, reviewer_provider,
-      provider_hint, model_hint, resource_locks, paid_api, output_summary, artifacts, live_log,
+      provider_hint, model_hint, resource_locks, depends_on, paid_api, output_summary, artifacts, live_log,
       error_message, started_at, completed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, ?, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
   `).run(
     id,
     projectId,
@@ -1593,6 +1625,7 @@ export function addStage(
     input.provider_hint || null,
     input.model_hint || null,
     JSON.stringify(input.resource_locks || []),
+    Array.isArray(input.depends_on) ? JSON.stringify(input.depends_on) : null,
     input.paid_api ? 1 : 0,
     now,
     now
@@ -1611,7 +1644,7 @@ export function updateStage(stageId: string, patch: Partial<StageRecord>): Stage
       effort = ?, write_scope = ?, attempt_count = ?, max_attempts = ?,
       author_provider = ?, review_status = ?, review_summary = ?, reviewer_provider = ?,
       reviews = ?, steps = ?,
-      provider_hint = ?, model_hint = ?, resource_locks = ?, paid_api = ?, export_check = ?, usage = ?, output_summary = ?, artifacts = ?, live_log = ?,
+      provider_hint = ?, model_hint = ?, resource_locks = ?, depends_on = ?, paid_api = ?, export_check = ?, usage = ?, output_summary = ?, artifacts = ?, live_log = ?,
       error_message = ?, started_at = ?, completed_at = ?, updated_at = ?
     WHERE id = ?
   `).run(
@@ -1637,6 +1670,7 @@ export function updateStage(stageId: string, patch: Partial<StageRecord>): Stage
     merged.provider_hint ?? null,
     merged.model_hint,
     JSON.stringify(merged.resource_locks || []),
+    Array.isArray(merged.depends_on) ? JSON.stringify(merged.depends_on) : null,
     merged.paid_api ? 1 : 0,
     merged.export_check ? JSON.stringify(merged.export_check) : null,
     merged.usage ? JSON.stringify(merged.usage) : null,

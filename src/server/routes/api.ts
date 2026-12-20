@@ -527,6 +527,9 @@ apiRouter.post('/projects/:id/stages', (req, res) => {
     owner: String(req.body?.owner || defaultOwner).toLowerCase(),
     deliverables: Array.isArray(req.body?.deliverables) ? req.body.deliverables : [],
     requires_approval: Boolean(req.body?.requires_approval),
+    depends_on: Array.isArray(req.body?.depends_on)
+      ? req.body.depends_on.map((x: unknown) => String(x)).filter(Boolean)
+      : null,
   });
   eventBus.publish({ type: 'project.updated', projectId: proj.id });
   res.status(201).json({ stage, project: getProjectWithStages(proj.id) });

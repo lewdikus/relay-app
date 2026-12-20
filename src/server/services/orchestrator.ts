@@ -381,6 +381,7 @@ interface PlanOutput {
     effort?: StageRecord['effort'];
     write_scope?: string;
     model_hint?: string | null;
+    depends_on?: number[] | null;
   }>;
 }
 
@@ -460,7 +461,8 @@ Rules:
 6. Assign a role and effort (low | medium | high | xhigh) per stage, keeping the lightest process that keeps risk acceptable.
 7. Write all stage titles in plain sentence case (e.g. "Brand identity and visual direction", "Build and launch the site"), never Title Case.
 8. Include "preflight_questions": an array of 0 to 4 ultra-concise questions ONLY for genuinely missing blocking inputs (missing URLs, Figma links, logins, brand constraints, or assets) that are NOT already answered in the direction, links, attachments, or saved studio/client rules below. Return [] if nothing is missing.
-9. Return ONLY valid JSON matching this exact schema (no markdown fences):
+9. Parallel tracks: When independent stages owned by different agents can run concurrently (for example creative direction alongside an SEO/content audit and an architecture plan), set "depends_on" on each stage to the 1-based stage numbers it waits on (e.g. [] for parallel opening stages, [1, 2, 3] for the convergence stage, [4] for stages that branch after stage 4). Omit "depends_on" for standard sequential stages. Never claim tracks run in parallel in the brief unless you set "depends_on" on those stages.
+10. Return ONLY valid JSON matching this exact schema (no markdown fences):
 {
   "risk_tier": 1,
   "brief": {
@@ -483,7 +485,8 @@ Rules:
       "effort": "low | medium | high | xhigh",
       "write_scope": "e.g. clients/project/design/",
       "deliverables": ["string"],
-      "requires_approval": false
+      "requires_approval": false,
+      "depends_on": [1]
     }
   ]
 }`;
@@ -588,6 +591,8 @@ Available Agents: ${eligibleIds.join(', ')}${
           : 'none') as StageRecord['review_status'],
       provider_hint: routed.provider,
       model_hint: s.model_hint || routed.model,
+      depends_on: undefined,
+      depends_on_positions: Array.isArray(s.depends_on) ? s.depends_on : null,
     };
   });
 
@@ -935,7 +940,7 @@ function parsePlanJson(
     const clampEffort = (v: unknown): StageRecord['effort'] =>
       v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' ? v : 'medium';
 
-    const stages = parsed.stages.map((s) => ({
+    const stages = parsed.stages.map((s, idx) => ({
       title: toSentenceCase(String(s.title || 'Project stage')),
       description: String(s.description || ''),
       owner: allowedOwners.includes(String(s.owner || '').toLowerCase())
@@ -947,6 +952,15 @@ function parsePlanJson(
       write_scope: s.write_scope ? String(s.write_scope) : undefined,
       deliverables: Array.isArray(s.deliverables) ? s.deliverables.map(String) : [],
       requires_approval: Boolean(s.requires_approval),
+      depends_on: Array.isArray(s.depends_on)
+        ? Array.from(
+            new Set(
+              s.depends_on
+                .map((n) => Number(n))
+                .filter((n) => Number.isInteger(n) && n >= 1 && n < idx + 1)
+            )
+          )
+        : null,
     }));
 
     return {
@@ -1223,6 +1237,39 @@ export function createStageDecisionInfoItem(
   );
 }
 
+/**
+ * Returns the predecessor stages that must finish (`completed` or `skipped`) before `stage` can start.
+ * - When `stage.depends_on` is an explicit array (`string[]`), only those stage IDs gate this stage
+ *   (`[]` means no dependencies, so parallel opening tracks start concurrently).
+ * - When `stage.depends_on` is null/undefined (legacy/default sequential), every earlier-position stage
+ *   must finish first, and no later-position stage may be actively running or awaiting approval.
+ */
+export function getUnmetStageDependencies(
+  stage: StageRecord,
+  allStages: StageRecord[]
+): StageRecord[] {
+  if (Array.isArray(stage.depends_on)) {
+    const byId = new Map(allStages.map((s) => [s.id, s]));
+    const unmet: StageRecord[] = [];
+    for (const depId of stage.depends_on) {
+      if (depId === stage.id) continue;
+      const dep = byId.get(depId);
+      if (!dep) continue;
+      if (dep.state !== 'completed' && dep.state !== 'skipped') {
+        unmet.push(dep);
+      }
+    }
+    return unmet;
+  }
+  return allStages.filter((s) => {
+    if (s.id === stage.id) return false;
+    if (s.position < stage.position) {
+      return s.state !== 'completed' && s.state !== 'skipped';
+    }
+    return s.state === 'running' || s.state === 'needs_approval';
+  });
+}
+
 export async function startProjectPipeline(projectId: string): Promise<ProjectWithStages> {
   const project = getProject(projectId);
   if (!project) throw new Error('Project not found');
@@ -1237,12 +1284,16 @@ export async function startProjectPipeline(projectId: string): Promise<ProjectWi
   }
   eventBus.publish({ type: 'project.updated', projectId: project.id });
 
-  const nextStage =
-    stages.find((s) => s.state === 'ready' || s.state === 'pending' || s.state === 'failed') ||
-    null;
+  const runnable = stages.filter(
+    (s) =>
+      (s.state === 'ready' || s.state === 'pending' || s.state === 'failed') &&
+      getUnmetStageDependencies(s, stages).length === 0
+  );
 
-  if (nextStage) {
-    void runStage(project.id, nextStage.id);
+  if (runnable.length > 0) {
+    for (const st of runnable) {
+      void runStage(project.id, st.id);
+    }
   } else if (stages.every((s) => s.state === 'completed' || s.state === 'skipped')) {
     completeProject(project.id);
   }
@@ -1471,11 +1522,10 @@ export function drainQueuedStagesForAgent(agentId: string): boolean {
   for (const proj of listProjects()) {
     if (proj.state === 'completed' || proj.state === 'paused') continue;
     const stages = listStages(proj.id);
-    // Do not start a queued stage if another stage in the same project is active or awaiting approval
-    if (stages.some((s) => s.state === 'running' || s.state === 'needs_approval')) continue;
     for (const st of stages) {
       if (st.owner.toLowerCase() !== target) continue;
       if (st.state !== 'queued') continue;
+      if (getUnmetStageDependencies(st, stages).length > 0) continue;
       candidates.push({
         project: proj,
         stage: st,
@@ -1571,22 +1621,23 @@ export async function runStage(
     return stage;
   }
 
-  // Never run two stages of the same project concurrently; queue cleanly behind the active stage
-  const otherRunning = allStages.find((s) => s.id !== stage.id && s.state === 'running');
-  if (otherRunning) {
+  // Queue cleanly behind unmet predecessor stages (sequential by default, or explicit depends_on DAG)
+  const unmetDeps = getUnmetStageDependencies(stage, allStages);
+  if (unmetDeps.length > 0) {
+    const waitingLabels = unmetDeps.map((u) => `"${u.title}"`).join(', ');
     if (extraFeedback?.trim()) {
       queuedStageFeedback.set(stage.id, extraFeedback.trim());
     }
     updateStage(stage.id, {
       state: 'queued',
-      steps: [{ time: shortClock(), text: `In queue behind "${otherRunning.title}"` }],
+      steps: [{ time: shortClock(), text: `In queue behind ${waitingLabels}` }],
     });
     logActivity(
       'orchestrator',
       'stage.queued',
-      `Queued ${stage.title.toLowerCase()} to start once ${otherRunning.title.toLowerCase()} finishes.`,
+      `Queued ${stage.title.toLowerCase()} to start once ${waitingLabels} finish.`,
       project.id,
-      { stageId: stage.id, waitingForStageId: otherRunning.id }
+      { stageId: stage.id, waitingForStageId: unmetDeps[0].id }
     );
     eventBus.publish({ type: 'project.updated', projectId: project.id });
     return getStage(stage.id)!;
@@ -2305,7 +2356,12 @@ async function finishStageExecutionAsync(
 
   if (waitingAsks.length > 0) {
     updateStage(stage.id, { state: 'needs_approval' });
-    updateProject(project.id, { state: 'waiting_approval' });
+    const hasOtherActiveStage = listStages(project.id).some(
+      (s) => s.id !== stage.id && (s.state === 'running' || s.state === 'queued')
+    );
+    if (!hasOtherActiveStage) {
+      updateProject(project.id, { state: 'waiting_approval' });
+    }
 
     const primaryAsk = waitingAsks[0];
     if (openedHaceReview && primaryAsk.kind === 'agent_ask') {
@@ -2453,7 +2509,12 @@ async function finishStageExecutionAsync(
     }
 
     updateStage(stage.id, { state: 'needs_approval' });
-    updateProject(project.id, { state: 'waiting_approval' });
+    const hasOtherActiveStage = listStages(project.id).some(
+      (s) => s.id !== stage.id && (s.state === 'running' || s.state === 'queued')
+    );
+    if (!hasOtherActiveStage) {
+      updateProject(project.id, { state: 'waiting_approval' });
+    }
 
     const cardBody = await summarizeForDecisionCard(
       project,
@@ -2701,29 +2762,37 @@ export function advanceProjectPipeline(projectId: string): void {
   if (!project) return;
   const stages = listStages(project.id);
 
-  // Never start another stage while one is already running, queued, or waiting on sign-off
-  if (stages.some((s) => s.state === 'running' || s.state === 'queued' || s.state === 'needs_approval')) {
+  // Find every ready/pending/queued stage whose dependencies are all completed or skipped.
+  const runnable = stages.filter(
+    (s) =>
+      (s.state === 'ready' || s.state === 'pending' || s.state === 'queued') &&
+      getUnmetStageDependencies(s, stages).length === 0
+  );
+
+  if (runnable.length === 0) {
+    if (stages.every((s) => s.state === 'completed' || s.state === 'skipped')) {
+      completeProject(project.id);
+      return;
+    }
+    if (
+      !stages.some((s) => s.state === 'running' || s.state === 'queued') &&
+      stages.some((s) => s.state === 'needs_approval')
+    ) {
+      updateProject(project.id, { state: 'waiting_approval' });
+    }
     eventBus.publish({ type: 'project.updated', projectId: project.id });
     return;
   }
 
-  // Prioritize explicitly queued ('ready') stages first, then next 'pending' stage in order
-  const next =
-    stages.find((s) => s.state === 'ready') || stages.find((s) => s.state === 'pending');
-  if (!next) {
-    if (stages.every((s) => s.state === 'completed' || s.state === 'skipped')) {
-      completeProject(project.id);
+  for (const next of runnable) {
+    if (next.state === 'pending') {
+      updateStage(next.id, { state: 'ready' });
     }
-    return;
+    if (project.auto_advance && project.state !== 'paused') {
+      void runStage(project.id, next.id);
+    }
   }
-
-  if (next.state === 'pending') {
-    updateStage(next.id, { state: 'ready' });
-  }
-
-  if (project.auto_advance && project.state !== 'paused') {
-    void runStage(project.id, next.id);
-  } else {
+  if (!project.auto_advance || project.state === 'paused') {
     eventBus.publish({ type: 'project.updated', projectId: project.id });
   }
 }

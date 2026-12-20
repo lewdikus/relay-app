@@ -225,6 +225,7 @@ export interface StageRecord {
   provider_hint?: 'anthropic' | 'gemini' | 'openai' | null;
   model_hint: string | null;
   resource_locks?: string[];
+  depends_on?: string[] | null;
   paid_api?: boolean;
   export_check?: StageExportCheck | null;
   usage?: StageUsageMetrics | null;

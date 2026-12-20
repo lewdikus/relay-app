@@ -580,8 +580,10 @@ export function ProjectsView({
     );
   }
 
+  const runningStages =
+    selected?.stages.filter((s) => s.state === 'running' || s.state === 'needs_approval') || [];
   const activeStageNum =
-    selected?.stages.find((s) => s.state === 'running' || s.state === 'needs_approval')?.position ||
+    runningStages[0]?.position ||
     selected?.stages.filter((s) => s.state === 'completed' || s.state === 'skipped').length ||
     0;
 
@@ -593,7 +595,9 @@ export function ProjectsView({
         : selected.state === 'paused'
           ? 'PAUSED'
           : selected.stages.length > 0
-            ? `RUNNING · STAGE ${Math.max(1, activeStageNum)} OF ${selected.stages.length}`
+            ? runningStages.length > 1
+              ? `RUNNING · STAGES ${runningStages.map((s) => s.position).join(', ')} OF ${selected.stages.length}`
+              : `RUNNING · STAGE ${Math.max(1, activeStageNum)} OF ${selected.stages.length}`
             : 'DRAFT'
     : '';
 
@@ -1421,6 +1425,28 @@ export function ProjectsView({
                         >
                           {stage.title}
                         </div>
+                        {(() => {
+                          if (!Array.isArray(stage.depends_on)) return null;
+                          const depPositions = stage.depends_on
+                            .map((id) => selected.stages.find((s) => s.id === id)?.position)
+                            .filter((p): p is number => typeof p === 'number')
+                            .sort((a, b) => a - b);
+                          const isParallelStart = stage.depends_on.length === 0 && stage.position > 1;
+                          const isConvergence = depPositions.length > 1;
+                          const isBranch =
+                            depPositions.length === 1 && depPositions[0] !== stage.position - 1;
+                          const depLabel = isParallelStart
+                            ? 'Parallel track'
+                            : isConvergence || isBranch
+                              ? `After ${depPositions.map((p) => String(p).padStart(2, '0')).join(', ')}`
+                              : null;
+                          if (!depLabel) return null;
+                          return (
+                            <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
+                              {depLabel}
+                            </div>
+                          );
+                        })()}
                         {openStage && (
                           <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
                             {agentDisplayName(stage.owner)}
