@@ -1712,14 +1712,20 @@ export function createNeedsYouItem(input: {
   const now = nowIso();
   const state = input.state || (input.kind === 'info' ? 'info' : 'waiting');
 
-  // Ensure every actionable ask always has a safe way out (Dismiss / Stop)
-  let options = input.options ? [...input.options] : [];
+  // Ensure every actionable ask has unique option IDs and a safe way out (Dismiss)
+  const seenOptIds = new Set<string>();
+  let options = (input.options ? [...input.options] : []).filter((opt) => {
+    const idKey = String(opt?.id || '').trim();
+    if (!idKey || seenOptIds.has(idKey)) return false;
+    seenOptIds.add(idKey);
+    return true;
+  });
   if (state === 'waiting' && options.length === 0) {
     options = [
       { id: 'approve', label: 'Approve', style: 'primary' },
       { id: 'dismiss', label: 'Dismiss', style: 'default' },
     ];
-  } else if (state === 'waiting' && options.length === 1) {
+  } else if (state === 'waiting' && options.length === 1 && !seenOptIds.has('dismiss')) {
     options.push({ id: 'dismiss', label: 'Dismiss', style: 'default' });
   }
 

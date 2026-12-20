@@ -290,6 +290,7 @@ export function NeedsYouView({
             {/* Right waiting detail */}
             {selectedWaiting && (
               <section
+                key={selectedWaiting.id}
                 className="flex-1 overflow-y-auto"
                 style={{ padding: '28px 36px', maxWidth: 740 }}
               >
@@ -871,12 +872,12 @@ export function NeedsYouView({
                     )}
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      {selectedWaiting.options.map((opt) => {
+                      {selectedWaiting.options.map((opt, optIdx) => {
                         const checked = chosenOpt === opt.id;
                         const optVal = optionTexts[opt.id] || '';
                         return (
                           <div
-                            key={opt.id}
+                            key={`${selectedWaiting.id}:${opt.id}:${optIdx}`}
                             role="button"
                             tabIndex={0}
                             onClick={() => setChosenOpt(opt.id)}
