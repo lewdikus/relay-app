@@ -97,6 +97,8 @@ import {
   getStudioDriveStatus,
   createPresignedShareLink,
   restoreDriveFile,
+  expandStudioPath,
+  resolveStudioDriveClientsDir,
   saveStudioDriveConfig,
   seedStudioDriveFromFolder,
   testSavedOrProvidedR2,
@@ -1299,10 +1301,8 @@ function buildEnrichedDriveStatus() {
   const drive = getStudioDriveStatus();
   const settings = getSettings();
   const activeDir = resolveClientsRoot();
-  const studioRoot = drive.root_dir.startsWith('~/')
-    ? path.join(os.homedir(), drive.root_dir.slice(2))
-    : drive.root_dir;
-  const usingStudioDrive = path.resolve(activeDir) === path.resolve(studioRoot);
+  const studioClientsDir = expandStudioPath(resolveStudioDriveClientsDir(drive.root_dir));
+  const usingStudioDrive = path.resolve(activeDir) === path.resolve(studioClientsDir);
   return {
     ...drive,
     active_clients_dir: activeDir,
@@ -1320,20 +1320,20 @@ apiRouter.post('/drive/switch-root', async (req, res) => {
   const drive = getStudioDriveStatus();
   const settings = getSettings();
   const currentRoot = resolveClientsRoot();
-  const studioRoot = drive.root_dir.startsWith('~/')
-    ? path.join(os.homedir(), drive.root_dir.slice(2))
-    : drive.root_dir;
+  const studioClientsDir = expandStudioPath(resolveStudioDriveClientsDir(drive.root_dir));
+  const rootHasTeamSubfolders = !/\/Clients$/i.test(drive.root_dir.replace(/\/+$/, ''));
 
   if (target === 'studio_drive') {
     if (!drive.configured || !drive.enabled) {
       res.status(400).json({ error: 'Connect and enable Studio Drive R2 before switching.' });
       return;
     }
-    const alreadyStudio = path.resolve(currentRoot) === path.resolve(studioRoot);
+    const alreadyStudio = path.resolve(currentRoot) === path.resolve(studioClientsDir);
     let syncResult = null;
     if (!alreadyStudio && currentRoot) {
       syncResult = await seedStudioDriveFromFolder({
         sourceDir: currentRoot,
+        destPrefix: rootHasTeamSubfolders ? 'Clients' : '',
         maxFiles: 2500,
         actor: 'hub-cutover',
       });
@@ -1343,15 +1343,21 @@ apiRouter.post('/drive/switch-root', async (req, res) => {
       }
       updateSettings({
         dropbox_clients_backup: currentRoot,
-        client_folder: studioRoot,
+        client_folder: studioClientsDir,
       });
     } else {
-      updateSettings({ client_folder: studioRoot });
+      updateSettings({ client_folder: studioClientsDir });
     }
+    workerHub.broadcastDriveConfig(
+      drive.enabled,
+      drive.root_dir,
+      drive.max_auto_sync_mb,
+      resolveStudioDriveClientsDir(drive.root_dir)
+    );
     eventBus.publish({ type: 'project.updated', projectId: 'drive' });
     res.json({
       switched_to: 'studio_drive',
-      active_clients_dir: studioRoot,
+      active_clients_dir: studioClientsDir,
       sync_result: syncResult,
       drive: buildEnrichedDriveStatus(),
     });
@@ -1362,6 +1368,7 @@ apiRouter.post('/drive/switch-root', async (req, res) => {
     settings.dropbox_clients_backup ||
     path.join(os.homedir(), 'Library', 'CloudStorage', 'Dropbox-Yueh', 'Yueh Team Folder', 'Clients');
   updateSettings({ client_folder: restoreDir });
+  workerHub.broadcastDriveConfig(drive.enabled, drive.root_dir, drive.max_auto_sync_mb, null);
   eventBus.publish({ type: 'project.updated', projectId: 'drive' });
   res.json({
     switched_to: 'dropbox',
@@ -1445,23 +1452,29 @@ apiRouter.post('/drive/files/restore', (req, res) => {
 });
 
 apiRouter.post('/drive/seed-from-dropbox', async (req, res) => {
+  const drive = getStudioDriveStatus();
+  const rootHasTeamSubfolders = !/\/Clients$/i.test(drive.root_dir.replace(/\/+$/, ''));
+  const defaultTeamRoot = path.join(os.homedir(), 'Library', 'CloudStorage', 'Dropbox-Yueh', 'Yueh Team Folder');
   const sourceDir =
     typeof req.body?.source_dir === 'string' && req.body.source_dir.trim()
       ? req.body.source_dir.trim()
-      : resolveClientsRoot();
+      : rootHasTeamSubfolders
+        ? defaultTeamRoot
+        : resolveClientsRoot();
   if (!sourceDir) {
-    res.status(400).json({ error: 'No Dropbox Clients folder configured in Settings.' });
+    res.status(400).json({ error: 'No Dropbox folder configured in Settings.' });
     return;
   }
   const result = await seedStudioDriveFromFolder({
     sourceDir,
     prefix: typeof req.body?.prefix === 'string' ? req.body.prefix : undefined,
-    maxFiles: req.body?.max_files ? Number(req.body.max_files) : 2000,
+    destPrefix: typeof req.body?.dest_prefix === 'string' ? req.body.dest_prefix : undefined,
+    maxFiles: req.body?.max_files ? Number(req.body.max_files) : 3000,
     actor: 'hub-seed',
   });
   if (result.uploaded > 0) {
     const st = getStudioDriveStatus();
     workerHub.broadcastDriveChanged(st.latest_seq, '*');
   }
-  res.json({ result, drive: getStudioDriveStatus() });
+  res.json({ result, drive: buildEnrichedDriveStatus() });
 });

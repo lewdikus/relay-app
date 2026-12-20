@@ -3,7 +3,11 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { getAgent, getSettings, listAgents, nowIso, updateAgent } from '../db/index.js';
 import { eventBus } from './event-bus.js';
-import { getStudioDriveStatus } from './studio-drive.js';
+import {
+  getStudioDriveStatus,
+  isRelayUsingStudioDrive,
+  resolveStudioDriveClientsDir,
+} from './studio-drive.js';
 import type {
   AgentRecord,
   ItemOptionInput,
@@ -212,12 +216,24 @@ class WorkerHub {
     }
   }
 
-  broadcastDriveConfig(enabled: boolean, rootDir: string, maxAutoSyncMb: number): void {
+  broadcastDriveConfig(
+    enabled: boolean,
+    rootDir: string,
+    maxAutoSyncMb: number,
+    clientsDirOverride?: string | null
+  ): void {
+    const effectiveClientsOverride =
+      clientsDirOverride !== undefined
+        ? clientsDirOverride
+        : isRelayUsingStudioDrive()
+          ? resolveStudioDriveClientsDir(rootDir)
+          : null;
     const msg = JSON.stringify({
       type: 'drive.config',
       enabled,
       rootDir,
       maxAutoSyncMb,
+      clientsDirOverride: effectiveClientsOverride,
     });
     for (const ws of this.sockets.values()) {
       if (ws.readyState === 1) {
@@ -503,6 +519,9 @@ class WorkerHub {
               enabled: driveStatus.enabled,
               rootDir: driveStatus.root_dir,
               maxAutoSyncMb: driveStatus.max_auto_sync_mb,
+              clientsDirOverride: isRelayUsingStudioDrive()
+                ? resolveStudioDriveClientsDir(driveStatus.root_dir)
+                : null,
             },
           })
         );
@@ -732,7 +751,9 @@ class WorkerHub {
           modelHint: payload.modelHint || agent.model,
           resourceLocks: Array.isArray(payload.resourceLocks) ? payload.resourceLocks : [],
           workingDir: agent.working_dir,
-          sharedRepoDir: agent.shared_repo_dir,
+          sharedRepoDir: isRelayUsingStudioDrive()
+            ? resolveStudioDriveClientsDir(getStudioDriveStatus().root_dir)
+            : agent.shared_repo_dir,
           skillsDir: agent.skills_dir,
           cliCommand: agent.cli_command,
           runnerMode: agent.runner_mode,

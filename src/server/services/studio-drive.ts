@@ -20,7 +20,8 @@ import type {
   StudioDriveStatus,
   StudioDriveSyncMode,
 } from '../../shared/types.js';
-import { getMimeType } from './dropbox-preview.js';
+import { ensureDownloadedIfNeeded, getMimeType } from './dropbox-preview.js';
+import { resolveClientsRoot } from './clients-sync.js';
 import {
   headR2Object,
   presignR2Url,
@@ -42,8 +43,30 @@ export interface StudioDriveConfig {
   max_auto_sync_mb: number;
 }
 
-const DEFAULT_ROOT_DIR = '~/Studio/Clients';
+const DEFAULT_ROOT_DIR = '~/Studio';
 const DEFAULT_MAX_AUTO_SYNC_MB = 100;
+
+export function resolveStudioDriveClientsDir(rootDir?: string): string {
+  const raw = String(rootDir || loadStudioDriveConfig()?.root_dir || DEFAULT_ROOT_DIR)
+    .trim()
+    .replace(/\/+$/, '');
+  if (/\/Clients$/i.test(raw)) return raw;
+  return `${raw}/Clients`;
+}
+
+export function expandStudioPath(p: string): string {
+  if (!p) return os.homedir();
+  return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
+}
+
+export function isRelayUsingStudioDrive(): boolean {
+  const cfg = loadStudioDriveConfig();
+  if (!cfg || !cfg.enabled) return false;
+  const active = resolveClientsRoot();
+  if (!active) return false;
+  const studioClients = expandStudioPath(resolveStudioDriveClientsDir(cfg.root_dir));
+  return path.resolve(active) === path.resolve(studioClients);
+}
 
 export const STUDIO_DRIVE_EXCLUDED_SEGMENTS = new Set([
   '.git',
@@ -469,8 +492,11 @@ export function listDeliveryLinksForProject(
   maxLinks = 8
 ): Array<{ name: string; rel_path: string; url: string; size: number }> {
   if (!isStudioDriveActive() || !folderPath) return [];
-  const prefix = folderPath.replace(/^clients\//i, '').replace(/^\/+|\/+$/g, '') + '/';
-  const files = listStudioDriveFiles({ prefix, includeDeleted: false, limit: 200 });
+  const sub = folderPath.replace(/^clients\//i, '').replace(/^\/+|\/+$/g, '') + '/';
+  let files = listStudioDriveFiles({ prefix: `Clients/${sub}`, includeDeleted: false, limit: 200 });
+  if (files.length === 0) {
+    files = listStudioDriveFiles({ prefix: sub, includeDeleted: false, limit: 200 });
+  }
   if (files.length === 0) return [];
   const score = (name: string) => {
     const ext = path.extname(name).toLowerCase();
@@ -503,6 +529,7 @@ export function listDeliveryLinksForProject(
 export async function seedStudioDriveFromFolder(params: {
   sourceDir: string;
   prefix?: string;
+  destPrefix?: string;
   maxFiles?: number;
   actor?: string;
 }): Promise<{
@@ -573,7 +600,9 @@ export async function seedStudioDriveFromFolder(params: {
         continue;
       }
       if (!ent.isFile()) continue;
-      const relRaw = path.relative(absRoot, abs).replace(/\\/g, '/');
+      const relSub = path.relative(absRoot, abs).replace(/\\/g, '/');
+      const cleanDest = String(params.destPrefix || '').replace(/^\/+|\/+$/g, '');
+      const relRaw = cleanDest ? `${cleanDest}/${relSub}` : relSub;
       const rel = normalizeDriveRelPath(relRaw);
       if (!rel) {
         skippedExcluded++;
@@ -581,6 +610,7 @@ export async function seedStudioDriveFromFolder(params: {
       }
       visited++;
       try {
+        ensureDownloadedIfNeeded(abs);
         const st = fs.statSync(abs);
         if (st.size > maxFileBytes) {
           skippedExcluded++;

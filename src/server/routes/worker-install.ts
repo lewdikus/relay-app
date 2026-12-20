@@ -754,7 +754,7 @@ function runTask(msg) {
     RELAY_EFFORT: String(ctx.effort || config.effort || 'medium'),
     RELAY_ROLE: String(ctx.role || ''),
     RELAY_WRITE_SCOPE: String(ctx.writeScope || ''),
-    RELAY_CLIENTS_DIR: expandHome(msg.sharedRepoDir || config.sharedRepoDir || ''),
+    RELAY_CLIENTS_DIR: expandHome(msg.sharedRepoDir || driveCfg.clientsDirOverride || config.sharedRepoDir || ''),
     RELAY_SKILLS_DIR: expandHome(msg.skillsDir || config.skillsDir || ''),
     RELAY_MEMORY_DIR: expandHome(String(ctx.memoryDir || config.memoryDir || '')),
     RELAY_HANDOFFS_DIR: expandHome(String(ctx.handoffsDir || config.handoffsDir || '')),
@@ -786,7 +786,7 @@ function runTask(msg) {
   const useClaudeStreamJson = provider !== 'openai' && provider !== 'gemini';
   const useCodexJson = provider === 'openai';
 
-  const clientsDir = expandHome(msg.sharedRepoDir || config.sharedRepoDir || '');
+  const clientsDir = expandHome(msg.sharedRepoDir || driveCfg.clientsDirOverride || config.sharedRepoDir || '');
   const skillsDir = expandHome(msg.skillsDir || config.skillsDir || '');
 
   if (provider === 'openai') {
@@ -1220,7 +1220,7 @@ function runTask(msg) {
           ? collectReviewEvidence(
               cwd,
               String(ctx.writeScope || ''),
-              expandHome(msg.sharedRepoDir || config.sharedRepoDir || ''),
+              expandHome(msg.sharedRepoDir || driveCfg.clientsDirOverride || config.sharedRepoDir || ''),
               startedAtMs,
               env
             )
@@ -1695,7 +1695,7 @@ function hydrateMentionedClientsFiles(promptText, clientsDir) {
 function runHelperMessageTask(m, env) {
   return new Promise((resolve) => {
     const cwd = expandHome(config.workingDir) || process.cwd();
-    const clientsDir = expandHome(config.sharedRepoDir || '');
+    const clientsDir = expandHome(driveCfg.clientsDirOverride || config.sharedRepoDir || '');
     const skillsDir = expandHome(config.skillsDir || '');
     hydrateMentionedClientsFiles(m.prompt, clientsDir);
     const askedTimeout = Number(config.msgTimeoutMs || 1800_000);
@@ -1846,7 +1846,7 @@ const DRIVE_EXCLUDED_SEGMENTS = new Set(['.git', 'node_modules', '.cache', '__py
 const DRIVE_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const DRIVE_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.blend1', '.blend2', '.drp', '.wal', '.shm']);
 
-let driveCfg = { enabled: false, rootDir: '~/Studio/Clients', maxAutoSyncMb: 100 };
+let driveCfg = { enabled: false, rootDir: '~/Studio', maxAutoSyncMb: 100, clientsDirOverride: null };
 let driveSyncRunning = false;
 let driveSyncQueued = false;
 let driveLastReportAt = 0;
@@ -2065,14 +2065,19 @@ function walkDriveLocalFiles(rootDir) {
 
 function applyStudioDriveConfig(msg) {
   const prevEnabled = driveCfg.enabled;
+  const prevRoot = driveCfg.rootDir;
   driveCfg = {
     enabled: Boolean(msg.enabled),
-    rootDir: String(msg.rootDir || driveCfg.rootDir || '~/Studio/Clients'),
+    rootDir: String(msg.rootDir || driveCfg.rootDir || '~/Studio'),
     maxAutoSyncMb: Math.max(5, Number(msg.maxAutoSyncMb || driveCfg.maxAutoSyncMb || 100)),
+    clientsDirOverride:
+      msg.clientsDirOverride !== undefined
+        ? (msg.clientsDirOverride ? String(msg.clientsDirOverride) : null)
+        : (driveCfg.clientsDirOverride || null),
   };
-  if (driveCfg.enabled && !prevEnabled) {
+  if (driveCfg.enabled && (!prevEnabled || prevRoot !== driveCfg.rootDir)) {
     console.log(\`[worker:\${config.agentId}] Studio Drive enabled -> \${resolveDriveRoot()} (max auto-sync \${driveCfg.maxAutoSyncMb} MB)\`);
-    scheduleStudioDriveSync('enabled');
+    scheduleStudioDriveSync(prevRoot !== driveCfg.rootDir ? 'root-changed' : 'enabled');
   } else if (!driveCfg.enabled && prevEnabled) {
     console.log(\`[worker:\${config.agentId}] Studio Drive paused by hub.\`);
   }
@@ -2096,12 +2101,27 @@ async function runStudioDriveSyncPass(_reason) {
     const rootDir = resolveDriveRoot();
     fs.mkdirSync(rootDir, { recursive: true });
     const state = loadDriveState();
+    const prevTrackedKeys = Object.keys(state.files || {});
+    const needsRootReset =
+      (state.rootDir && state.rootDir !== rootDir) ||
+      (!state.rootDir && !/\\/Clients$/i.test(rootDir) && prevTrackedKeys.length > 0 && !prevTrackedKeys.some((k) => k.startsWith('Clients/')));
+    if (needsRootReset) {
+      console.log(\`[worker:\${config.agentId}] Studio Drive root changed (\${state.rootDir || 'legacy'} -> \${rootDir}); resetting sync cursor without deleting local files\`);
+      state.lastSeq = 0;
+      state.files = {};
+      state.rootDir = rootDir;
+      saveDriveState(state);
+    } else if (!state.rootDir) {
+      state.rootDir = rootDir;
+    }
     const maxBytes = driveCfg.maxAutoSyncMb * 1024 * 1024;
+    let pullOk = false;
 
     // 1. PULL remote changes since lastSeq (paginated so >500-file initial syncs never skip files)
     for (let page = 0; page < 50; page++) {
       const pullRes = await hubJsonRequest('GET', \`/worker/drive/changes?since=\${state.lastSeq}&agent=\${encodeURIComponent(config.agentId || 'worker')}\`);
       if (pullRes.status !== 200 || !pullRes.data || !pullRes.data.enabled) break;
+      pullOk = true;
       const changes = Array.isArray(pullRes.data.changes) ? pullRes.data.changes : [];
       for (const ch of changes) {
         if (isDriveExcludedRel(ch.relPath)) continue;
@@ -2169,6 +2189,11 @@ async function runStudioDriveSyncPass(_reason) {
       }
       saveDriveState(state);
       if (!hasMore || changes.length === 0 || state.lastSeq <= prevSeq) break;
+    }
+
+    if (!pullOk) {
+      saveDriveState(state);
+      return;
     }
 
     // 2. PUSH new/modified local files
@@ -2733,7 +2758,7 @@ def _run_task_locked(ws, msg):
         "RELAY_EFFORT": str(ctx.get("effort") or CONFIG.get("effort") or "medium"),
         "RELAY_ROLE": str(ctx.get("role") or ""),
         "RELAY_WRITE_SCOPE": str(ctx.get("writeScope") or ""),
-        "RELAY_CLIENTS_DIR": expand_home(msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or ""),
+        "RELAY_CLIENTS_DIR": expand_home(msg.get("sharedRepoDir") or DRIVE_CFG.get("clientsDirOverride") or CONFIG.get("sharedRepoDir") or ""),
         "RELAY_SKILLS_DIR": expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or ""),
         "RELAY_MEMORY_DIR": expand_home(str(ctx.get("memoryDir") or CONFIG.get("memoryDir") or "")),
         "RELAY_HANDOFFS_DIR": expand_home(str(ctx.get("handoffsDir") or CONFIG.get("handoffsDir") or "")),
@@ -2761,7 +2786,7 @@ def _run_task_locked(ws, msg):
     agy_resolved_model = ""
     use_claude_stream_json = provider not in ("openai", "gemini")
     use_codex_json = provider == "openai"
-    clients_dir = expand_home(msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or "")
+    clients_dir = expand_home(msg.get("sharedRepoDir") or DRIVE_CFG.get("clientsDirOverride") or CONFIG.get("sharedRepoDir") or "")
     skills_dir = expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or "")
 
     if provider == "openai":
@@ -3318,7 +3343,7 @@ def run_helper_message_task(m, env):
     cwd = expand_home(CONFIG.get("workingDir") or "")
     if not os.path.isdir(cwd):
         cwd = os.path.expanduser("~")
-    clients_dir = expand_home(CONFIG.get("sharedRepoDir") or "")
+    clients_dir = expand_home(DRIVE_CFG.get("clientsDirOverride") or CONFIG.get("sharedRepoDir") or "")
     skills_dir = expand_home(CONFIG.get("skillsDir") or "")
     hydrate_mentioned_clients_files(m.get("prompt"), clients_dir)
     access = "workspace-write" if CONFIG.get("msgAccess") == "workspace-write" else "read-only"
@@ -3476,7 +3501,7 @@ DRIVE_EXCLUDED_SEGMENTS = {
 }
 DRIVE_EXCLUDED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 DRIVE_EXCLUDED_EXTS = {".tmp", ".part", ".crdownload", ".blend1", ".blend2", ".drp", ".wal", ".shm"}
-DRIVE_CFG = {"enabled": False, "rootDir": "~/Studio/Clients", "maxAutoSyncMb": 100}
+DRIVE_CFG = {"enabled": False, "rootDir": "~/Studio", "maxAutoSyncMb": 100, "clientsDirOverride": None}
 DRIVE_WAKE = threading.Event()
 DRIVE_LOCK = threading.Lock()
 DRIVE_LAST_REPORT = [0.0]
@@ -3639,6 +3664,7 @@ def drive_walk_local(root_dir):
 
 def drive_apply_config(msg):
     was = bool(DRIVE_CFG.get("enabled"))
+    prev_root = DRIVE_CFG.get("rootDir")
     DRIVE_CFG["enabled"] = bool(msg.get("enabled"))
     if msg.get("rootDir"):
         DRIVE_CFG["rootDir"] = str(msg.get("rootDir"))
@@ -3647,8 +3673,10 @@ def drive_apply_config(msg):
             DRIVE_CFG["maxAutoSyncMb"] = max(5, int(msg.get("maxAutoSyncMb")))
         except Exception:
             pass
+    if "clientsDirOverride" in msg:
+        DRIVE_CFG["clientsDirOverride"] = str(msg["clientsDirOverride"]) if msg.get("clientsDirOverride") else None
     agent_id = CONFIG.get("agentId", "agent")
-    if DRIVE_CFG["enabled"] and not was:
+    if DRIVE_CFG["enabled"] and (not was or prev_root != DRIVE_CFG.get("rootDir")):
         print(f"[worker:{agent_id}] Studio Drive enabled -> {drive_root_dir()}", flush=True)
         DRIVE_WAKE.set()
     elif not DRIVE_CFG["enabled"] and was:
@@ -3667,13 +3695,33 @@ def drive_sync_once():
         root_dir = drive_root_dir()
         os.makedirs(root_dir, exist_ok=True)
         state = drive_load_state()
+        prev_keys = list((state.get("files") or {}).keys())
+        needs_root_reset = (
+            (state.get("rootDir") and state.get("rootDir") != root_dir)
+            or (
+                not state.get("rootDir")
+                and not root_dir.lower().endswith("/clients")
+                and len(prev_keys) > 0
+                and not any(k.startswith("Clients/") for k in prev_keys)
+            )
+        )
+        if needs_root_reset:
+            print(f"[worker:{agent_id}] Studio Drive root changed ({state.get('rootDir') or 'legacy'} -> {root_dir}); resetting cursor cleanly", flush=True)
+            state["lastSeq"] = 0
+            state["files"] = {}
+            state["rootDir"] = root_dir
+            drive_save_state(state)
+        elif not state.get("rootDir"):
+            state["rootDir"] = root_dir
         max_bytes = int(DRIVE_CFG.get("maxAutoSyncMb") or 100) * 1024 * 1024
+        pull_ok = False
 
         # 1. PULL remote changes (paginated so >500-file initial syncs never skip files)
         for _page in range(50):
             code, data = drive_hub_json("GET", f"/worker/drive/changes?since={state['lastSeq']}&agent={quote(agent_id)}")
             if code != 200 or not isinstance(data, dict) or not data.get("enabled"):
                 break
+            pull_ok = True
             changes = data.get("changes") or []
             for ch in changes:
                 rel = str(ch.get("relPath") or "")
@@ -3741,6 +3789,10 @@ def drive_sync_once():
             drive_save_state(state)
             if not has_more or not changes or state["lastSeq"] <= prev_seq:
                 break
+
+        if not pull_ok:
+            drive_save_state(state)
+            return
 
         # 2. PUSH new/modified local files
         local_files = drive_walk_local(root_dir)
