@@ -2354,14 +2354,17 @@ function saveBackupState(st) {
   } catch {}
 }
 
-function walkDesktopBackupFiles(rootDir) {
+function walkDesktopBackupFiles(rootDir, errorsOut) {
   const found = [];
   if (!rootDir || !fs.existsSync(rootDir)) return found;
   const stack = [rootDir];
   while (stack.length > 0) {
     const dir = stack.pop();
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (err) {
+      if (errorsOut) errorsOut.push(dir + ': ' + (err && err.code ? err.code : String(err)));
+      continue;
+    }
     for (const ent of entries) {
       if (ent.isSymbolicLink()) continue;
       const abs = path.join(dir, ent.name);
@@ -2397,7 +2400,11 @@ async function runDesktopBackupPass(_reason) {
   let lastError = null;
   try {
     const state = loadBackupState();
-    const files = walkDesktopBackupFiles(sourceDir);
+    const walkErrors = [];
+    const files = walkDesktopBackupFiles(sourceDir, walkErrors);
+    if (files.length === 0 && walkErrors.length > 0) {
+      lastError = 'Desktop read blocked (' + walkErrors[0] + ') — grant Desktop/Full Disk Access to the worker runtime';
+    }
     for (const f of files) {
       totalBytes += f.size;
       const tracked = state.files[f.rel];
@@ -4098,7 +4105,10 @@ def desktop_backup_once():
     last_error = None
     try:
         state = backup_load_state()
-        for dp, dirnames, filenames in os.walk(source_dir):
+        walk_errors = []
+        def _on_walk_err(err):
+            walk_errors.append(f"{getattr(err, 'filename', source_dir)}: {err}")
+        for dp, dirnames, filenames in os.walk(source_dir, onerror=_on_walk_err):
             dirnames[:] = [
                 d for d in dirnames
                 if d not in BACKUP_EXCLUDED_DIRS and (not d.startswith(".") or d == ".claude")
@@ -4148,6 +4158,8 @@ def desktop_backup_once():
                 if ccode == 200 and isinstance(cdata, dict) and cdata.get("ok"):
                     state["files"][rel] = {"sha256": sha, "size": st.st_size, "mtimeMs": mtime_ms}
                     uploaded += 1
+        if file_count == 0 and walk_errors and not last_error:
+            last_error = f"Desktop read blocked ({walk_errors[0]}) — grant Desktop/Full Disk Access to the worker runtime"
         backup_save_state(state)
         try:
             drive_hub_json("POST", "/worker/backup/status", {
