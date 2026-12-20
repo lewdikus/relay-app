@@ -457,7 +457,7 @@ Rules:
    - 0 (trivial): internal tweaks, formatting, docs, non-security config.
    - 1 (normal): features, refactors, bug fixes, or ANY client-facing output.
    - 2 (high-stakes): auth, payments, data loss, sandboxing, secrets, or anything public/irreversible.
-5. Set requires_approval: true ONLY on real human checkpoints: Stage 1 / decision stages (architecture, scope, direction, concept picks), client-facing visual previews, and final pre-launch / deploy / spend / irreversible stages. Leave mid-project internal build stages as requires_approval: false so they auto-advance once tests and independent review pass.
+5. Set requires_approval: true ONLY on real human checkpoints: Stage 1 / decision stages (architecture, scope, direction, concept picks), client-facing visual previews, and final pre-launch / deploy / spend / irreversible stages. Leave mid-project internal build stages as requires_approval: false so they auto-advance once tests and independent review pass. Do NOT create a separate "Independent review" stage — Relay already runs automatic cross-provider review after stages.
 6. Assign a role and effort (low | medium | high | xhigh) per stage, keeping the lightest process that keeps risk acceptable.
 7. Write all stage titles in plain sentence case (e.g. "Brand identity and visual direction", "Build and launch the site"), never Title Case.
 8. Include "preflight_questions": an array of 0 to 4 ultra-concise questions ONLY for genuinely missing blocking inputs (missing URLs, Figma links, logins, brand constraints, or assets) that are NOT already answered in the direction, links, attachments, or saved studio/client rules below. Return [] if nothing is missing.
@@ -3646,11 +3646,23 @@ function buildStageHandoffPrompt(
     parts.push(
       ``,
       `## 4. Upstream Dependencies (Completed)`,
-      `(Compact handoffs — read the listed artifact files directly when you need full detail.)`
+      `(Compact handoffs — read the listed artifact files directly when you need full detail. Every prior stage marked "Independent review: PASSED" is already verified by Relay's independent reviewer; trust that verdict, do NOT re-audit completed stages, and do NOT block on stale markdown notes written before Relay's review ran.)`
     );
     for (const ps of priorStages) {
-      parts.push(`### ${ps.position}. ${ps.title} (${capitalize(ps.owner)})`);
+      const reviewTag =
+        ps.review_status === 'passed'
+          ? ` — Independent review: PASSED${ps.reviewer_provider ? ` (${ps.reviewer_provider})` : ''}`
+          : ps.review_status === 'blocked'
+            ? ' — Independent review: CHANGES REQUESTED'
+            : '';
+      parts.push(`### ${ps.position}. ${ps.title} (${capitalize(ps.owner)}${reviewTag})`);
       parts.push(compactUpstreamSummary(ps.output_summary));
+      if (ps.review_status === 'passed' && ps.review_summary) {
+        const firstLine = ps.review_summary.split('\n').map((l) => l.trim()).find(Boolean) || '';
+        if (firstLine) {
+          parts.push(`Relay reviewer verdict: ${firstLine.slice(0, 220)}`);
+        }
+      }
       if (ps.artifacts.length > 0) {
         parts.push(
           'Artifacts: ' +
@@ -4103,7 +4115,7 @@ export async function runIndependentReview(
         s.id === stage.id
           ? 'CURRENT STAGE UNDER REVIEW'
           : s.state === 'completed' || s.state === 'skipped'
-            ? s.state
+            ? `${s.state}${s.review_status === 'passed' ? ' · independent review PASSED' : ''}`
             : 'upcoming later stage';
       return `- Stage ${s.position}: ${s.title} [${tag}]`;
     })
@@ -4181,8 +4193,8 @@ export async function runIndependentReview(
 
   const reviewSystem =
     (stage.risk_tier === 2
-      ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work explicitly scheduled in upcoming stages (such as live production deployment, rollout, 24-hour soak tests, or full integration testing). (2) If the author ran on a remote Mac whose local files aren't mounted here, judge the provided git diff evidence, stage summary, and actual test outputs — do NOT fail solely because remote source paths are unreadable from the hub.`
-      : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff inside THIS stage's scope. Do NOT fail a mid-project stage for work scheduled in upcoming stages, and do NOT fail solely because remote machine files aren't mounted locally when diff evidence and test results are present.`) +
+      ? `You are performing an adversarial review from a different provider than the author. Try to break it: hunt for security flaws, data-loss risks, irreversible mistakes, missing tests, broken contracts, and unstated shortcuts inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work explicitly scheduled in upcoming stages (such as live production deployment, rollout, 24-hour soak tests, or full integration testing). (2) Do NOT re-open or demand re-checks for prior stages already marked "independent review PASSED" in the roadmap — those are already verified even if an earlier markdown note says "pending". (3) Do NOT block a stage over cosmetic bookkeeping (such as an unfilled STATUS.md template) when all functional tests, builds, signing, and deliverables pass. (4) If the author ran on a remote Mac whose local files aren't mounted here, judge the provided git diff evidence, stage summary, and actual test outputs — do NOT fail solely because remote source paths are unreadable from the hub.`
+      : `You are performing an independent review from a different provider than the author. Check deliverable completeness, quality, acceptance criteria, and clean handoff inside THIS stage's scope. Rules: (1) Do NOT fail a mid-project stage for work scheduled in upcoming stages. (2) Do NOT re-open or demand re-checks for prior stages already marked "independent review PASSED" in the roadmap. (3) Do NOT block a stage over cosmetic bookkeeping (such as an unfilled STATUS.md template) when all functional deliverables and tests pass. (4) Do NOT fail solely because remote machine files aren't mounted locally when diff evidence and test results are present.`) +
     `${skillAuditDirective}${videoAuditDirective}${followUpDirective} Start your first line with a single plain-English sentence summarizing the result (e.g. "No changes needed."). End with VERDICT: PASS or VERDICT: CHANGES_REQUESTED.`;
 
   const reviewPrompt = `Project: ${project.title} (${project.client || 'Internal'})
