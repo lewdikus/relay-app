@@ -1978,10 +1978,12 @@ async function runStudioDriveSyncPass(_reason) {
     const state = loadDriveState();
     const maxBytes = driveCfg.maxAutoSyncMb * 1024 * 1024;
 
-    // 1. PULL remote changes since lastSeq
-    const pullRes = await hubJsonRequest('GET', \`/worker/drive/changes?since=\${state.lastSeq}&agent=\${encodeURIComponent(config.agentId || 'worker')}\`);
-    if (pullRes.status === 200 && pullRes.data && pullRes.data.enabled) {
-      for (const ch of pullRes.data.changes || []) {
+    // 1. PULL remote changes since lastSeq (paginated so >500-file initial syncs never skip files)
+    for (let page = 0; page < 50; page++) {
+      const pullRes = await hubJsonRequest('GET', \`/worker/drive/changes?since=\${state.lastSeq}&agent=\${encodeURIComponent(config.agentId || 'worker')}\`);
+      if (pullRes.status !== 200 || !pullRes.data || !pullRes.data.enabled) break;
+      const changes = Array.isArray(pullRes.data.changes) ? pullRes.data.changes : [];
+      for (const ch of changes) {
         if (isDriveExcludedRel(ch.relPath)) continue;
         const abs = path.join(rootDir, ch.relPath);
         const tracked = state.files[ch.relPath];
@@ -2017,11 +2019,36 @@ async function runStudioDriveSyncPass(_reason) {
             state.files[ch.relPath] = { sha256: ch.sha256, size: st.size, mtimeMs: Math.floor(st.mtimeMs), version: ch.version };
           } catch {}
         }
+        if (Date.now() - driveLastReportAt > 15_000) {
+          driveLastReportAt = Date.now();
+          saveDriveState(state);
+          hubJsonRequest('POST', '/worker/drive/peer-status', {
+            agentId: config.agentId || 'worker',
+            syncDir: rootDir,
+            lastSeq: Math.max(state.lastSeq, Number(ch.seq || 0)),
+            fileCount: Object.keys(state.files).length,
+            pendingUploads,
+            lastError: null,
+          }).catch(() => {});
+        }
       }
-      if (typeof pullRes.data.latestSeq === 'number' && pullRes.data.latestSeq > state.lastSeq) {
-        state.lastSeq = pullRes.data.latestSeq;
+      const latestSeq = Number(pullRes.data.latestSeq || 0);
+      let nextCursor = latestSeq;
+      let hasMore = false;
+      if (typeof pullRes.data.nextSeq === 'number') {
+        nextCursor = pullRes.data.nextSeq;
+        hasMore = Boolean(pullRes.data.hasMore);
+      } else {
+        const lastChSeq = changes.length > 0 ? Number(changes[changes.length - 1].seq || 0) : state.lastSeq;
+        hasMore = changes.length >= 500 && lastChSeq > state.lastSeq && lastChSeq < latestSeq;
+        nextCursor = hasMore ? lastChSeq : latestSeq;
+      }
+      const prevSeq = state.lastSeq;
+      if (nextCursor > state.lastSeq) {
+        state.lastSeq = nextCursor;
       }
       saveDriveState(state);
+      if (!hasMore || changes.length === 0 || state.lastSeq <= prevSeq) break;
     }
 
     // 2. PUSH new/modified local files
@@ -2164,6 +2191,7 @@ import tempfile
 import threading
 import time
 from urllib.parse import quote, urlparse
+import urllib.error
 import urllib.request
 
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "config.json")
@@ -3221,11 +3249,391 @@ def start_helper_message_pump():
         time.sleep(5.0 if isinstance(r, dict) and r.get("error") else 3.0)
 
 
+# ---------- Studio Drive (R2 Synced Folder Daemon) ----------
+DRIVE_STATE_FILE = os.path.join(os.path.expanduser("~"), ".relay-worker", "drive-state.json")
+DRIVE_EXCLUDED_SEGMENTS = {
+    ".git", "node_modules", ".cache", "__pycache__", ".next", ".nuxt",
+    "_working", "_scratch", "_cache", "_renders", "_proxies", "Adam-Media", ".Trash",
+}
+DRIVE_EXCLUDED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+DRIVE_EXCLUDED_EXTS = {".tmp", ".part", ".crdownload", ".blend1", ".blend2", ".drp", ".wal", ".shm"}
+DRIVE_CFG = {"enabled": False, "rootDir": "~/Studio/Clients", "maxAutoSyncMb": 100}
+DRIVE_WAKE = threading.Event()
+DRIVE_LOCK = threading.Lock()
+DRIVE_LAST_REPORT = [0.0]
+
+
+def drive_load_state():
+    try:
+        with open(DRIVE_STATE_FILE, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict):
+            return {
+                "lastSeq": int(raw.get("lastSeq") or 0),
+                "files": raw.get("files") if isinstance(raw.get("files"), dict) else {},
+            }
+    except Exception:
+        pass
+    return {"lastSeq": 0, "files": {}}
+
+
+def drive_save_state(st):
+    try:
+        os.makedirs(os.path.dirname(DRIVE_STATE_FILE), mode=0o700, exist_ok=True)
+        tmp = f"{DRIVE_STATE_FILE}.tmp-{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, DRIVE_STATE_FILE)
+    except Exception:
+        pass
+
+
+def drive_root_dir():
+    return expand_home(CONFIG.get("driveDir") or DRIVE_CFG.get("rootDir") or "~/Studio/Clients")
+
+
+def drive_is_excluded(rel):
+    parts = [p for p in str(rel or "").split("/") if p]
+    if not parts:
+        return True
+    for seg in parts:
+        if seg in (".", "..") or seg.startswith(".relay-tmp-") or seg in DRIVE_EXCLUDED_SEGMENTS:
+            return True
+    base = parts[-1]
+    if base in DRIVE_EXCLUDED_FILES or base.startswith("~$"):
+        return True
+    _, ext = os.path.splitext(base)
+    if ext.lower() in DRIVE_EXCLUDED_EXTS:
+        return True
+    return False
+
+
+def drive_sha256_file(abs_path):
+    h = hashlib.sha256()
+    with open(abs_path, "rb") as fh:
+        while True:
+            chunk = fh.read(262144)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def drive_hub_json(method, rel_endpoint, body_obj=None):
+    url = str(CONFIG.get("hubUrl") or "").rstrip("/") + rel_endpoint
+    headers = {"Authorization": "Bearer " + str(CONFIG.get("token") or CONFIG.get("workerToken") or "")}
+    data = None
+    if body_obj is not None:
+        data = json.dumps(body_obj).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw)
+            except Exception:
+                return resp.status, None
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, {"error": raw[:200]}
+
+
+def drive_http_put(url_str, abs_path, content_type):
+    with open(abs_path, "rb") as fh:
+        data = fh.read()
+    req = urllib.request.Request(
+        url_str,
+        data=data,
+        method="PUT",
+        headers={"Content-Type": content_type or "application/octet-stream", "Content-Length": str(len(data))},
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return 200 <= resp.status < 300, resp.status
+
+
+def drive_http_download_verified(url_str, dest_abs, expected_sha, mtime_ms=None):
+    os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
+    tmp = os.path.join(os.path.dirname(dest_abs), f".relay-tmp-{os.getpid()}-{int(time.time() * 1000)}")
+    h = hashlib.sha256()
+    try:
+        req = urllib.request.Request(url_str, method="GET")
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                h.update(chunk)
+                out.write(chunk)
+        actual = h.hexdigest()
+        if expected_sha and actual != expected_sha:
+            raise RuntimeError("SHA-256 mismatch on download")
+        os.replace(tmp, dest_abs)
+        if mtime_ms:
+            try:
+                sec = float(mtime_ms) / 1000.0
+                os.utime(dest_abs, (sec, sec))
+            except Exception:
+                pass
+        return actual
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def drive_conflict_path(abs_path):
+    d = os.path.dirname(abs_path)
+    stem, ext = os.path.splitext(os.path.basename(abs_path))
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    agent_id = CONFIG.get("agentId", "mac")
+    return os.path.join(d, f"{stem}.conflict-{agent_id}-{stamp}{ext}")
+
+
+def drive_walk_local(root_dir):
+    found = {}
+    if not os.path.isdir(root_dir):
+        return found
+    for cur_dir, dirs, files in os.walk(root_dir):
+        dirs[:] = [d for d in dirs if d not in DRIVE_EXCLUDED_SEGMENTS and not d.startswith(".")]
+        for fname in files:
+            abs_p = os.path.join(cur_dir, fname)
+            if os.path.islink(abs_p):
+                continue
+            rel = os.path.relpath(abs_p, root_dir).replace("\\\\", "/")
+            if drive_is_excluded(rel):
+                continue
+            try:
+                st = os.stat(abs_p)
+                found[rel] = {"abs": abs_p, "size": st.st_size, "mtimeMs": int(st.st_mtime * 1000)}
+            except Exception:
+                pass
+    return found
+
+
+def drive_apply_config(msg):
+    was = bool(DRIVE_CFG.get("enabled"))
+    DRIVE_CFG["enabled"] = bool(msg.get("enabled"))
+    if msg.get("rootDir"):
+        DRIVE_CFG["rootDir"] = str(msg.get("rootDir"))
+    if msg.get("maxAutoSyncMb"):
+        try:
+            DRIVE_CFG["maxAutoSyncMb"] = max(5, int(msg.get("maxAutoSyncMb")))
+        except Exception:
+            pass
+    agent_id = CONFIG.get("agentId", "agent")
+    if DRIVE_CFG["enabled"] and not was:
+        print(f"[worker:{agent_id}] Studio Drive enabled -> {drive_root_dir()}", flush=True)
+        DRIVE_WAKE.set()
+    elif not DRIVE_CFG["enabled"] and was:
+        print(f"[worker:{agent_id}] Studio Drive paused by hub.", flush=True)
+
+
+def drive_sync_once():
+    if not DRIVE_CFG.get("enabled"):
+        return
+    if not DRIVE_LOCK.acquire(blocking=False):
+        return
+    agent_id = CONFIG.get("agentId", "agent")
+    last_error = None
+    pending_uploads = 0
+    try:
+        root_dir = drive_root_dir()
+        os.makedirs(root_dir, exist_ok=True)
+        state = drive_load_state()
+        max_bytes = int(DRIVE_CFG.get("maxAutoSyncMb") or 100) * 1024 * 1024
+
+        # 1. PULL remote changes (paginated so >500-file initial syncs never skip files)
+        for _page in range(50):
+            code, data = drive_hub_json("GET", f"/worker/drive/changes?since={state['lastSeq']}&agent={quote(agent_id)}")
+            if code != 200 or not isinstance(data, dict) or not data.get("enabled"):
+                break
+            changes = data.get("changes") or []
+            for ch in changes:
+                rel = str(ch.get("relPath") or "")
+                if drive_is_excluded(rel):
+                    continue
+                abs_p = os.path.join(root_dir, rel)
+                tracked = state["files"].get(rel)
+                if ch.get("deleted"):
+                    if os.path.isfile(abs_p):
+                        try:
+                            cur_sha = drive_sha256_file(abs_p)
+                            if not tracked or cur_sha == tracked.get("sha256"):
+                                os.remove(abs_p)
+                        except Exception:
+                            pass
+                    state["files"].pop(rel, None)
+                elif ch.get("syncMode") == "auto" and ch.get("downloadUrl"):
+                    need_dl = True
+                    if os.path.isfile(abs_p):
+                        try:
+                            cur_sha = drive_sha256_file(abs_p)
+                            if cur_sha == ch.get("sha256"):
+                                need_dl = False
+                            elif tracked and cur_sha != tracked.get("sha256"):
+                                os.replace(abs_p, drive_conflict_path(abs_p))
+                        except Exception:
+                            pass
+                    if need_dl:
+                        drive_http_download_verified(ch["downloadUrl"], abs_p, ch.get("sha256"), ch.get("mtimeMs"))
+                    try:
+                        st = os.stat(abs_p)
+                        state["files"][rel] = {
+                            "sha256": ch.get("sha256"),
+                            "size": st.st_size,
+                            "mtimeMs": int(st.st_mtime * 1000),
+                            "version": ch.get("version"),
+                        }
+                    except Exception:
+                        pass
+                if time.time() - DRIVE_LAST_REPORT[0] > 15.0:
+                    DRIVE_LAST_REPORT[0] = time.time()
+                    drive_save_state(state)
+                    try:
+                        drive_hub_json("POST", "/worker/drive/peer-status", {
+                            "agentId": agent_id,
+                            "syncDir": root_dir,
+                            "lastSeq": max(state["lastSeq"], int(ch.get("seq") or 0)),
+                            "fileCount": len(state["files"]),
+                            "pendingUploads": pending_uploads,
+                            "lastError": None,
+                        })
+                    except Exception:
+                        pass
+            latest = int(data.get("latestSeq") or 0)
+            if isinstance(data.get("nextSeq"), int):
+                next_cursor = int(data["nextSeq"])
+                has_more = bool(data.get("hasMore"))
+            else:
+                last_ch_seq = int(changes[-1].get("seq") or 0) if changes else state["lastSeq"]
+                has_more = len(changes) >= 500 and last_ch_seq > state["lastSeq"] and last_ch_seq < latest
+                next_cursor = last_ch_seq if has_more else latest
+            prev_seq = state["lastSeq"]
+            if next_cursor > state["lastSeq"]:
+                state["lastSeq"] = next_cursor
+            drive_save_state(state)
+            if not has_more or not changes or state["lastSeq"] <= prev_seq:
+                break
+
+        # 2. PUSH new/modified local files
+        local_files = drive_walk_local(root_dir)
+        for rel, info in local_files.items():
+            if info["size"] > max_bytes:
+                continue
+            tracked = state["files"].get(rel)
+            if tracked and tracked.get("size") == info["size"] and tracked.get("mtimeMs") == info["mtimeMs"]:
+                continue
+            try:
+                sha = drive_sha256_file(info["abs"])
+            except Exception:
+                continue
+            if tracked and tracked.get("sha256") == sha:
+                tracked["mtimeMs"] = info["mtimeMs"]
+                continue
+            pending_uploads += 1
+            pcode, pdata = drive_hub_json("POST", "/worker/drive/presign-upload", {
+                "relPath": rel, "sha256": sha, "size": info["size"],
+            })
+            if pcode != 200 or not isinstance(pdata, dict) or not pdata.get("ok"):
+                last_error = (pdata or {}).get("error") or f"presign HTTP {pcode}"
+                continue
+            if not pdata.get("alreadyExists") and pdata.get("uploadUrl"):
+                ok_put, put_status = drive_http_put(pdata["uploadUrl"], info["abs"], pdata.get("contentType"))
+                if not ok_put:
+                    last_error = f"R2 PUT HTTP {put_status}"
+                    continue
+            ccode, cdata = drive_hub_json("POST", "/worker/drive/commit", {
+                "relPath": rel,
+                "sha256": sha,
+                "size": info["size"],
+                "mtimeMs": info["mtimeMs"],
+                "actor": agent_id,
+                "expectedVersion": tracked.get("version") if tracked else None,
+            })
+            if ccode == 409 and isinstance(cdata, dict) and cdata.get("conflict"):
+                try:
+                    os.replace(info["abs"], drive_conflict_path(info["abs"]))
+                except Exception:
+                    pass
+                sf = cdata.get("serverFile") or {}
+                if cdata.get("downloadUrl") and sf.get("sha256"):
+                    drive_http_download_verified(cdata["downloadUrl"], info["abs"], sf["sha256"], sf.get("mtime_ms"))
+                    st = os.stat(info["abs"])
+                    state["files"][rel] = {
+                        "sha256": sf["sha256"],
+                        "size": st.st_size,
+                        "mtimeMs": int(st.st_mtime * 1000),
+                        "version": sf.get("version"),
+                    }
+                DRIVE_WAKE.set()
+            elif ccode == 200 and isinstance(cdata, dict) and cdata.get("ok"):
+                pending_uploads = max(0, pending_uploads - 1)
+                state["files"][rel] = {
+                    "sha256": sha,
+                    "size": info["size"],
+                    "mtimeMs": info["mtimeMs"],
+                    "version": (cdata.get("file") or {}).get("version"),
+                }
+                if isinstance(cdata.get("seq"), int) and cdata["seq"] > state["lastSeq"]:
+                    state["lastSeq"] = cdata["seq"]
+
+        # 3. Soft-delete locally removed tracked files
+        for rel in list(state["files"].keys()):
+            if rel not in local_files:
+                tracked = state["files"].get(rel)
+                dcode, ddata = drive_hub_json("POST", "/worker/drive/delete", {
+                    "relPath": rel,
+                    "actor": agent_id,
+                    "expectedVersion": tracked.get("version") if tracked else None,
+                })
+                if dcode == 200 and isinstance(ddata, dict) and ddata.get("ok"):
+                    state["files"].pop(rel, None)
+                    if isinstance(ddata.get("seq"), int) and ddata["seq"] > state["lastSeq"]:
+                        state["lastSeq"] = ddata["seq"]
+
+        drive_save_state(state)
+        now_t = time.time()
+        if now_t - DRIVE_LAST_REPORT[0] > 15.0 or last_error:
+            DRIVE_LAST_REPORT[0] = now_t
+            try:
+                drive_hub_json("POST", "/worker/drive/peer-status", {
+                    "agentId": agent_id,
+                    "syncDir": root_dir,
+                    "lastSeq": state["lastSeq"],
+                    "fileCount": len(state["files"]),
+                    "pendingUploads": pending_uploads,
+                    "lastError": last_error,
+                })
+            except Exception:
+                pass
+    except Exception as exc:
+        print(f"[worker:{agent_id}] Studio Drive sync error: {exc}", file=sys.stderr, flush=True)
+    finally:
+        DRIVE_LOCK.release()
+
+
+def start_studio_drive_loop():
+    while True:
+        DRIVE_WAKE.wait(timeout=8.0)
+        DRIVE_WAKE.clear()
+        if DRIVE_CFG.get("enabled"):
+            drive_sync_once()
+
+
 def main():
     agent_id = CONFIG.get("agentId", "agent")
     ws_url = to_ws_url(CONFIG.get("hubUrl", ""))
     retry = 1.5
     threading.Thread(target=start_helper_message_pump, daemon=True).start()
+    threading.Thread(target=start_studio_drive_loop, daemon=True).start()
 
     while True:
         ws = None
@@ -3281,6 +3689,8 @@ def main():
                             STAGE_POOL_COND.notify_all()
                     except Exception:
                         pass
+                    if isinstance(msg.get("drive"), dict):
+                        drive_apply_config(msg["drive"])
                     print(f"[worker:{agent_id}] Registered as {name} (maxConcurrentStages={STAGE_MAX_SLOTS[0]}).", flush=True)
                 elif mtype == "config.update":
                     cap = msg.get("maxConcurrentStages") or 1
@@ -3291,6 +3701,10 @@ def main():
                         print(f"[worker:{agent_id}] Updated maxConcurrentStages={STAGE_MAX_SLOTS[0]}.", flush=True)
                     except Exception:
                         pass
+                elif mtype == "drive.config":
+                    drive_apply_config(msg)
+                elif mtype == "drive.changed":
+                    DRIVE_WAKE.set()
                 elif mtype == "error":
                     print(f"[worker:{agent_id}] Hub rejected registration: {msg.get('error')}", file=sys.stderr, flush=True)
                 elif mtype == "task.dispatch":
@@ -3592,136 +4006,6 @@ echo "Log: \$INSTALL_DIR/worker.log"
 
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.send(script);
-});
-
-// ---------- Studio Drive Worker Sync API (/worker/drive/*) ----------
-
-workerInstallRouter.get('/drive/config', (req, res) => {
-  if (!isValidWorkerBearer(req.headers.authorization)) {
-    res.status(401).json({ error: 'Invalid worker token' });
-    return;
-  }
-  const st = getStudioDriveStatus();
-  res.json({
-    enabled: st.enabled,
-    configured: st.configured,
-    rootDir: st.root_dir,
-    maxAutoSyncMb: st.max_auto_sync_mb,
-    latestSeq: st.latest_seq,
-  });
-});
-
-workerInstallRouter.get('/drive/changes', (req, res) => {
-  if (!isValidWorkerBearer(req.headers.authorization)) {
-    res.status(401).json({ error: 'Invalid worker token' });
-    return;
-  }
-  const since = Math.max(0, Number(req.query.since || 0) || 0);
-  res.json(listWorkerDriveChanges(since));
-});
-
-workerInstallRouter.post('/drive/presign-upload', async (req, res) => {
-  if (!isValidWorkerBearer(req.headers.authorization)) {
-    res.status(401).json({ error: 'Invalid worker token' });
-    return;
-  }
-  try {
-    const out = await presignWorkerUpload({
-      relPath: String(req.body?.relPath || ''),
-      sha256: String(req.body?.sha256 || ''),
-      size: Number(req.body?.size || 0),
-      contentType: typeof req.body?.contentType === 'string' ? req.body.contentType : undefined,
-    });
-    if (!out.ok) {
-      res.status(400).json(out);
-      return;
-    }
-    res.json(out);
-  } catch (err) {
-    res.status(500).json({ ok: false, error: (err as Error).message });
-  }
-});
-
-workerInstallRouter.post('/drive/commit', (req, res) => {
-  if (!isValidWorkerBearer(req.headers.authorization)) {
-    res.status(401).json({ error: 'Invalid worker token' });
-    return;
-  }
-  const actor = String(req.body?.actor || 'worker').trim() || 'worker';
-  const out = commitWorkerFile({
-    relPath: String(req.body?.relPath || ''),
-    sha256: String(req.body?.sha256 || ''),
-    size: Number(req.body?.size || 0),
-    mtimeMs: Number(req.body?.mtimeMs || Date.now()),
-    actor,
-    expectedVersion:
-      req.body?.expectedVersion !== undefined && req.body?.expectedVersion !== null
-        ? Number(req.body.expectedVersion)
-        : null,
-  });
-  if (!out.ok) {
-    res.status(out.conflict ? 409 : 400).json(out);
-    return;
-  }
-  if (!out.unchanged) {
-    workerHub.broadcastDriveChanged(out.seq, out.file.rel_path, actor);
-  }
-  res.json(out);
-});
-
-workerInstallRouter.post('/drive/delete', (req, res) => {
-  if (!isValidWorkerBearer(req.headers.authorization)) {
-    res.status(401).json({ error: 'Invalid worker token' });
-    return;
-  }
-  const actor = String(req.body?.actor || 'worker').trim() || 'worker';
-  const out = deleteWorkerFile({
-    relPath: String(req.body?.relPath || ''),
-    actor,
-    expectedVersion:
-      req.body?.expectedVersion !== undefined && req.body?.expectedVersion !== null
-        ? Number(req.body.expectedVersion)
-        : null,
-  });
-  if (!out.ok) {
-    res.status('conflict' in out && out.conflict ? 409 : 400).json(out);
-    return;
-  }
-  workerHub.broadcastDriveChanged(out.seq, out.file.rel_path, actor);
-  res.json(out);
-});
-
-workerInstallRouter.post('/drive/pull-url', (req, res) => {
-  if (!isValidWorkerBearer(req.headers.authorization)) {
-    res.status(401).json({ error: 'Invalid worker token' });
-    return;
-  }
-  const out = createPresignedShareLink({
-    relPath: String(req.body?.relPath || ''),
-    expiresHours: 1,
-    download: true,
-  });
-  if (!out.ok) {
-    res.status(404).json(out);
-    return;
-  }
-  res.json(out);
-});
-
-workerInstallRouter.post('/drive/peer-status', (req, res) => {
-  if (!isValidWorkerBearer(req.headers.authorization)) {
-    res.status(401).json({ error: 'Invalid worker token' });
-    return;
-  }
-  const peer = recordWorkerPeerStatus({
-    agentId: String(req.body?.agentId || 'worker'),
-    syncDir: String(req.body?.syncDir || ''),
-    lastSeq: Number(req.body?.lastSeq || 0),
-    fileCount: Number(req.body?.fileCount || 0),
-    pendingUploads: Number(req.body?.pendingUploads || 0),
-    lastError: typeof req.body?.lastError === 'string' ? req.body.lastError : null,
-  });
-  res.json({ ok: true, peer });
 });
 
 workerInstallRouter.post(

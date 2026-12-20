@@ -360,6 +360,8 @@ export function commitWorkerFile(params: {
 export function listWorkerDriveChanges(sinceSeq: number): {
   enabled: boolean;
   latestSeq: number;
+  nextSeq: number;
+  hasMore: boolean;
   maxAutoSyncMb: number;
   rootDir: string;
   changes: Array<{
@@ -380,13 +382,19 @@ export function listWorkerDriveChanges(sinceSeq: number): {
     return {
       enabled: false,
       latestSeq: 0,
+      nextSeq: 0,
+      hasMore: false,
       maxAutoSyncMb: cfg?.max_auto_sync_mb || DEFAULT_MAX_AUTO_SYNC_MB,
       rootDir: cfg?.root_dir || DEFAULT_ROOT_DIR,
       changes: [],
     };
   }
   const creds = toR2Creds(cfg);
-  const { latest_seq, files } = listStudioDriveChangesSince(sinceSeq, 500);
+  const limit = 500;
+  const { latest_seq, files } = listStudioDriveChangesSince(sinceSeq, limit);
+  const lastReturnedSeq = files.length > 0 ? files[files.length - 1].seq : sinceSeq;
+  const hasMore = files.length >= limit && lastReturnedSeq < latest_seq;
+  const nextSeq = hasMore ? lastReturnedSeq : Math.max(sinceSeq, latest_seq);
   const changes = files.map(({ seq, file }) => ({
     seq,
     relPath: file.rel_path,
@@ -410,6 +418,8 @@ export function listWorkerDriveChanges(sinceSeq: number): {
   return {
     enabled: true,
     latestSeq: latest_seq,
+    nextSeq,
+    hasMore,
     maxAutoSyncMb: cfg.max_auto_sync_mb,
     rootDir: cfg.root_dir,
     changes,
