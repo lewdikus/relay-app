@@ -66,11 +66,21 @@ export interface TaskProbeResult {
   childCommands?: string[];
 }
 
+export interface WorkerPlanUsage {
+  weeklyPct: number | null;
+  fiveHourPct: number | null;
+  resetsAt: string | null;
+  status: string | null;
+  updatedAt: string | null;
+}
+
 export interface WorkerTelemetry {
   availableRamMb: number | null;
   activeStages: number;
   maxConcurrentStages: number;
   heldLocks: string[];
+  workerRuntime?: 'node' | 'python' | null;
+  planUsage?: WorkerPlanUsage | null;
   updatedAt: number;
 }
 
@@ -158,6 +168,17 @@ class WorkerHub {
     const t = this.agentTelemetry.get(agentId.toLowerCase()) || null;
     if (!t || Date.now() - t.updatedAt > 60_000) return null;
     return t;
+  }
+
+  getAllAgentTelemetry(): Record<string, WorkerTelemetry & { connected: boolean }> {
+    const out: Record<string, WorkerTelemetry & { connected: boolean }> = {};
+    for (const [id, t] of this.agentTelemetry.entries()) {
+      out[id] = {
+        ...t,
+        connected: this.isConnected(id),
+      };
+    }
+    return out;
   }
 
   pushAgentConfig(agentId: string, maxConcurrentStages: number): void {
@@ -452,6 +473,26 @@ class WorkerHub {
         }
 
         const updated = updateAgent(agentId, patch);
+        const prevTel = this.agentTelemetry.get(agentId.toLowerCase());
+        const rawPlan = msg.planUsage && typeof msg.planUsage === 'object' ? (msg.planUsage as Record<string, unknown>) : null;
+        const parsedPlan: WorkerPlanUsage | null = rawPlan
+          ? {
+              weeklyPct: typeof rawPlan.weeklyPct === 'number' ? rawPlan.weeklyPct : null,
+              fiveHourPct: typeof rawPlan.fiveHourPct === 'number' ? rawPlan.fiveHourPct : null,
+              resetsAt: typeof rawPlan.resetsAt === 'string' ? rawPlan.resetsAt : null,
+              status: typeof rawPlan.status === 'string' ? rawPlan.status : null,
+              updatedAt: typeof rawPlan.updatedAt === 'string' ? rawPlan.updatedAt : null,
+            }
+          : prevTel?.planUsage ?? null;
+        this.agentTelemetry.set(agentId.toLowerCase(), {
+          availableRamMb: prevTel?.availableRamMb ?? null,
+          activeStages: prevTel?.activeStages ?? 0,
+          maxConcurrentStages: Math.max(1, Number(updated?.max_concurrent_stages ?? 1) || 1),
+          heldLocks: prevTel?.heldLocks ?? [],
+          workerRuntime: msg.workerRuntime === 'node' || msg.workerRuntime === 'python' ? msg.workerRuntime : prevTel?.workerRuntime ?? null,
+          planUsage: parsedPlan,
+          updatedAt: Date.now(),
+        });
         const driveStatus = getStudioDriveStatus();
         ws.send(
           JSON.stringify({
@@ -484,13 +525,27 @@ class WorkerHub {
         if (
           typeof msg.availableRamMb === 'number' ||
           Array.isArray(msg.heldLocks) ||
-          typeof msg.activeStages === 'number'
+          typeof msg.activeStages === 'number' ||
+          (msg.planUsage && typeof msg.planUsage === 'object') ||
+          msg.workerRuntime === 'node' ||
+          msg.workerRuntime === 'python'
         ) {
+          const prevTel = this.agentTelemetry.get(boundAgentId.toLowerCase());
+          const rawPlan = msg.planUsage && typeof msg.planUsage === 'object' ? (msg.planUsage as Record<string, unknown>) : null;
+          const parsedPlan: WorkerPlanUsage | null = rawPlan
+            ? {
+                weeklyPct: typeof rawPlan.weeklyPct === 'number' ? rawPlan.weeklyPct : null,
+                fiveHourPct: typeof rawPlan.fiveHourPct === 'number' ? rawPlan.fiveHourPct : null,
+                resetsAt: typeof rawPlan.resetsAt === 'string' ? rawPlan.resetsAt : null,
+                status: typeof rawPlan.status === 'string' ? rawPlan.status : null,
+                updatedAt: typeof rawPlan.updatedAt === 'string' ? rawPlan.updatedAt : null,
+              }
+            : prevTel?.planUsage ?? null;
           this.agentTelemetry.set(boundAgentId.toLowerCase(), {
-            availableRamMb: typeof msg.availableRamMb === 'number' ? msg.availableRamMb : null,
-            activeStages: typeof msg.activeStages === 'number' ? msg.activeStages : 0,
+            availableRamMb: typeof msg.availableRamMb === 'number' ? msg.availableRamMb : prevTel?.availableRamMb ?? null,
+            activeStages: typeof msg.activeStages === 'number' ? msg.activeStages : prevTel?.activeStages ?? 0,
             maxConcurrentStages:
-              typeof msg.maxConcurrentStages === 'number' ? msg.maxConcurrentStages : 1,
+              typeof msg.maxConcurrentStages === 'number' ? msg.maxConcurrentStages : prevTel?.maxConcurrentStages ?? 1,
             heldLocks: Array.isArray(msg.heldLocks)
               ? msg.heldLocks
                   .map((x) =>
@@ -503,7 +558,12 @@ class WorkerHub {
                       .slice(0, 40)
                   )
                   .filter(Boolean)
-              : [],
+              : prevTel?.heldLocks ?? [],
+            workerRuntime:
+              msg.workerRuntime === 'node' || msg.workerRuntime === 'python'
+                ? msg.workerRuntime
+                : prevTel?.workerRuntime ?? null,
+            planUsage: parsedPlan,
             updatedAt: Date.now(),
           });
         }

@@ -135,6 +135,7 @@ export interface ProjectRecord {
   team_overrides: string;
   brief: ProjectBrief | null;
   auto_advance: boolean;
+  autonomy_mode?: 'checkpoints' | 'brief_and_final';
   callback_url: string | null;
   idempotency_key: string | null;
   created_at: string;
@@ -448,6 +449,7 @@ export interface AppSettings {
   hub_url: string;
   relay_description: string;
   client_folder: string;
+  dropbox_clients_backup?: string;
   appearance: AppearanceMode;
   review_policy: ReviewPolicy;
   approval_cadence: ApprovalCadence;
@@ -775,6 +777,21 @@ export interface StudioDrivePeer {
   updated_at: string;
 }
 
+export interface MacQuotaStatus {
+  agent_id: string;
+  agent_name: string;
+  machine_name: string;
+  connected: boolean;
+  worker_runtime: 'node' | 'python' | null;
+  weekly_pct: number | null;
+  five_hour_pct: number | null;
+  resets_at: string | null;
+  status: string | null;
+  updated_at: string | null;
+  active_stages: number;
+  max_concurrent_stages: number;
+}
+
 export interface StudioDriveStatus {
   configured: boolean;
   enabled: boolean;
@@ -789,4 +806,7 @@ export interface StudioDriveStatus {
   total_bytes: number;
   peers: StudioDrivePeer[];
   recent_revisions: StudioDriveRevision[];
+  active_clients_dir?: string;
+  using_studio_drive?: boolean;
+  dropbox_backup_dir?: string;
 }

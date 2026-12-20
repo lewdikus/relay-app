@@ -1245,11 +1245,13 @@ export function SettingsView({
                     const providerModels = MODELS_BY_PROVIDER[effectiveProv];
                     const normalizedModel =
                       effectiveProv === 'anthropic'
-                        ? rule.model.toLowerCase().includes('opus')
-                          ? 'opus'
-                          : rule.model.toLowerCase().includes('haiku')
-                            ? 'haiku'
-                            : 'sonnet'
+                        ? rule.model.toLowerCase().includes('fable')
+                          ? 'fable'
+                          : rule.model.toLowerCase().includes('opus')
+                            ? 'opus'
+                            : rule.model.toLowerCase().includes('haiku')
+                              ? 'haiku'
+                              : 'sonnet'
                         : providerModels.some((m) => m.model === rule.model)
                           ? rule.model
                           : providerModels[0].model;

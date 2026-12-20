@@ -420,6 +420,22 @@ export function ProjectsView({
     }
   };
 
+  const handleChangeAutonomyMode = async (mode: 'checkpoints' | 'brief_and_final') => {
+    if (!selected) return;
+    setProjectMenuOpen(false);
+    try {
+      await api.updateProject(selected.id, { autonomy_mode: mode });
+      onRefresh();
+      onNotify(
+        mode === 'brief_and_final'
+          ? 'Autonomy set to Brief + Final only'
+          : 'Autonomy set to Checkpoints'
+      );
+    } catch (err) {
+      onNotify((err as Error).message);
+    }
+  };
+
   const handleDeleteProject = async () => {
     if (!selected) return;
     const deletedId = selected.id;
@@ -923,6 +939,38 @@ export function ProjectsView({
                           type="button"
                           onClick={() => void handleChangePriority(opt.v)}
                           className={(selected.priority ?? 0) === opt.v ? 'r-btn-secondary' : 'r-btn-quiet'}
+                          style={{ fontSize: 11, padding: '3px 7px' }}
+                        >
+                          {opt.lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      padding: '8px 12px',
+                      borderTop: '1px solid var(--rule)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: 'var(--muted)' }}>Check-ins</span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      {([
+                        { v: 'checkpoints' as const, lbl: 'Checkpoints' },
+                        { v: 'brief_and_final' as const, lbl: 'Brief + Final' },
+                      ]).map((opt) => (
+                        <button
+                          key={opt.v}
+                          type="button"
+                          onClick={() => void handleChangeAutonomyMode(opt.v)}
+                          className={
+                            (selected.autonomy_mode || 'checkpoints') === opt.v
+                              ? 'r-btn-secondary'
+                              : 'r-btn-quiet'
+                          }
                           style={{ fontSize: 11, padding: '3px 7px' }}
                         >
                           {opt.lbl}

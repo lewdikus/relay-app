@@ -111,12 +111,13 @@ import {
 } from './hace.js';
 import type { HaceReviewRecord } from '../../shared/types.js';
 
-function pickStageRoute(params: {
+export function pickStageRoute(params: {
   role: string;
   riskTier: 0 | 1 | 2;
   title: string;
   agent: AgentRecord | null;
   teamOverrides?: string;
+  weeklyQuotaPct?: number | null;
 }): {
   provider: 'anthropic' | 'gemini' | 'openai';
   model: string;
@@ -127,35 +128,54 @@ function pickStageRoute(params: {
   const overrides = (params.teamOverrides || '').toLowerCase();
   const tier = params.riskTier;
 
+  // 1. Flagship Fable opt-in: ONLY for explicitly flagged flagship / Tier 2 architecture or creative direction
+  const wantsFable =
+    /\b(use\s+fable|fable\s+for\s+direction|flagship\s+fable)\b/.test(overrides);
+  const isNativeVideoOrVisualQa =
+    /(animatic|blind\s+story|video\s+qa|visual\s+qa|motion\s+graphics|character\s+animation|watch\s+the\s+video|render\s+the\s+reel)/.test(
+      title
+    );
   const isStrategyOrTaste =
-    role === 'architect' ||
-    (tier === 2 && /(architecture|scope|strategy|brand|visual direction|creative|design system)/.test(title));
+    !isNativeVideoOrVisualQa &&
+    (role === 'architect' ||
+      /(creative\s+direction|brand\s+identity|visual\s+direction|design\s+system|architecture|positioning|strategy|storyboard\s+direction)/.test(
+        title
+      ));
   const isCopyOrRoutine =
     role === 'writing_for_people' ||
-    role === 'mechanical' ||
-    tier === 0 ||
-    /(copy|wording|setup guide|docs|documentation|readme|messaging)/.test(title);
-  const isWebOrQa =
+    /(copy|wording|setup\s+guide|docs|documentation|readme|messaging|retrospective|skill\b|microcopy)/.test(
+      title
+    );
+  const isSingleShotMechanical =
+    tier === 0 && (role === 'mechanical' || /(rename|format|cleanup|tidy|check\s+links|smoke\s+check)/.test(title));
+  const isWebOrMultimodal =
+    isNativeVideoOrVisualQa ||
     role === 'multimodal' ||
     role === 'builder_broad_context' ||
     role === 'test_qa' ||
-    /(website|landing page|frontend|ui|qa|integration test|smoke test)/.test(title);
+    /(website|landing\s+page|frontend|ui\b|qa\b|accessibility|integration\s+test|smoke\s+test)/.test(title);
 
-  // Studio default split:
-  // - Claude Opus: taste, strategy, Stage 1 architecture & planning
-  // - Claude Sonnet: copy, routine tasks, docs
-  // - Gemini: web/UI builds, broad-context dev, QA & summaries
-  // - Codex (OpenAI): hard backend/systems builds & unit tests
+  // Studio 6-lane delineation:
+  // - Claude Fable (fable): Opt-in flagship Tier 2 creative direction / hardest multi-system architecture ONLY
+  // - Claude Opus (opus): Tier 2 strategy, brand/creative direction, architecture & taste
+  // - Claude Sonnet (sonnet): Tier 1 client copy, docs, specs, retrospectives, routine writing
+  // - Claude Haiku (haiku): Short single-shot Tier 0 mechanical tasks (never long loops)
+  // - Gemini via agy (gemini-4-neon-* / gemini-4-carbon-*): Native video+audio watching, visual QA, web/UI builds, broad-context dev
+  // - Codex / OpenAI (default): Hard backend/systems builds, render pipelines, deploys, security, unit tests
   let preferred: { provider: 'anthropic' | 'gemini' | 'openai'; model: string; effort: StageRecord['effort'] };
-  if (isStrategyOrTaste) {
+  if (isStrategyOrTaste && wantsFable && tier === 2) {
+    preferred = { provider: 'anthropic', model: 'fable', effort: 'high' };
+  } else if (isStrategyOrTaste) {
     preferred = { provider: 'anthropic', model: 'opus', effort: 'high' };
+  } else if (isSingleShotMechanical) {
+    preferred = { provider: 'gemini', model: 'gemini-4-carbon-low', effort: 'low' };
   } else if (isCopyOrRoutine) {
     preferred = { provider: 'anthropic', model: 'sonnet', effort: tier === 0 ? 'low' : 'medium' };
-  } else if (isWebOrQa) {
+  } else if (isWebOrMultimodal) {
     preferred = {
       provider: 'gemini',
-      model: 'gemini-4-neon-medium',
-      effort: 'medium',
+      model: tier === 0 ? 'gemini-4-carbon-low' : 'gemini-4-neon-medium',
+      effort: tier === 0 ? 'low' : 'medium',
     };
   } else {
     preferred = {
@@ -165,12 +185,22 @@ function pickStageRoute(params: {
     };
   }
 
+  // Quota guard: if this Mac's Anthropic weekly plan is >= 90%, step down Fable -> Opus -> Sonnet
+  if (
+    preferred.provider === 'anthropic' &&
+    typeof params.weeklyQuotaPct === 'number' &&
+    params.weeklyQuotaPct >= 90
+  ) {
+    if (preferred.model === 'fable') preferred = { ...preferred, model: 'opus', effort: 'medium' };
+    else if (preferred.model === 'opus' && tier < 2) preferred = { ...preferred, model: 'sonnet', effort: 'medium' };
+  }
+
   // Respect explicit project Team Overrides
   if (overrides.includes('no codex') && preferred.provider === 'openai') {
     preferred = { provider: 'anthropic', model: tier === 2 ? 'opus' : 'sonnet', effort: preferred.effort };
   }
   if (overrides.includes('no gemini') && preferred.provider === 'gemini') {
-    preferred = { provider: 'anthropic', model: 'sonnet', effort: preferred.effort };
+    preferred = { provider: 'anthropic', model: tier === 0 ? 'haiku' : 'sonnet', effort: preferred.effort };
   }
   if (overrides.includes('all building on gemini') && !isStrategyOrTaste && !isCopyOrRoutine) {
     preferred = { provider: 'gemini', model: 'gemini-4-neon-medium', effort: preferred.effort };
@@ -190,7 +220,7 @@ function pickStageRoute(params: {
     if (fallbackProvider === 'anthropic') {
       return {
         provider: 'anthropic',
-        model: isStrategyOrTaste ? 'opus' : 'sonnet',
+        model: isStrategyOrTaste ? 'opus' : isSingleShotMechanical ? 'haiku' : 'sonnet',
         effort: preferred.effort,
       };
     }
@@ -239,6 +269,7 @@ export async function intakeProject(input: {
   risk_tier?: 0 | 1 | 2;
   team_overrides?: string;
   auto_advance?: boolean;
+  autonomy_mode?: 'checkpoints' | 'brief_and_final';
   callback_url?: string | null;
   idempotency_key?: string | null;
   skip_planning?: boolean;
@@ -1486,6 +1517,40 @@ export function drainQueuedStagesForAgent(agentId: string): boolean {
   return startedAny;
 }
 
+export function isOverflowEligibleStage(stage: StageRecord): boolean {
+  const locks = inferStageResourceLocks(stage);
+  if (locks.length > 0) return false; // Never overflow Resolve or desktop-control stages
+  const hay = `${stage.title}\n${stage.description}\n${(stage.deliverables || []).join('\n')}`;
+  if (/\b(adam-media|davinci|resolve|fairlight|blender|screen\s+studio|record\s+screen)\b/i.test(hay)) {
+    return false;
+  }
+  return /\b(render\.mjs|html\s+animation|browser\s+render|visual\s+qa|qa\b|audit|screenshot|capture|blind\s+(?:story|test)|review\s+frames|motion\s+graphics|frontend|web\s+preview)\b/i.test(
+    hay
+  );
+}
+
+export function findIdleOverflowAgent(primaryAgentId: string, stage: StageRecord): AgentRecord | null {
+  if (!isOverflowEligibleStage(stage)) return null;
+  const primary = primaryAgentId.toLowerCase();
+  // Prefer Zach's Mac mini as the studio catch-all overflow Mac when online and completely idle
+  const candidates = listAgents()
+    .filter((a) => a.id.toLowerCase() !== primary && a.id.toLowerCase() !== 'lucy')
+    .sort((a, b) => (a.id.toLowerCase() === 'zach' ? -1 : b.id.toLowerCase() === 'zach' ? 1 : 0));
+
+  for (const cand of candidates) {
+    if (!workerHub.isConnected(cand.id) && !workerHub.isSimulated(cand.id)) continue;
+    const running = findRunningStagesOnAgent(cand.id, stage.id);
+    if (running.length > 0) continue;
+    if (findStageDispatchBlocker(cand, stage, running)) continue;
+    const tel = workerHub.getAgentTelemetry(cand.id);
+    if (tel?.planUsage?.weeklyPct !== null && tel?.planUsage?.weeklyPct !== undefined && tel.planUsage.weeklyPct >= 90) {
+      continue;
+    }
+    return cand;
+  }
+  return null;
+}
+
 export async function runStage(
   projectId: string,
   stageId: string,
@@ -1528,31 +1593,44 @@ export async function runStage(
   }
 
   // Enforce per-Mac concurrency limit, exclusive app locks (Resolve, desktop control), and RAM floor
+  let dispatchAgent = agent;
+  let overflowNotice: string | null = null;
   const runningOnAgent = findRunningStagesOnAgent(agent.id, stage.id);
   const blocker = findStageDispatchBlocker(agent, stage, runningOnAgent);
   if (blocker) {
-    if (extraFeedback?.trim()) {
-      queuedStageFeedback.set(stage.id, extraFeedback.trim());
-    }
-    updateProject(project.id, { state: 'in_progress' });
-    updateStage(stage.id, {
-      state: 'queued',
-      steps: [{ time: shortClock(), text: blocker.reason }],
-      live_log: `[hub] ${blocker.reason}...\n`,
-    });
-    logActivity(
-      'orchestrator',
-      'stage.queued',
-      `Queued "${stage.title}" on ${agent.name}: ${blocker.reason}.`,
-      project.id,
-      {
+    const overflow = findIdleOverflowAgent(agent.id, stage);
+    if (overflow) {
+      dispatchAgent = overflow;
+      overflowNotice = `Overflowed to ${overflow.name} (${overflow.machine_name || overflow.id}) while ${agent.name} was busy (${blocker.reason})`;
+      logActivity('orchestrator', 'stage.overflow', overflowNotice, project.id, {
         stageId: stage.id,
-        agentId: agent.id,
-        ...(blocker.waitingForStageId ? { waitingForStageId: blocker.waitingForStageId } : {}),
+        fromAgent: agent.id,
+        toAgent: overflow.id,
+      });
+    } else {
+      if (extraFeedback?.trim()) {
+        queuedStageFeedback.set(stage.id, extraFeedback.trim());
       }
-    );
-    eventBus.publish({ type: 'project.updated', projectId: project.id });
-    return getStage(stage.id)!;
+      updateProject(project.id, { state: 'in_progress' });
+      updateStage(stage.id, {
+        state: 'queued',
+        steps: [{ time: shortClock(), text: blocker.reason }],
+        live_log: `[hub] ${blocker.reason}...\n`,
+      });
+      logActivity(
+        'orchestrator',
+        'stage.queued',
+        `Queued "${stage.title}" on ${agent.name}: ${blocker.reason}.`,
+        project.id,
+        {
+          stageId: stage.id,
+          agentId: agent.id,
+          ...(blocker.waitingForStageId ? { waitingForStageId: blocker.waitingForStageId } : {}),
+        }
+      );
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      return getStage(stage.id)!;
+    }
   }
 
   const effectiveFeedback = extraFeedback?.trim() || queuedStageFeedback.get(stage.id) || undefined;
@@ -1563,30 +1641,35 @@ export async function runStage(
   );
 
   const nextAttempt = stage.attempt_count + 1;
+  const dispatchTelemetry = workerHub.getAgentTelemetry(dispatchAgent.id);
   const computedRoute = pickStageRoute({
     role: stage.role,
     riskTier: stage.risk_tier,
     title: stage.title,
-    agent,
+    agent: dispatchAgent,
     teamOverrides: project.team_overrides,
+    weeklyQuotaPct: dispatchTelemetry?.planUsage?.weeklyPct ?? null,
   });
   const effectiveProvider: 'anthropic' | 'gemini' | 'openai' =
     stage.provider_hint ||
     computedRoute.provider ||
-    (agent.runner_mode === 'cli'
-      ? agent.cli_command.startsWith('gemini') || agent.cli_command.startsWith('agy')
+    (dispatchAgent.runner_mode === 'cli'
+      ? dispatchAgent.cli_command.startsWith('gemini') || dispatchAgent.cli_command.startsWith('agy')
         ? 'gemini'
-        : agent.cli_command.startsWith('codex')
+        : dispatchAgent.cli_command.startsWith('codex')
           ? 'openai'
           : 'anthropic'
-      : agent.provider === 'gemini' || agent.provider === 'openai'
-        ? agent.provider
+      : dispatchAgent.provider === 'gemini' || dispatchAgent.provider === 'openai'
+        ? dispatchAgent.provider
         : 'anthropic');
-  const effectiveModel = stage.model_hint || computedRoute.model || agent.model;
+  const effectiveModel = stage.model_hint || computedRoute.model || dispatchAgent.model;
   const authorProvider = effectiveProvider;
 
   const taskId = makeId('tsk');
-  const startStep = { time: shortClock(), text: `Started ${stage.title.toLowerCase()}` };
+  const startStep = {
+    time: shortClock(),
+    text: overflowNotice || `Started ${stage.title.toLowerCase()}`,
+  };
   // Automatically clear any stale waiting asks (e.g. previous stage_failed, stage_approval, agent_ask, secret_ask, account_ask) for this stage
   for (const wid of withdrawWaitingItemsForStage(stage.id, [
     'stage_failed',
@@ -1608,14 +1691,14 @@ export async function runStage(
     started_at: nowIso(),
     completed_at: null,
     steps: [startStep],
-    live_log: `[hub] Dispatching "${stage.title}" (Tier ${stage.risk_tier}, ${effectiveProvider}/${effectiveModel}, effort=${stage.effort}, attempt ${nextAttempt}/${stage.max_attempts}) to ${agent.name} (${agent.machine_name || agent.id})...\n`,
+    live_log: `[hub] Dispatching "${stage.title}" (Tier ${stage.risk_tier}, ${effectiveProvider}/${effectiveModel}, effort=${stage.effort}, attempt ${nextAttempt}/${stage.max_attempts}) to ${dispatchAgent.name} (${dispatchAgent.machine_name || dispatchAgent.id})${overflowNotice ? ' [overflow]' : ''}...\n`,
   });
   const freshStage = getStage(stage.id)!;
 
   eventBus.publish({ type: 'project.updated', projectId: project.id });
   void dispatchWebhookEvent(
     'stage.started',
-    { project, stage: freshStage, agent: agent.id },
+    { project, stage: freshStage, agent: dispatchAgent.id },
     project.callback_url
   );
 
@@ -1632,7 +1715,7 @@ export async function runStage(
       // Normal decision/approval asks wait until stage completion so review + Hace preview links
       // are already attached when the card first appears in Luke's inbox.
       if (ask.kind === 'secret' || ask.kind === 'account') {
-        createAgentAskItem(project.id, stage.id, agent, ask);
+        createAgentAskItem(project.id, stage.id, dispatchAgent, ask);
       } else {
         const list = deferredStageAsks.get(stage.id) || [];
         list.push(ask);
@@ -1650,7 +1733,7 @@ export async function runStage(
     },
     onError: (errMsg: string, exitCode?: number | null) => {
       deferredStageAsks.delete(stage.id);
-  clearStageProgressBuffer(stage.id);
+      clearStageProgressBuffer(stage.id);
       failStageExecution(project.id, stage.id, errMsg, exitCode);
     },
   };
@@ -1663,7 +1746,7 @@ export async function runStage(
     {
       taskId,
       kind: 'stage',
-      agentId: agent.id,
+      agentId: dispatchAgent.id,
       projectId: project.id,
       stageId: stage.id,
       prompt,
@@ -1686,9 +1769,9 @@ export async function runStage(
         writeScope: freshStage.write_scope,
         attempt: freshStage.attempt_count,
         maxAttempts: freshStage.max_attempts,
-        memoryDir: agent.memory_dir,
-        handoffsDir: agent.handoffs_dir,
-        accountName: agent.account_name,
+        memoryDir: dispatchAgent.memory_dir,
+        handoffsDir: dispatchAgent.handoffs_dir,
+        accountName: dispatchAgent.account_name,
       },
     },
     callbacks
@@ -2337,14 +2420,20 @@ async function finishStageExecutionAsync(
     /(architecture|scope|decision|concept|direction|design|brief|rollout|launch|deploy|publish|release|pilot|security review|client review)/i.test(
       reviewedStage.title
     );
+  const autonomyMode = (latestProject?.autonomy_mode || project.autonomy_mode || 'checkpoints') as
+    | 'checkpoints'
+    | 'brief_and_final';
+  const isFinalStage = reviewedStage.position >= maxPosition;
   const cadence = settings.approval_cadence || 'checkpoints';
   const needsHumanSignOff =
-    reviewNeedsChanges ||
-    hasVisualDeliverables ||
-    cadence === 'every_stage' ||
-    (cadence === 'tier2_and_up' &&
-      (reviewedStage.requires_approval || reviewedStage.risk_tier === 2)) ||
-    (cadence === 'checkpoints' && reviewedStage.requires_approval && isHumanCheckpoint);
+    autonomyMode === 'brief_and_final'
+      ? reviewNeedsChanges || (isFinalStage && (hasVisualDeliverables || reviewedStage.requires_approval))
+      : reviewNeedsChanges ||
+        hasVisualDeliverables ||
+        cadence === 'every_stage' ||
+        (cadence === 'tier2_and_up' &&
+          (reviewedStage.requires_approval || reviewedStage.risk_tier === 2)) ||
+        (cadence === 'checkpoints' && reviewedStage.requires_approval && isHumanCheckpoint);
 
   if (needsHumanSignOff) {
     // Auto-open a Hace review ONLY when the stage has visual/previewable deliverables (raster images or HTML) or an existing Hace review chain

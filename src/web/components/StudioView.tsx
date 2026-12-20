@@ -18,6 +18,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type {
+  MacQuotaStatus,
   MetaProposal,
   ProjectSchedule,
   ProjectTemplate,
@@ -85,7 +86,9 @@ export function StudioView({
   // Usage
   const [usageWindow, setUsageWindow] = useState<'7d' | '30d' | 'all'>('30d');
   const [analytics, setAnalytics] = useState<UsageAnalyticsReport | null>(null);
+  const [macQuotas, setMacQuotas] = useState<MacQuotaStatus[]>([]);
   const [usageLoading, setUsageLoading] = useState(false);
+  const [driveSwitching, setDriveSwitching] = useState(false);
 
   // Studio Drive (R2)
   const [driveStatus, setDriveStatus] = useState<StudioDriveStatus | null>(null);
@@ -142,6 +145,7 @@ export function StudioView({
       try {
         const res = await api.getUsageAnalytics(win);
         setAnalytics(res.analytics);
+        setMacQuotas(res.mac_quotas || []);
       } catch (err) {
         onNotify((err as Error).message);
       } finally {
@@ -1253,6 +1257,62 @@ export function StudioView({
                     ))}
                   </div>
 
+                  {/* Live Mac Weekly Quotas & Worker Runtimes */}
+                  {macQuotas.length > 0 && (
+                    <div style={{ border: '1px solid var(--rule)', borderRadius: 14, padding: 16 }}>
+                      <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 10 }}>
+                        LIVE MAC QUOTAS & WORKERS
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                        {macQuotas.map((m) => {
+                          const pct = m.weekly_pct;
+                          const barColor =
+                            pct === null
+                              ? 'var(--rule)'
+                              : pct >= 90
+                                ? '#ef4444'
+                                : pct >= 80
+                                  ? '#f59e0b'
+                                  : '#22c55e';
+                          return (
+                            <div
+                              key={m.agent_id}
+                              style={{
+                                border: '1px solid var(--rule)',
+                                borderRadius: 10,
+                                padding: '10px 12px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 6,
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+                                <span style={{ fontWeight: 500 }}>{m.agent_name}</span>
+                                <span className="r-mono" style={{ fontSize: 10.5, color: 'var(--muted)' }}>
+                                  {m.worker_runtime ? m.worker_runtime.toUpperCase() : m.connected ? 'ONLINE' : 'OFFLINE'} · {m.active_stages}/{m.max_concurrent_stages}
+                                </span>
+                              </div>
+                              <div style={{ height: 6, borderRadius: 99, background: 'var(--surface-2, rgba(128,128,128,0.16))', overflow: 'hidden' }}>
+                                <div
+                                  style={{
+                                    width: `${pct !== null ? Math.min(100, Math.max(2, pct)) : 0}%`,
+                                    height: '100%',
+                                    background: barColor,
+                                    transition: 'width 0.3s ease',
+                                  }}
+                                />
+                              </div>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--muted)' }}>
+                                <span>{pct !== null ? `Weekly ${pct}%` : 'No rate-limit data yet'}</span>
+                                {m.five_hour_pct !== null && <span>5h {m.five_hour_pct}%</span>}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* By Agent & By Model */}
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16 }}>
                     {[
@@ -1366,7 +1426,23 @@ export function StudioView({
                   <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600 }}>Studio Drive (Cloudflare R2)</h2>
                   <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
                     {driveStatus?.configured
-                      ? `${driveStatus.enabled ? 'Syncing' : 'Paused'} · Bucket: ${driveStatus.bucket} · ${driveStatus.file_count} files (${(driveStatus.total_bytes / (1024 * 1024)).toFixed(1)} MB) · seq #${driveStatus.latest_seq}`
+                      ? (() => {
+                          const allCaughtUp =
+                            driveStatus.enabled &&
+                            driveStatus.peers.length > 0 &&
+                            driveStatus.peers.every(
+                              (p) =>
+                                p.last_seq >= driveStatus.latest_seq &&
+                                p.pending_uploads === 0 &&
+                                !p.last_error
+                            );
+                          const statusWord = !driveStatus.enabled
+                            ? 'Paused'
+                            : allCaughtUp
+                              ? 'Up to date'
+                              : 'Syncing';
+                          return `${statusWord} · Bucket: ${driveStatus.bucket} · ${driveStatus.file_count} files (${(driveStatus.total_bytes / (1024 * 1024)).toFixed(1)} MB) · seq #${driveStatus.latest_seq}`;
+                        })()
                       : 'Connect an R2 bucket on the Hub to sync ~/Studio/Clients across all Macs with $0 download egress.'}
                   </div>
                 </div>
@@ -1423,6 +1499,82 @@ export function StudioView({
                   </button>
                 </div>
               </div>
+
+              {/* Active Clients Folder Switch (Dropbox <-> Studio Drive) */}
+              {driveStatus?.configured && (
+                <div
+                  style={{
+                    border: '1px solid var(--rule)',
+                    borderRadius: 14,
+                    padding: '14px 16px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                      ACTIVE CLIENTS FOLDER FOR RELAY & AGENTS
+                    </div>
+                    <div style={{ fontSize: 13.5, fontWeight: 500, marginTop: 3 }}>
+                      {driveStatus.using_studio_drive ? 'Studio Drive (R2)' : 'Dropbox'} ·{' '}
+                      <span className="r-mono" style={{ fontSize: 12, fontWeight: 400, color: 'var(--muted)' }}>
+                        {driveStatus.active_clients_dir || driveStatus.root_dir}
+                      </span>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    {driveStatus.using_studio_drive ? (
+                      <button
+                        type="button"
+                        className="r-btn-secondary"
+                        disabled={driveSwitching}
+                        onClick={async () => {
+                          setDriveSwitching(true);
+                          try {
+                            const res = await api.switchDriveRoot('dropbox');
+                            setDriveStatus(res.drive);
+                            onNotify(`Switched Relay Clients folder back to Dropbox (${res.active_clients_dir})`);
+                            onRefresh();
+                          } catch (err) {
+                            onNotify((err as Error).message);
+                          } finally {
+                            setDriveSwitching(false);
+                          }
+                        }}
+                      >
+                        <span className="lbl">{driveSwitching ? 'Switching…' : 'Switch back to Dropbox'}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="r-btn-primary"
+                        disabled={driveSwitching || !driveStatus.enabled}
+                        onClick={async () => {
+                          setDriveSwitching(true);
+                          try {
+                            const res = await api.switchDriveRoot('studio_drive');
+                            setDriveStatus(res.drive);
+                            const up = res.sync_result?.uploaded ?? 0;
+                            onNotify(
+                              `Switched Relay to Studio Drive (${res.active_clients_dir})${up > 0 ? ` after syncing ${up} new Dropbox files` : ''}`
+                            );
+                            onRefresh();
+                          } catch (err) {
+                            onNotify((err as Error).message);
+                          } finally {
+                            setDriveSwitching(false);
+                          }
+                        }}
+                      >
+                        <span className="lbl">{driveSwitching ? 'Syncing & switching…' : 'Switch to Studio Drive'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* R2 Bucket Configuration */}
               <div style={{ border: '1px solid var(--rule)', borderRadius: 14, padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>

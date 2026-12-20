@@ -435,10 +435,83 @@ function saveRunTelemetry(safeId, record) {
 function normalizeClaudeModel(model) {
   const m = (model || '').toLowerCase();
   if (!m || m === 'default') return null;
+  if (m.includes('fable')) return 'fable';
   if (m.includes('opus')) return 'opus';
   if (m.includes('haiku')) return 'haiku';
   if (m.includes('sonnet')) return 'sonnet';
   return model;
+}
+
+const PLAN_USAGE_PATH = path.join(os.homedir(), '.relay-worker', 'plan-usage.json');
+
+function loadPlanUsage() {
+  try {
+    if (!fs.existsSync(PLAN_USAGE_PATH)) return null;
+    const raw = JSON.parse(fs.readFileSync(PLAN_USAGE_PATH, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function recordPlanRateLimitEvent(ev) {
+  try {
+    const info = ev && (ev.rate_limit_info || ev.rateLimitInfo || ev);
+    if (!info || typeof info !== 'object') return;
+    const prev = loadPlanUsage() || {};
+    const toPct = (v) => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+      return v <= 1 ? Math.round(v * 1000) / 10 : Math.round(v * 10) / 10;
+    };
+    let weeklyPct = typeof prev.weeklyPct === 'number' ? prev.weeklyPct : null;
+    let fiveHourPct = typeof prev.fiveHourPct === 'number' ? prev.fiveHourPct : null;
+    let resetsAt = prev.resetsAt || null;
+    const status = typeof info.status === 'string' ? info.status : (prev.status || null);
+    const rtype = String(info.rateLimitType || info.rate_limit_type || info.window || '').toLowerCase();
+    const util = toPct(info.utilization ?? info.percent ?? info.pct);
+    if (util !== null) {
+      if (rtype.includes('seven') || rtype.includes('week') || rtype.includes('7d')) {
+        weeklyPct = util;
+      } else if (rtype.includes('five') || rtype.includes('5h') || rtype.includes('session')) {
+        fiveHourPct = util;
+      } else if (weeklyPct === null) {
+        weeklyPct = util;
+      }
+    }
+    if (info.seven_day && typeof info.seven_day.utilization === 'number') {
+      weeklyPct = toPct(info.seven_day.utilization);
+      if (info.seven_day.resets_at) resetsAt = String(info.seven_day.resets_at);
+    }
+    if (info.five_hour && typeof info.five_hour.utilization === 'number') {
+      fiveHourPct = toPct(info.five_hour.utilization);
+    }
+    if (info.resetsAt || info.resets_at) {
+      const r = info.resetsAt || info.resets_at;
+      resetsAt = typeof r === 'number' ? new Date(r > 1e12 ? r : r * 1000).toISOString() : String(r);
+    }
+    const next = { weeklyPct, fiveHourPct, resetsAt, status, updatedAt: new Date().toISOString() };
+    fs.mkdirSync(path.dirname(PLAN_USAGE_PATH), { recursive: true });
+    fs.writeFileSync(PLAN_USAGE_PATH, JSON.stringify(next, null, 2));
+  } catch {}
+}
+
+function sumClaudeModelUsage(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  if (ev.modelUsage && typeof ev.modelUsage === 'object') {
+    const vals = Object.values(ev.modelUsage).filter((x) => x && typeof x === 'object');
+    if (vals.length > 0) {
+      let input_tokens = 0, output_tokens = 0, cache_read_input_tokens = 0, cache_creation_input_tokens = 0, cost_usd = 0;
+      for (const m of vals) {
+        input_tokens += Number(m.inputTokens ?? m.input_tokens ?? 0) || 0;
+        output_tokens += Number(m.outputTokens ?? m.output_tokens ?? 0) || 0;
+        cache_read_input_tokens += Number(m.cacheReadInputTokens ?? m.cache_read_input_tokens ?? 0) || 0;
+        cache_creation_input_tokens += Number(m.cacheCreationInputTokens ?? m.cache_creation_input_tokens ?? 0) || 0;
+        cost_usd += Number(m.costUSD ?? m.cost_usd ?? 0) || 0;
+      }
+      return { input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cost_usd };
+    }
+  }
+  return ev.usage && typeof ev.usage === 'object' ? ev.usage : null;
 }
 
 function normalizeEffort(effort) {
@@ -816,6 +889,7 @@ function runTask(msg) {
   let claudeModelName = model;
   let claudeCostUsd = null;
   const codexUsageLines = [];
+  let codexTotals = { input: 0, output: 0, cached: 0 };
   let codexNdjsonBuf = '';
   let subagentCount = 0;
   const artifacts = [];
@@ -860,6 +934,9 @@ function runTask(msg) {
             const ev = JSON.parse(line);
             if (ev.type === 'turn.completed' && ev.usage) {
               codexUsageLines.push(line);
+              codexTotals.input += Number(ev.usage.input_tokens || 0) || 0;
+              codexTotals.output += Number(ev.usage.output_tokens || 0) || 0;
+              codexTotals.cached += Number(ev.usage.cached_input_tokens || 0) || 0;
             } else if (ev.type === 'item.completed' && ev.item && typeof ev.item.text === 'string' && ev.item.text.trim()) {
               stdout += ev.item.text + '\\n';
               scanTextLines(ev.item.text);
@@ -917,13 +994,19 @@ function runTask(msg) {
               subagentCount += 1;
             }
           }
+        } else if (ev.type === 'rate_limit_event') {
+          recordPlanRateLimitEvent(ev);
         } else if (ev.type === 'result') {
           claudeResultLine = line;
           if (typeof ev.result === 'string' && ev.result.trim()) {
             claudeResultText = ev.result;
           }
-          if (ev.usage && typeof ev.usage === 'object') {
-            claudeUsage = ev.usage;
+          const summed = sumClaudeModelUsage(ev);
+          if (summed) {
+            claudeUsage = summed;
+            if (typeof summed.cost_usd === 'number' && summed.cost_usd > 0) {
+              claudeCostUsd = summed.cost_usd;
+            }
           }
           if (typeof ev.total_cost_usd === 'number') {
             claudeCostUsd = ev.total_cost_usd;
@@ -1044,14 +1127,21 @@ function runTask(msg) {
         }
       } catch {}
     }
+    const hasCodexTokens = useCodexJson && (codexTotals.input > 0 || codexTotals.output > 0);
     const usageRecord = {
       provider,
       model: useClaudeStreamJson ? claudeModelName : model,
       effort,
       duration_ms: Date.now() - startedAtMs,
-      input_tokens: claudeUsage && typeof claudeUsage.input_tokens === 'number' ? claudeUsage.input_tokens : null,
-      output_tokens: claudeUsage && typeof claudeUsage.output_tokens === 'number' ? claudeUsage.output_tokens : null,
-      cache_read_tokens: claudeUsage && typeof claudeUsage.cache_read_input_tokens === 'number' ? claudeUsage.cache_read_input_tokens : null,
+      input_tokens: claudeUsage && typeof claudeUsage.input_tokens === 'number'
+        ? claudeUsage.input_tokens
+        : hasCodexTokens ? codexTotals.input : null,
+      output_tokens: claudeUsage && typeof claudeUsage.output_tokens === 'number'
+        ? claudeUsage.output_tokens
+        : hasCodexTokens ? codexTotals.output : null,
+      cache_read_tokens: claudeUsage && typeof claudeUsage.cache_read_input_tokens === 'number'
+        ? claudeUsage.cache_read_input_tokens
+        : hasCodexTokens ? codexTotals.cached : null,
       cache_write_tokens: claudeUsage && typeof claudeUsage.cache_creation_input_tokens === 'number' ? claudeUsage.cache_creation_input_tokens : null,
       cost_usd: typeof claudeCostUsd === 'number' ? Math.round(claudeCostUsd * 10000) / 10000 : null,
       subagent_count: subagentCount,
@@ -1179,17 +1269,21 @@ function connect() {
       sharedRepoDir: config.sharedRepoDir || '',
       skillsDir: config.skillsDir || '',
       runnerMode: 'cli',
+      workerRuntime: 'node',
       installedProviders: detectInstalledProviders(buildEnv()),
+      planUsage: loadPlanUsage(),
     });
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
       safeSend({
         type: 'heartbeat',
         agentId: config.agentId,
+        workerRuntime: 'node',
         activeStages: execSlot.active,
         maxConcurrentStages: execSlot.limit,
         availableRamMb: getAvailableRamMb(),
         heldLocks: listActiveLocks(),
+        planUsage: loadPlanUsage(),
       });
     }, 10_000);
   });
@@ -2296,6 +2390,8 @@ def normalize_claude_model(model):
     m = (model or "").lower()
     if not m or m == "default":
         return None
+    if "fable" in m:
+        return "fable"
     if "opus" in m:
         return "opus"
     if "haiku" in m:
@@ -2305,6 +2401,92 @@ def normalize_claude_model(model):
     if m.startswith(("gemini", "gpt", "o1", "o3", "o4", "codex")):
         return "sonnet"
     return model
+
+
+PLAN_USAGE_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "plan-usage.json")
+
+
+def load_plan_usage():
+    try:
+        if not os.path.isfile(PLAN_USAGE_PATH):
+            return None
+        with open(PLAN_USAGE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def record_plan_rate_limit_event(ev):
+    try:
+        info = ev.get("rate_limit_info") or ev.get("rateLimitInfo") or ev
+        if not isinstance(info, dict):
+            return
+        prev = load_plan_usage() or {}
+        def to_pct(v):
+            if not isinstance(v, (int, float)):
+                return None
+            return round(v * 100.0, 1) if v <= 1.0 else round(float(v), 1)
+        weekly_pct = prev.get("weeklyPct") if isinstance(prev.get("weeklyPct"), (int, float)) else None
+        five_hour_pct = prev.get("fiveHourPct") if isinstance(prev.get("fiveHourPct"), (int, float)) else None
+        resets_at = prev.get("resetsAt")
+        status = info.get("status") if isinstance(info.get("status"), str) else prev.get("status")
+        rtype = str(info.get("rateLimitType") or info.get("rate_limit_type") or info.get("window") or "").lower()
+        util = to_pct(info.get("utilization") if info.get("utilization") is not None else info.get("percent"))
+        if util is not None:
+            if "seven" in rtype or "week" in rtype or "7d" in rtype:
+                weekly_pct = util
+            elif "five" in rtype or "5h" in rtype or "session" in rtype:
+                five_hour_pct = util
+            elif weekly_pct is None:
+                weekly_pct = util
+        if isinstance(info.get("seven_day"), dict) and isinstance(info["seven_day"].get("utilization"), (int, float)):
+            weekly_pct = to_pct(info["seven_day"]["utilization"])
+            if info["seven_day"].get("resets_at"):
+                resets_at = str(info["seven_day"]["resets_at"])
+        if isinstance(info.get("five_hour"), dict) and isinstance(info["five_hour"].get("utilization"), (int, float)):
+            five_hour_pct = to_pct(info["five_hour"]["utilization"])
+        raw_reset = info.get("resetsAt") or info.get("resets_at")
+        if raw_reset:
+            resets_at = str(raw_reset)
+        out = {
+            "weeklyPct": weekly_pct,
+            "fiveHourPct": five_hour_pct,
+            "resetsAt": resets_at,
+            "status": status,
+            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        os.makedirs(os.path.dirname(PLAN_USAGE_PATH), exist_ok=True)
+        with open(PLAN_USAGE_PATH, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=2)
+    except Exception:
+        pass
+
+
+def sum_claude_model_usage(ev):
+    if not isinstance(ev, dict):
+        return None
+    mu = ev.get("modelUsage")
+    if isinstance(mu, dict) and mu:
+        inp = out = cr = cw = 0
+        cost = 0.0
+        for m in mu.values():
+            if not isinstance(m, dict):
+                continue
+            inp += int(m.get("inputTokens") or m.get("input_tokens") or 0)
+            out += int(m.get("outputTokens") or m.get("output_tokens") or 0)
+            cr += int(m.get("cacheReadInputTokens") or m.get("cache_read_input_tokens") or 0)
+            cw += int(m.get("cacheCreationInputTokens") or m.get("cache_creation_input_tokens") or 0)
+            cost += float(m.get("costUSD") or m.get("cost_usd") or 0.0)
+        return {
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_input_tokens": cr,
+            "cache_creation_input_tokens": cw,
+            "cost_usd": cost,
+        }
+    u = ev.get("usage")
+    return u if isinstance(u, dict) else None
 
 
 def normalize_effort(effort):
@@ -2670,6 +2852,7 @@ def _run_task_locked(ws, msg):
     claude_model_name = model
     claude_cost_usd = None
     codex_usage_lines = []
+    codex_totals = {"input": 0, "output": 0, "cached": 0}
     subagent_count = 0
     artifacts = []
     explicit_files = []
@@ -2722,12 +2905,17 @@ def _run_task_locked(ws, msg):
                                         pass
                             elif block.get("type") == "tool_use" and block.get("name") in ("Agent", "Task"):
                                 subagent_count += 1
+                elif etype == "rate_limit_event":
+                    record_plan_rate_limit_event(ev)
                 elif etype == "result":
                     claude_result_line = stripped
                     if isinstance(ev.get("result"), str) and ev["result"].strip():
                         claude_result_text = ev["result"]
-                    if isinstance(ev.get("usage"), dict):
-                        claude_usage = ev["usage"]
+                    summed = sum_claude_model_usage(ev)
+                    if isinstance(summed, dict):
+                        claude_usage = summed
+                        if isinstance(summed.get("cost_usd"), (int, float)) and summed["cost_usd"] > 0:
+                            claude_cost_usd = float(summed["cost_usd"])
                     if isinstance(ev.get("total_cost_usd"), (int, float)):
                         claude_cost_usd = float(ev["total_cost_usd"])
                     if isinstance(ev.get("modelUsage"), dict) and ev["modelUsage"]:
@@ -2740,6 +2928,10 @@ def _run_task_locked(ws, msg):
                 ev = json.loads(stripped)
                 if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
                     codex_usage_lines.append(stripped)
+                    cu = ev["usage"]
+                    codex_totals["input"] += int(cu.get("input_tokens") or 0)
+                    codex_totals["output"] += int(cu.get("output_tokens") or 0)
+                    codex_totals["cached"] += int(cu.get("cached_input_tokens") or 0)
                 elif ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
                     txt = ev["item"].get("text")
                     if isinstance(txt, str) and txt.strip():
@@ -2805,14 +2997,15 @@ def _run_task_locked(ws, msg):
         except Exception:
             pass
 
+    has_codex_tok = use_codex_json and (codex_totals["input"] > 0 or codex_totals["output"] > 0)
     usage_record = {
         "provider": provider,
         "model": claude_model_name if use_claude_stream_json else model,
         "effort": effort,
         "duration_ms": int((time.time() - started_at) * 1000),
-        "input_tokens": claude_usage.get("input_tokens") if isinstance(claude_usage, dict) else None,
-        "output_tokens": claude_usage.get("output_tokens") if isinstance(claude_usage, dict) else None,
-        "cache_read_tokens": claude_usage.get("cache_read_input_tokens") if isinstance(claude_usage, dict) else None,
+        "input_tokens": claude_usage.get("input_tokens") if isinstance(claude_usage, dict) else (codex_totals["input"] if has_codex_tok else None),
+        "output_tokens": claude_usage.get("output_tokens") if isinstance(claude_usage, dict) else (codex_totals["output"] if has_codex_tok else None),
+        "cache_read_tokens": claude_usage.get("cache_read_input_tokens") if isinstance(claude_usage, dict) else (codex_totals["cached"] if has_codex_tok else None),
         "cache_write_tokens": claude_usage.get("cache_creation_input_tokens") if isinstance(claude_usage, dict) else None,
         "cost_usd": round(claude_cost_usd, 4) if isinstance(claude_cost_usd, (int, float)) else None,
         "subagent_count": subagent_count,
@@ -3678,7 +3871,9 @@ def main():
                 "sharedRepoDir": CONFIG.get("sharedRepoDir", ""),
                 "skillsDir": CONFIG.get("skillsDir", ""),
                 "runnerMode": "cli",
+                "workerRuntime": "python",
                 "installedProviders": detect_installed_providers(build_env()),
+                "planUsage": load_plan_usage(),
             })
 
             def heartbeat():
@@ -3687,10 +3882,12 @@ def main():
                         ws.send_json({
                             "type": "heartbeat",
                             "agentId": agent_id,
+                            "workerRuntime": "python",
                             "activeStages": STAGE_ACTIVE_COUNT[0],
                             "maxConcurrentStages": STAGE_MAX_SLOTS[0],
                             "availableRamMb": available_ram_mb(),
                             "heldLocks": list_active_locks(),
+                            "planUsage": load_plan_usage(),
                         })
                     except Exception:
                         break
@@ -3829,7 +4026,28 @@ def _skills_sync_loop():
         time.sleep(1800)
 
 
+def _maybe_exec_node_worker():
+    if os.environ.get("RELAY_FORCE_PY") == "1":
+        return
+    try:
+        sibling_mjs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.mjs")
+        if not os.path.isfile(sibling_mjs):
+            return
+        env = build_env()
+        node_bin = shutil.which("node", path=env.get("PATH", ""))
+        if not node_bin:
+            return
+        ver = subprocess.check_output([node_bin, "-v"], text=True, timeout=3).strip().lstrip("v")
+        major = int(ver.split(".")[0]) if ver else 0
+        if major >= 20:
+            print(f"[relay-worker] Handing off to Node worker.mjs (node v{ver})", flush=True)
+            os.execv(node_bin, [node_bin, sibling_mjs])
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    _maybe_exec_node_worker()
     threading.Thread(target=_skills_sync_loop, daemon=True).start()
     main()
 `;
@@ -4464,7 +4682,6 @@ def _skills_sync_loop():
 
 
 if __name__ == "__main__":
-    threading.Thread(target=_skills_sync_loop, daemon=True).start()
     main()
 `;
 

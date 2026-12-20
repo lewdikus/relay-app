@@ -476,6 +476,7 @@ function runColumnMigrations(): void {
   ensureColumn('projects', 'reviewer_email', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('projects', 'handoff_notes', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn('projects', 'priority', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('projects', 'autonomy_mode', "TEXT NOT NULL DEFAULT 'checkpoints'");
   ensureColumn('hace_reviews', 'audience', "TEXT NOT NULL DEFAULT 'internal'");
   ensureColumn('stages', 'risk_tier', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('stages', 'role', "TEXT NOT NULL DEFAULT 'builder_well_specified'");
@@ -1181,6 +1182,7 @@ function mapProject(row: Record<string, unknown>): ProjectRecord {
     team_overrides: String(row.team_overrides || ''),
     brief: row.brief ? (JSON.parse(String(row.brief)) as ProjectBrief) : null,
     auto_advance: Boolean(row.auto_advance),
+    autonomy_mode: String(row.autonomy_mode || 'checkpoints') === 'brief_and_final' ? 'brief_and_final' : 'checkpoints',
     callback_url: row.callback_url ? String(row.callback_url) : null,
     idempotency_key: row.idempotency_key ? String(row.idempotency_key) : null,
     created_at: String(row.created_at),
@@ -1295,6 +1297,7 @@ export function createProjectRecord(input: {
   risk_tier?: 0 | 1 | 2;
   team_overrides?: string;
   auto_advance?: boolean;
+  autonomy_mode?: 'checkpoints' | 'brief_and_final';
   callback_url?: string | null;
   idempotency_key?: string | null;
 }): ProjectRecord {
@@ -1321,9 +1324,9 @@ export function createProjectRecord(input: {
       id, seq_num, external_id, title, direction, client, reviewer_email, initiative_type, folder_path,
       initiative_owner, status_snapshot, handoff_notes, source, source_ref,
       links, attachments, assignees, execution_mode, single_agent_id, state,
-      risk_tier, team_overrides, brief, auto_advance, callback_url,
+      risk_tier, team_overrides, brief, auto_advance, autonomy_mode, callback_url,
       idempotency_key, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     seq,
@@ -1349,6 +1352,7 @@ export function createProjectRecord(input: {
     (input.team_overrides || '').trim(),
     null,
     input.auto_advance === false ? 0 : 1,
+    input.autonomy_mode === 'brief_and_final' ? 'brief_and_final' : 'checkpoints',
     input.callback_url || null,
     input.idempotency_key || null,
     now,
@@ -1396,7 +1400,7 @@ export function updateProject(id: string, patch: Partial<ProjectRecord>): Projec
       title = ?, direction = ?, client = ?, reviewer_email = ?, initiative_type = ?, folder_path = ?,
       initiative_owner = ?, status_snapshot = ?, handoff_notes = ?,
       links = ?, attachments = ?, assignees = ?, state = ?, priority = ?, risk_tier = ?,
-      team_overrides = ?, brief = ?, auto_advance = ?, callback_url = ?, updated_at = ?
+      team_overrides = ?, brief = ?, auto_advance = ?, autonomy_mode = ?, callback_url = ?, updated_at = ?
     WHERE id = ?
   `).run(
     merged.title,
@@ -1417,6 +1421,7 @@ export function updateProject(id: string, patch: Partial<ProjectRecord>): Projec
     merged.team_overrides || '',
     merged.brief ? JSON.stringify(merged.brief) : null,
     merged.auto_advance ? 1 : 0,
+    merged.autonomy_mode === 'brief_and_final' ? 'brief_and_final' : 'checkpoints',
     merged.callback_url,
     merged.updated_at,
     existing.id

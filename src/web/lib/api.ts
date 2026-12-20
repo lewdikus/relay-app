@@ -22,6 +22,7 @@ import type {
   StudioDigest,
   StudioDriveFile,
   StudioDriveStatus,
+  MacQuotaStatus,
   StudioRule,
   UsageAnalyticsReport,
 } from '@shared/types';
@@ -116,6 +117,7 @@ export const api = {
     risk_tier?: 0 | 1 | 2;
     team_overrides?: string;
     auto_advance?: boolean;
+    autonomy_mode?: 'checkpoints' | 'brief_and_final';
   }) => req<{ project: ProjectWithStages }>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
 
   getProject: (id: string) =>
@@ -370,6 +372,17 @@ export const api = {
       body: JSON.stringify(prefix ? { prefix } : {}),
     }),
 
+  switchDriveRoot: (target: 'studio_drive' | 'dropbox') =>
+    req<{
+      switched_to: 'studio_drive' | 'dropbox';
+      active_clients_dir: string;
+      sync_result?: { uploaded: number; skippedExisting: number; skippedExcluded: number; errors: string[] } | null;
+      drive: StudioDriveStatus;
+    }>('/api/drive/switch-root', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }),
+
   createRule: (body: {
     scope: 'studio' | 'client';
     client?: string;
@@ -448,7 +461,7 @@ export const api = {
 
   // Usage Analytics & Studio Digest
   getUsageAnalytics: (window: '7d' | '30d' | 'all' = '30d') =>
-    req<{ analytics: UsageAnalyticsReport; helper_usage: HelperUsageSummary }>(
+    req<{ analytics: UsageAnalyticsReport; helper_usage: HelperUsageSummary; mac_quotas?: MacQuotaStatus[] }>(
       `/api/analytics/usage?window=${window}`
     ),
 

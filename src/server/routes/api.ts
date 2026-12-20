@@ -378,6 +378,8 @@ apiRouter.post('/projects', async (req, res) => {
     team_overrides: typeof req.body?.team_overrides === 'string' ? req.body.team_overrides : '',
     auto_advance:
       typeof req.body?.auto_advance === 'boolean' ? req.body.auto_advance : undefined,
+    autonomy_mode:
+      req.body?.autonomy_mode === 'brief_and_final' ? 'brief_and_final' : 'checkpoints',
     async_planning: true,
   });
   res.status(201).json({ project });
@@ -415,6 +417,10 @@ apiRouter.patch('/projects/:id', (req, res) => {
     brief: req.body?.brief !== undefined ? req.body.brief : existing.brief,
     auto_advance:
       typeof req.body?.auto_advance === 'boolean' ? req.body.auto_advance : existing.auto_advance,
+    autonomy_mode:
+      req.body?.autonomy_mode === 'brief_and_final' || req.body?.autonomy_mode === 'checkpoints'
+        ? req.body.autonomy_mode
+        : existing.autonomy_mode,
     state: req.body?.state ?? existing.state,
   });
   eventBus.publish({ type: 'project.updated', projectId: existing.id });
@@ -1211,9 +1217,28 @@ apiRouter.delete('/schedules/:id', (req, res) => {
 apiRouter.get('/analytics/usage', (req, res) => {
   const raw = String(req.query.window || '30d');
   const win = raw === '7d' || raw === 'all' ? raw : '30d';
+  const allTel = workerHub.getAllAgentTelemetry();
+  const mac_quotas = listAgents().map((a) => {
+    const tel = allTel[a.id.toLowerCase()];
+    return {
+      agent_id: a.id,
+      agent_name: a.name,
+      machine_name: a.machine_name || a.id,
+      connected: Boolean(tel?.connected ?? workerHub.isConnected(a.id)),
+      worker_runtime: tel?.workerRuntime ?? null,
+      weekly_pct: tel?.planUsage?.weeklyPct ?? null,
+      five_hour_pct: tel?.planUsage?.fiveHourPct ?? null,
+      resets_at: tel?.planUsage?.resetsAt ?? null,
+      status: tel?.planUsage?.status ?? null,
+      updated_at: tel?.planUsage?.updatedAt ?? null,
+      active_stages: tel?.activeStages ?? workerHub.getActiveStageCountForAgent(a.id),
+      max_concurrent_stages: Math.max(1, Number(a.max_concurrent_stages ?? 1) || 1),
+    };
+  });
   res.json({
     analytics: buildUsageAnalytics(win),
     helper_usage: helperHubService.getUsageSummary(),
+    mac_quotas,
   });
 });
 
@@ -1270,8 +1295,79 @@ apiRouter.post('/meta-proposals/:id/dismiss', (req, res) => {
 
 // ---------- Studio Drive (Custom R2 Synced Folder) ----------
 
+function buildEnrichedDriveStatus() {
+  const drive = getStudioDriveStatus();
+  const settings = getSettings();
+  const activeDir = resolveClientsRoot();
+  const studioRoot = drive.root_dir.startsWith('~/')
+    ? path.join(os.homedir(), drive.root_dir.slice(2))
+    : drive.root_dir;
+  const usingStudioDrive = path.resolve(activeDir) === path.resolve(studioRoot);
+  return {
+    ...drive,
+    active_clients_dir: activeDir,
+    using_studio_drive: usingStudioDrive,
+    dropbox_backup_dir: settings.dropbox_clients_backup || (!usingStudioDrive ? activeDir : ''),
+  };
+}
+
 apiRouter.get('/drive/status', (_req, res) => {
-  res.json({ drive: getStudioDriveStatus() });
+  res.json({ drive: buildEnrichedDriveStatus() });
+});
+
+apiRouter.post('/drive/switch-root', async (req, res) => {
+  const target = req.body?.target === 'dropbox' ? 'dropbox' : 'studio_drive';
+  const drive = getStudioDriveStatus();
+  const settings = getSettings();
+  const currentRoot = resolveClientsRoot();
+  const studioRoot = drive.root_dir.startsWith('~/')
+    ? path.join(os.homedir(), drive.root_dir.slice(2))
+    : drive.root_dir;
+
+  if (target === 'studio_drive') {
+    if (!drive.configured || !drive.enabled) {
+      res.status(400).json({ error: 'Connect and enable Studio Drive R2 before switching.' });
+      return;
+    }
+    const alreadyStudio = path.resolve(currentRoot) === path.resolve(studioRoot);
+    let syncResult = null;
+    if (!alreadyStudio && currentRoot) {
+      syncResult = await seedStudioDriveFromFolder({
+        sourceDir: currentRoot,
+        maxFiles: 2500,
+        actor: 'hub-cutover',
+      });
+      if (syncResult.uploaded > 0) {
+        const latest = getStudioDriveStatus();
+        workerHub.broadcastDriveChanged(latest.latest_seq, '*');
+      }
+      updateSettings({
+        dropbox_clients_backup: currentRoot,
+        client_folder: studioRoot,
+      });
+    } else {
+      updateSettings({ client_folder: studioRoot });
+    }
+    eventBus.publish({ type: 'project.updated', projectId: 'drive' });
+    res.json({
+      switched_to: 'studio_drive',
+      active_clients_dir: studioRoot,
+      sync_result: syncResult,
+      drive: buildEnrichedDriveStatus(),
+    });
+    return;
+  }
+
+  const restoreDir =
+    settings.dropbox_clients_backup ||
+    path.join(os.homedir(), 'Library', 'CloudStorage', 'Dropbox-Yueh', 'Yueh Team Folder', 'Clients');
+  updateSettings({ client_folder: restoreDir });
+  eventBus.publish({ type: 'project.updated', projectId: 'drive' });
+  res.json({
+    switched_to: 'dropbox',
+    active_clients_dir: restoreDir,
+    drive: buildEnrichedDriveStatus(),
+  });
 });
 
 apiRouter.post('/drive/test', async (req, res) => {

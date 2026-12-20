@@ -12,12 +12,15 @@ export interface ModelOption {
 }
 
 export const MODEL_OPTIONS: ModelOption[] = [
+  { key: 'anthropic::fable', label: 'Claude Fable (flagship)', provider: 'anthropic', model: 'fable' },
   { key: 'anthropic::opus', label: 'Claude Opus', provider: 'anthropic', model: 'opus' },
   { key: 'anthropic::sonnet', label: 'Claude Sonnet', provider: 'anthropic', model: 'sonnet' },
   { key: 'anthropic::haiku', label: 'Claude Haiku', provider: 'anthropic', model: 'haiku' },
   { key: 'openai::default', label: 'Codex default', provider: 'openai', model: 'default' },
   { key: 'openai::gpt-6-astra', label: 'Codex GPT-6 Astra', provider: 'openai', model: 'gpt-6-astra' },
   { key: 'openai::gpt-6.2-sol', label: 'Codex GPT-6.2 Sol', provider: 'openai', model: 'gpt-6.2-sol' },
+  { key: 'gemini::gemini-4-neon-medium', label: 'Gemini Neon (agy)', provider: 'gemini', model: 'gemini-4-neon-medium' },
+  { key: 'gemini::gemini-4-carbon-low', label: 'Gemini Carbon Fast (agy)', provider: 'gemini', model: 'gemini-4-carbon-low' },
   { key: 'gemini::gemini-2.5-pro', label: 'Gemini Pro', provider: 'gemini', model: 'gemini-2.5-pro' },
   { key: 'gemini::gemini-2.5-flash', label: 'Gemini Flash', provider: 'gemini', model: 'gemini-2.5-flash' },
 ];
@@ -26,9 +29,12 @@ export const MODELS_BY_PROVIDER: Record<'anthropic' | 'gemini' | 'openai', Array
   anthropic: [
     { model: 'opus', label: 'Opus' },
     { model: 'sonnet', label: 'Sonnet' },
-    { model: 'haiku', label: 'Haiku' },
+    { model: 'fable', label: 'Fable (flagship)' },
+    { model: 'haiku', label: 'Haiku (Tier 0)' },
   ],
   gemini: [
+    { model: 'gemini-4-neon-medium', label: 'Neon (agy)' },
+    { model: 'gemini-4-carbon-low', label: 'Carbon Fast (agy)' },
     { model: 'gemini-2.5-pro', label: 'Pro' },
     { model: 'gemini-2.5-flash', label: 'Flash' },
     { model: 'default', label: 'Default' },
@@ -43,6 +49,7 @@ export const MODELS_BY_PROVIDER: Record<'anthropic' | 'gemini' | 'openai', Array
 
 export function formatFriendlyModel(provider: string, model: string): string {
   const m = (model || '').toLowerCase();
+  if (m.includes('fable')) return 'Claude Fable';
   if (m.includes('opus')) return 'Claude Opus';
   if (m.includes('sonnet')) return 'Claude Sonnet';
   if (m.includes('haiku')) return 'Claude Haiku';
@@ -52,6 +59,8 @@ export function formatFriendlyModel(provider: string, model: string): string {
     if (m === 'gpt-6.2-sol') return 'Codex GPT-6.2 Sol';
     return `Codex ${model}`;
   }
+  if (m.includes('neon')) return 'Gemini Neon';
+  if (m.includes('carbon')) return 'Gemini Carbon';
   if (m.includes('gemini') && m.includes('pro')) return 'Gemini Pro';
   if (m.includes('gemini') && m.includes('flash')) return 'Gemini Flash';
   if (provider === 'gemini') return 'Gemini default';
