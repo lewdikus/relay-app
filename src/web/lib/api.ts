@@ -20,6 +20,8 @@ import type {
   ScheduleCadence,
   StageRecord,
   StudioDigest,
+  StudioDriveFile,
+  StudioDriveStatus,
   StudioRule,
   UsageAnalyticsReport,
 } from '@shared/types';
@@ -295,6 +297,78 @@ export const api = {
 
   // Studio Rules & Client Facts
   listRules: () => req<{ rules: StudioRule[] }>('/api/rules'),
+
+  // Studio Drive (Custom R2 Synced Folder)
+  getDriveStatus: () => req<{ drive: StudioDriveStatus }>('/api/drive/status'),
+
+  testDriveConnection: (body?: {
+    account_id?: string;
+    bucket?: string;
+    access_key_id?: string;
+    secret_access_key?: string;
+    endpoint_url?: string;
+  }) =>
+    req<{ ok: boolean; status: number; error?: string }>('/api/drive/test', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+
+  saveDriveConfig: (body: {
+    enabled?: boolean;
+    account_id?: string;
+    bucket?: string;
+    access_key_id?: string;
+    secret_access_key?: string;
+    endpoint_url?: string;
+    root_dir?: string;
+    max_auto_sync_mb?: number;
+  }) =>
+    req<{ drive: StudioDriveStatus; connection: { ok: boolean; status: number; error?: string } }>(
+      '/api/drive/config',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  toggleDrive: (enabled: boolean) =>
+    req<{ drive: StudioDriveStatus }>('/api/drive/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  listDriveFiles: (opts?: { prefix?: string; includeDeleted?: boolean; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (opts?.prefix) q.set('prefix', opts.prefix);
+    if (opts?.includeDeleted) q.set('include_deleted', '1');
+    if (opts?.limit) q.set('limit', String(opts.limit));
+    return req<{ files: StudioDriveFile[] }>(`/api/drive/files${q.toString() ? `?${q}` : ''}`);
+  },
+
+  createDriveShareLink: (rel_path: string, expires_hours = 168) =>
+    req<{ ok: true; url: string; file: StudioDriveFile; expires_at: string }>(
+      '/api/drive/files/share-link',
+      { method: 'POST', body: JSON.stringify({ rel_path, expires_hours }) }
+    ),
+
+  restoreDriveFile: (rel_path: string) =>
+    req<{ ok: true; file: StudioDriveFile; seq: number }>('/api/drive/files/restore', {
+      method: 'POST',
+      body: JSON.stringify({ rel_path }),
+    }),
+
+  seedDriveFromDropbox: (prefix?: string) =>
+    req<{
+      result: {
+        ok: boolean;
+        uploaded: number;
+        skippedExisting: number;
+        skippedExcluded: number;
+        failed: number;
+        errors: string[];
+      };
+      drive: StudioDriveStatus;
+    }>('/api/drive/seed-from-dropbox', {
+      method: 'POST',
+      body: JSON.stringify(prefix ? { prefix } : {}),
+    }),
 
   createRule: (body: {
     scope: 'studio' | 'client';

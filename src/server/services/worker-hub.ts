@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { getAgent, getSettings, listAgents, nowIso, updateAgent } from '../db/index.js';
 import { eventBus } from './event-bus.js';
+import { getStudioDriveStatus } from './studio-drive.js';
 import type {
   AgentRecord,
   ItemOptionInput,
@@ -171,6 +172,39 @@ class WorkerHub {
         );
       } catch {
         // ignore send failure
+      }
+    }
+  }
+
+  broadcastDriveChanged(seq: number, relPath: string, excludeAgentId?: string): void {
+    const skip = excludeAgentId ? excludeAgentId.toLowerCase() : '';
+    const msg = JSON.stringify({ type: 'drive.changed', seq, relPath });
+    for (const [agentId, ws] of this.sockets.entries()) {
+      if (skip && agentId.toLowerCase() === skip) continue;
+      if (ws.readyState === 1) {
+        try {
+          ws.send(msg);
+        } catch {
+          // ignore send failure
+        }
+      }
+    }
+  }
+
+  broadcastDriveConfig(enabled: boolean, rootDir: string, maxAutoSyncMb: number): void {
+    const msg = JSON.stringify({
+      type: 'drive.config',
+      enabled,
+      rootDir,
+      maxAutoSyncMb,
+    });
+    for (const ws of this.sockets.values()) {
+      if (ws.readyState === 1) {
+        try {
+          ws.send(msg);
+        } catch {
+          // ignore send failure
+        }
       }
     }
   }
@@ -418,11 +452,17 @@ class WorkerHub {
         }
 
         const updated = updateAgent(agentId, patch);
+        const driveStatus = getStudioDriveStatus();
         ws.send(
           JSON.stringify({
             type: 'registered',
             agent: updated,
             maxConcurrentStages: Math.max(1, Number(updated?.max_concurrent_stages ?? 1) || 1),
+            drive: {
+              enabled: driveStatus.enabled,
+              rootDir: driveStatus.root_dir,
+              maxAutoSyncMb: driveStatus.max_auto_sync_mb,
+            },
           })
         );
         eventBus.publish({ type: 'agent.updated', agentId });

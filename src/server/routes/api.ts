@@ -92,7 +92,16 @@ import { detectCliProviders, testCliProvider } from '../services/ai.js';
 import { workerHub } from '../services/worker-hub.js';
 import { helperHubService } from '../services/helper-hub-service.js';
 import { dispatchWebhookEvent } from '../services/webhooks.js';
-import { scanClientsFolder } from '../services/clients-sync.js';
+import { resolveClientsRoot, scanClientsFolder } from '../services/clients-sync.js';
+import {
+  getStudioDriveStatus,
+  createPresignedShareLink,
+  restoreDriveFile,
+  saveStudioDriveConfig,
+  seedStudioDriveFromFolder,
+  testSavedOrProvidedR2,
+} from '../services/studio-drive.js';
+import { listStudioDriveFiles } from '../db/index.js';
 import {
   ensureDownloadedIfNeeded,
   getMimeType,
@@ -1257,4 +1266,106 @@ apiRouter.post('/meta-proposals/:id/dismiss', (req, res) => {
     return;
   }
   res.json({ proposal });
+});
+
+// ---------- Studio Drive (Custom R2 Synced Folder) ----------
+
+apiRouter.get('/drive/status', (_req, res) => {
+  res.json({ drive: getStudioDriveStatus() });
+});
+
+apiRouter.post('/drive/test', async (req, res) => {
+  const result = await testSavedOrProvidedR2({
+    account_id: typeof req.body?.account_id === 'string' ? req.body.account_id : undefined,
+    bucket: typeof req.body?.bucket === 'string' ? req.body.bucket : undefined,
+    access_key_id: typeof req.body?.access_key_id === 'string' ? req.body.access_key_id : undefined,
+    secret_access_key:
+      typeof req.body?.secret_access_key === 'string' ? req.body.secret_access_key : undefined,
+    endpoint_url: typeof req.body?.endpoint_url === 'string' ? req.body.endpoint_url : undefined,
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+apiRouter.post('/drive/config', async (req, res) => {
+  try {
+    const saved = saveStudioDriveConfig({
+      enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : undefined,
+      account_id: typeof req.body?.account_id === 'string' ? req.body.account_id : undefined,
+      bucket: typeof req.body?.bucket === 'string' ? req.body.bucket : undefined,
+      access_key_id: typeof req.body?.access_key_id === 'string' ? req.body.access_key_id : undefined,
+      secret_access_key:
+        typeof req.body?.secret_access_key === 'string' ? req.body.secret_access_key : undefined,
+      endpoint_url: typeof req.body?.endpoint_url === 'string' ? req.body.endpoint_url : undefined,
+      root_dir: typeof req.body?.root_dir === 'string' ? req.body.root_dir : undefined,
+      max_auto_sync_mb:
+        req.body?.max_auto_sync_mb !== undefined ? Number(req.body.max_auto_sync_mb) : undefined,
+    });
+    const probe = await testSavedOrProvidedR2();
+    workerHub.broadcastDriveConfig(saved.enabled, saved.root_dir, saved.max_auto_sync_mb);
+    res.json({ drive: getStudioDriveStatus(), connection: probe });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.post('/drive/toggle', (req, res) => {
+  try {
+    const saved = saveStudioDriveConfig({ enabled: Boolean(req.body?.enabled) });
+    workerHub.broadcastDriveConfig(saved.enabled, saved.root_dir, saved.max_auto_sync_mb);
+    res.json({ drive: getStudioDriveStatus() });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.get('/drive/files', (req, res) => {
+  const prefix = typeof req.query.prefix === 'string' ? req.query.prefix : undefined;
+  const includeDeleted = req.query.include_deleted === '1' || req.query.include_deleted === 'true';
+  const limit = req.query.limit ? Number(req.query.limit) : 300;
+  res.json({ files: listStudioDriveFiles({ prefix, includeDeleted, limit }) });
+});
+
+apiRouter.post('/drive/files/share-link', (req, res) => {
+  const out = createPresignedShareLink({
+    relPath: String(req.body?.rel_path || ''),
+    expiresHours: req.body?.expires_hours ? Number(req.body.expires_hours) : 168,
+    download: Boolean(req.body?.download),
+  });
+  if (!out.ok) {
+    res.status(404).json(out);
+    return;
+  }
+  res.json(out);
+});
+
+apiRouter.post('/drive/files/restore', (req, res) => {
+  const out = restoreDriveFile(String(req.body?.rel_path || ''), 'luke');
+  if (!out.ok) {
+    res.status(400).json(out);
+    return;
+  }
+  workerHub.broadcastDriveChanged(out.seq, out.file.rel_path);
+  res.json(out);
+});
+
+apiRouter.post('/drive/seed-from-dropbox', async (req, res) => {
+  const sourceDir =
+    typeof req.body?.source_dir === 'string' && req.body.source_dir.trim()
+      ? req.body.source_dir.trim()
+      : resolveClientsRoot();
+  if (!sourceDir) {
+    res.status(400).json({ error: 'No Dropbox Clients folder configured in Settings.' });
+    return;
+  }
+  const result = await seedStudioDriveFromFolder({
+    sourceDir,
+    prefix: typeof req.body?.prefix === 'string' ? req.body.prefix : undefined,
+    maxFiles: req.body?.max_files ? Number(req.body.max_files) : 2000,
+    actor: 'hub-seed',
+  });
+  if (result.uploaded > 0) {
+    const st = getStudioDriveStatus();
+    workerHub.broadcastDriveChanged(st.latest_seq, '*');
+  }
+  res.json({ result, drive: getStudioDriveStatus() });
 });

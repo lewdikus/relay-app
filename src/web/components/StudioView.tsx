@@ -6,10 +6,13 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Copy,
+  HardDrive,
   Layers,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   Trash2,
   TrendingUp,
@@ -21,12 +24,14 @@ import type {
   ProjectWithStages,
   ScheduleCadence,
   StudioDigest,
+  StudioDriveFile,
+  StudioDriveStatus,
   StudioRule,
   UsageAnalyticsReport,
 } from '@shared/types';
 import { api } from '../lib/api';
 
-type StudioSubTab = 'digest' | 'rules' | 'templates' | 'usage';
+type StudioSubTab = 'digest' | 'rules' | 'templates' | 'usage' | 'drive';
 
 interface StudioViewProps {
   projects: ProjectWithStages[];
@@ -82,6 +87,20 @@ export function StudioView({
   const [analytics, setAnalytics] = useState<UsageAnalyticsReport | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
 
+  // Studio Drive (R2)
+  const [driveStatus, setDriveStatus] = useState<StudioDriveStatus | null>(null);
+  const [driveFiles, setDriveFiles] = useState<StudioDriveFile[]>([]);
+  const [driveShowDeleted, setDriveShowDeleted] = useState(false);
+  const [driveLoading, setDriveLoading] = useState(false);
+  const [driveSaving, setDriveSaving] = useState(false);
+  const [driveSeeding, setDriveSeeding] = useState(false);
+  const [driveAccountId, setDriveAccountId] = useState('');
+  const [driveBucket, setDriveBucket] = useState('studio-drive');
+  const [driveAccessKeyId, setDriveAccessKeyId] = useState('');
+  const [driveSecretKey, setDriveSecretKey] = useState('');
+  const [driveRootDir, setDriveRootDir] = useState('~/Studio/Clients');
+  const [driveMaxMb, setDriveMaxMb] = useState('100');
+
   // Rules form
   const [ruleFilter, setRuleFilter] = useState<'all' | 'studio' | 'client'>('all');
   const [addingRule, setAddingRule] = useState(false);
@@ -131,6 +150,35 @@ export function StudioView({
     },
     [onNotify]
   );
+
+  const loadDrive = useCallback(
+    async (includeDeleted = driveShowDeleted) => {
+      setDriveLoading(true);
+      try {
+        const [stRes, filesRes] = await Promise.all([
+          api.getDriveStatus(),
+          api.listDriveFiles({ includeDeleted, limit: 200 }),
+        ]);
+        setDriveStatus(stRes.drive);
+        setDriveFiles(filesRes.files || []);
+        if (stRes.drive.account_id) setDriveAccountId(stRes.drive.account_id);
+        if (stRes.drive.bucket) setDriveBucket(stRes.drive.bucket);
+        if (stRes.drive.root_dir) setDriveRootDir(stRes.drive.root_dir);
+        if (stRes.drive.max_auto_sync_mb) setDriveMaxMb(String(stRes.drive.max_auto_sync_mb));
+      } catch (err) {
+        onNotify((err as Error).message);
+      } finally {
+        setDriveLoading(false);
+      }
+    },
+    [driveShowDeleted, onNotify]
+  );
+
+  useEffect(() => {
+    if (subTab === 'drive') {
+      void loadDrive(driveShowDeleted);
+    }
+  }, [subTab, driveShowDeleted, loadDrive]);
 
   useEffect(() => {
     if (subTab === 'digest') void loadDigest();
@@ -287,6 +335,7 @@ export function StudioView({
     { id: 'rules', label: 'Rules & Facts', icon: BookOpen, badge: rulesBadgeCount || undefined },
     { id: 'templates', label: 'Templates & Schedules', icon: Layers },
     { id: 'usage', label: 'Usage & Spend', icon: TrendingUp },
+    { id: 'drive', label: 'Studio Drive (R2)', icon: HardDrive },
   ];
 
   return (
@@ -1307,6 +1356,308 @@ export function StudioView({
                 </>
               ) : null}
             </>
+          )}
+
+          {/* ===================== STUDIO DRIVE (R2) ===================== */}
+          {subTab === 'drive' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600 }}>Studio Drive (Cloudflare R2)</h2>
+                  <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 2 }}>
+                    {driveStatus?.configured
+                      ? `${driveStatus.enabled ? 'Syncing' : 'Paused'} · Bucket: ${driveStatus.bucket} · ${driveStatus.file_count} files (${(driveStatus.total_bytes / (1024 * 1024)).toFixed(1)} MB) · seq #${driveStatus.latest_seq}`
+                      : 'Connect an R2 bucket on the Hub to sync ~/Studio/Clients across all Macs with $0 download egress.'}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {driveStatus?.configured && (
+                    <>
+                      <button
+                        type="button"
+                        className={driveStatus.enabled ? 'r-btn-secondary' : 'r-btn-primary'}
+                        onClick={async () => {
+                          try {
+                            const res = await api.toggleDrive(!driveStatus.enabled);
+                            setDriveStatus(res.drive);
+                            onNotify(res.drive.enabled ? 'Studio Drive sync enabled' : 'Studio Drive sync paused');
+                          } catch (err) {
+                            onNotify((err as Error).message);
+                          }
+                        }}
+                      >
+                        <span className="lbl">{driveStatus.enabled ? 'Pause sync' : 'Enable sync'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="r-btn-secondary"
+                        disabled={driveSeeding || !driveStatus.enabled}
+                        onClick={async () => {
+                          setDriveSeeding(true);
+                          try {
+                            const res = await api.seedDriveFromDropbox();
+                            setDriveStatus(res.drive);
+                            onNotify(
+                              `Seeded from Dropbox: ${res.result.uploaded} uploaded, ${res.result.skippedExisting} unchanged, ${res.result.skippedExcluded} excluded`
+                            );
+                            void loadDrive(driveShowDeleted);
+                          } catch (err) {
+                            onNotify((err as Error).message);
+                          } finally {
+                            setDriveSeeding(false);
+                          }
+                        }}
+                      >
+                        <span className="lbl">{driveSeeding ? 'Mirroring…' : 'Mirror from Dropbox'}</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="r-btn-quiet"
+                    disabled={driveLoading}
+                    onClick={() => void loadDrive(driveShowDeleted)}
+                  >
+                    <RefreshCw size={13} />
+                    <span className="lbl">Refresh</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* R2 Bucket Configuration */}
+              <div style={{ border: '1px solid var(--rule)', borderRadius: 14, padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                  CLOUDFLARE R2 CONNECTION (STORED ONLY ON HUB, NEVER ON AGENT MACS)
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                  <input
+                    className="r-field"
+                    value={driveAccountId}
+                    onChange={(e) => setDriveAccountId(e.target.value)}
+                    placeholder="Cloudflare Account ID"
+                  />
+                  <input
+                    className="r-field"
+                    value={driveBucket}
+                    onChange={(e) => setDriveBucket(e.target.value)}
+                    placeholder="Bucket name (e.g. studio-drive)"
+                  />
+                  <input
+                    className="r-field"
+                    value={driveAccessKeyId}
+                    onChange={(e) => setDriveAccessKeyId(e.target.value)}
+                    placeholder={driveStatus?.configured ? 'Access Key ID (leave blank to keep)' : 'R2 Access Key ID'}
+                  />
+                  <input
+                    className="r-field"
+                    type="password"
+                    value={driveSecretKey}
+                    onChange={(e) => setDriveSecretKey(e.target.value)}
+                    placeholder={driveStatus?.configured ? 'Secret Access Key (leave blank to keep)' : 'R2 Secret Access Key'}
+                  />
+                  <input
+                    className="r-field"
+                    value={driveRootDir}
+                    onChange={(e) => setDriveRootDir(e.target.value)}
+                    placeholder="Local folder (~/Studio/Clients)"
+                  />
+                  <input
+                    className="r-field"
+                    type="number"
+                    min={5}
+                    max={2048}
+                    value={driveMaxMb}
+                    onChange={(e) => setDriveMaxMb(e.target.value)}
+                    placeholder="Max auto-sync MB (100)"
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="r-btn-primary"
+                    disabled={driveSaving}
+                    onClick={async () => {
+                      setDriveSaving(true);
+                      try {
+                        const res = await api.saveDriveConfig({
+                          enabled: true,
+                          account_id: driveAccountId.trim() || undefined,
+                          bucket: driveBucket.trim() || undefined,
+                          access_key_id: driveAccessKeyId.trim() || undefined,
+                          secret_access_key: driveSecretKey.trim() || undefined,
+                          root_dir: driveRootDir.trim() || '~/Studio/Clients',
+                          max_auto_sync_mb: Number(driveMaxMb) || 100,
+                        });
+                        setDriveStatus(res.drive);
+                        setDriveAccessKeyId('');
+                        setDriveSecretKey('');
+                        onNotify(
+                          res.connection.ok
+                            ? 'R2 connected and Studio Drive sync enabled'
+                            : `Saved config, but R2 check failed: ${res.connection.error || `HTTP ${res.connection.status}`}`
+                        );
+                        void loadDrive(driveShowDeleted);
+                      } catch (err) {
+                        onNotify((err as Error).message);
+                      } finally {
+                        setDriveSaving(false);
+                      }
+                    }}
+                  >
+                    <span className="lbl">{driveSaving ? 'Testing & saving…' : 'Save & connect R2'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="r-btn-secondary"
+                    disabled={driveSaving}
+                    onClick={async () => {
+                      try {
+                        const res = await api.testDriveConnection({
+                          account_id: driveAccountId.trim() || undefined,
+                          bucket: driveBucket.trim() || undefined,
+                          access_key_id: driveAccessKeyId.trim() || undefined,
+                          secret_access_key: driveSecretKey.trim() || undefined,
+                        });
+                        onNotify(res.ok ? 'R2 connection verified' : `R2 error: ${res.error || `HTTP ${res.status}`}`);
+                      } catch (err) {
+                        onNotify((err as Error).message);
+                      }
+                    }}
+                  >
+                    <span className="lbl">Test connection</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Synced Macs Table */}
+              {driveStatus && driveStatus.peers.length > 0 && (
+                <div style={{ border: '1px solid var(--rule)', borderRadius: 14, padding: 16 }}>
+                  <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)', marginBottom: 10 }}>
+                    CONNECTED MACS
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {driveStatus.peers.map((p) => (
+                      <div
+                        key={p.agent_id}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 12,
+                          padding: '8px 0',
+                          borderBottom: '1px solid var(--rule)',
+                          fontSize: 13,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 500 }}>{p.agent_id}</div>
+                          <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>{p.sync_dir}</div>
+                        </div>
+                        <div style={{ textAlign: 'right', fontSize: 12, color: p.last_error ? 'var(--red)' : 'var(--muted)' }}>
+                          <div>
+                            {p.file_count} files · seq #{p.last_seq}
+                            {p.pending_uploads > 0 ? ` · ${p.pending_uploads} uploading` : ''}
+                          </div>
+                          {p.last_error && <div>{p.last_error}</div>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Synced Files & Trash */}
+              <div style={{ border: '1px solid var(--rule)', borderRadius: 14, padding: 16 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                  <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                    INDEXED FILES ({driveFiles.length})
+                  </div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={driveShowDeleted}
+                      onChange={(e) => setDriveShowDeleted(e.target.checked)}
+                    />
+                    Show soft-deleted ({driveStatus?.deleted_count ?? 0})
+                  </label>
+                </div>
+                {driveFiles.length === 0 ? (
+                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>
+                    No files indexed yet. Connect R2 and click Mirror from Dropbox or save a file in ~/Studio/Clients.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {driveFiles.slice(0, 60).map((f) => (
+                      <div
+                        key={f.rel_path}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 12,
+                          padding: '8px 0',
+                          borderBottom: '1px solid var(--rule)',
+                          fontSize: 13,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontWeight: 500,
+                              textDecoration: f.deleted_at ? 'line-through' : 'none',
+                              color: f.deleted_at ? 'var(--muted)' : 'var(--text)',
+                              wordBreak: 'break-all',
+                            }}
+                          >
+                            {f.rel_path}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                            v{f.version} · {(f.size / 1024).toFixed(1)} KB · {f.sync_mode} · by {f.updated_by}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flex: 'none' }}>
+                          {f.deleted_at ? (
+                            <button
+                              type="button"
+                              className="r-btn-secondary"
+                              onClick={async () => {
+                                try {
+                                  await api.restoreDriveFile(f.rel_path);
+                                  onNotify(`Restored ${f.rel_path}`);
+                                  void loadDrive(driveShowDeleted);
+                                } catch (err) {
+                                  onNotify((err as Error).message);
+                                }
+                              }}
+                            >
+                              <RotateCcw size={12} />
+                              <span className="lbl">Restore</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="r-btn-quiet"
+                              onClick={async () => {
+                                try {
+                                  const res = await api.createDriveShareLink(f.rel_path, 168);
+                                  await navigator.clipboard?.writeText(res.url);
+                                  onNotify('7-day R2 link copied');
+                                } catch (err) {
+                                  onNotify((err as Error).message);
+                                }
+                              }}
+                            >
+                              <Copy size={12} />
+                              <span className="lbl">Copy link</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           )}
         </div>
       </div>

@@ -31,6 +31,10 @@ import type {
   StageReviewEntry,
   StageStep,
   StatusDocSnapshot,
+  StudioDriveFile,
+  StudioDrivePeer,
+  StudioDriveRevision,
+  StudioDriveSyncMode,
   StudioRule,
   TemplateStageSpec,
   TurnStatus,
@@ -344,6 +348,44 @@ export function initDb(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_meta_proposals_state ON meta_proposals(state, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS studio_drive_files (
+      rel_path TEXT PRIMARY KEY,
+      sha256 TEXT NOT NULL,
+      size INTEGER NOT NULL DEFAULT 0,
+      mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      version INTEGER NOT NULL DEFAULT 1,
+      sync_mode TEXT NOT NULL DEFAULT 'auto',
+      updated_by TEXT NOT NULL DEFAULT 'hub',
+      mtime_ms INTEGER NOT NULL DEFAULT 0,
+      deleted_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_drive_files_sha ON studio_drive_files(sha256);
+    CREATE INDEX IF NOT EXISTS idx_drive_files_deleted ON studio_drive_files(deleted_at);
+
+    CREATE TABLE IF NOT EXISTS studio_drive_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rel_path TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      size INTEGER NOT NULL DEFAULT 0,
+      action TEXT NOT NULL DEFAULT 'upsert',
+      actor TEXT NOT NULL DEFAULT 'hub',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_drive_rev_path ON studio_drive_revisions(rel_path, id DESC);
+
+    CREATE TABLE IF NOT EXISTS studio_drive_peers (
+      agent_id TEXT PRIMARY KEY,
+      sync_dir TEXT NOT NULL DEFAULT '',
+      last_seq INTEGER NOT NULL DEFAULT 0,
+      file_count INTEGER NOT NULL DEFAULT 0,
+      pending_uploads INTEGER NOT NULL DEFAULT 0,
+      last_sync_at TEXT,
+      last_error TEXT,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   runColumnMigrations();
@@ -3250,4 +3292,317 @@ export function setMetaValue(key: string, value: string): void {
   db.prepare(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   ).run(key, JSON.stringify(value));
+}
+
+// ---------- Studio Drive (R2 Synced Folder Index) ----------
+
+function mapDriveFile(row: Record<string, unknown>): StudioDriveFile {
+  return {
+    rel_path: String(row.rel_path),
+    sha256: String(row.sha256),
+    size: Number(row.size || 0),
+    mime_type: String(row.mime_type || 'application/octet-stream'),
+    version: Number(row.version || 1),
+    sync_mode: row.sync_mode === 'on_demand' ? 'on_demand' : 'auto',
+    updated_by: String(row.updated_by || 'hub'),
+    mtime_ms: Number(row.mtime_ms || 0),
+    deleted_at: row.deleted_at ? String(row.deleted_at) : null,
+    updated_at: String(row.updated_at),
+  };
+}
+
+function mapDriveRevision(row: Record<string, unknown>): StudioDriveRevision {
+  return {
+    id: Number(row.id),
+    rel_path: String(row.rel_path),
+    version: Number(row.version || 1),
+    sha256: String(row.sha256 || ''),
+    size: Number(row.size || 0),
+    action: (row.action === 'delete' || row.action === 'restore' ? row.action : 'upsert'),
+    actor: String(row.actor || 'hub'),
+    created_at: String(row.created_at),
+  };
+}
+
+function mapDrivePeer(row: Record<string, unknown>): StudioDrivePeer {
+  return {
+    agent_id: String(row.agent_id),
+    sync_dir: String(row.sync_dir || ''),
+    last_seq: Number(row.last_seq || 0),
+    file_count: Number(row.file_count || 0),
+    pending_uploads: Number(row.pending_uploads || 0),
+    last_sync_at: row.last_sync_at ? String(row.last_sync_at) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function getStudioDriveFile(relPath: string): StudioDriveFile | null {
+  const row = db.prepare('SELECT * FROM studio_drive_files WHERE rel_path = ?').get(relPath) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapDriveFile(row) : null;
+}
+
+export function hasStudioDriveBlob(sha256: string): boolean {
+  const row = db
+    .prepare('SELECT 1 AS ok FROM studio_drive_files WHERE sha256 = ? LIMIT 1')
+    .get(sha256) as { ok: number } | undefined;
+  return Boolean(row?.ok);
+}
+
+export function listStudioDriveFiles(opts?: {
+  prefix?: string;
+  includeDeleted?: boolean;
+  limit?: number;
+}): StudioDriveFile[] {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  if (!opts?.includeDeleted) {
+    clauses.push('deleted_at IS NULL');
+  }
+  if (opts?.prefix) {
+    const clean = opts.prefix.replace(/^\/+/, '');
+    clauses.push('rel_path LIKE ?');
+    params.push(`${clean}%`);
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const limit = Math.max(1, Math.min(2000, Number(opts?.limit ?? 500)));
+  const rows = db
+    .prepare(`SELECT * FROM studio_drive_files ${where} ORDER BY updated_at DESC LIMIT ?`)
+    .all(...params, limit) as Record<string, unknown>[];
+  return rows.map(mapDriveFile);
+}
+
+export function getStudioDriveStats(): {
+  latest_seq: number;
+  file_count: number;
+  deleted_count: number;
+  total_bytes: number;
+} {
+  const seqRow = db.prepare('SELECT COALESCE(MAX(id), 0) AS s FROM studio_drive_revisions').get() as {
+    s: number;
+  };
+  const activeRow = db
+    .prepare('SELECT COUNT(*) AS c, COALESCE(SUM(size), 0) AS b FROM studio_drive_files WHERE deleted_at IS NULL')
+    .get() as { c: number; b: number };
+  const delRow = db
+    .prepare('SELECT COUNT(*) AS c FROM studio_drive_files WHERE deleted_at IS NOT NULL')
+    .get() as { c: number };
+  return {
+    latest_seq: Number(seqRow?.s || 0),
+    file_count: Number(activeRow?.c || 0),
+    deleted_count: Number(delRow?.c || 0),
+    total_bytes: Number(activeRow?.b || 0),
+  };
+}
+
+export function upsertStudioDriveFile(input: {
+  rel_path: string;
+  sha256: string;
+  size: number;
+  mime_type: string;
+  sync_mode: StudioDriveSyncMode;
+  actor: string;
+  mtime_ms: number;
+  expected_version?: number | null;
+}):
+  | { ok: true; file: StudioDriveFile; seq: number; unchanged?: boolean }
+  | { ok: false; conflict: true; server_file: StudioDriveFile } {
+  const existing = getStudioDriveFile(input.rel_path);
+  const now = nowIso();
+
+  if (existing && !existing.deleted_at) {
+    // Idempotent no-op if exact same content already committed
+    if (existing.sha256 === input.sha256) {
+      return { ok: true, file: existing, seq: getStudioDriveStats().latest_seq, unchanged: true };
+    }
+    if (
+      typeof input.expected_version === 'number' &&
+      input.expected_version > 0 &&
+      existing.version !== input.expected_version
+    ) {
+      return { ok: false, conflict: true, server_file: existing };
+    }
+  }
+
+  const nextVersion = existing ? existing.version + 1 : 1;
+  db.prepare(`
+    INSERT INTO studio_drive_files (
+      rel_path, sha256, size, mime_type, version, sync_mode, updated_by, mtime_ms, deleted_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+    ON CONFLICT(rel_path) DO UPDATE SET
+      sha256 = excluded.sha256,
+      size = excluded.size,
+      mime_type = excluded.mime_type,
+      version = excluded.version,
+      sync_mode = excluded.sync_mode,
+      updated_by = excluded.updated_by,
+      mtime_ms = excluded.mtime_ms,
+      deleted_at = NULL,
+      updated_at = excluded.updated_at
+  `).run(
+    input.rel_path,
+    input.sha256,
+    input.size,
+    input.mime_type,
+    nextVersion,
+    input.sync_mode,
+    input.actor,
+    Math.floor(input.mtime_ms || Date.now()),
+    now
+  );
+
+  const rev = db
+    .prepare(
+      `INSERT INTO studio_drive_revisions (rel_path, version, sha256, size, action, actor, created_at)
+       VALUES (?, ?, ?, ?, 'upsert', ?, ?)`
+    )
+    .run(input.rel_path, nextVersion, input.sha256, input.size, input.actor, now);
+
+  return {
+    ok: true,
+    file: getStudioDriveFile(input.rel_path)!,
+    seq: Number(rev.lastInsertRowid),
+  };
+}
+
+export function softDeleteStudioDriveFile(input: {
+  rel_path: string;
+  actor: string;
+  expected_version?: number | null;
+}):
+  | { ok: true; file: StudioDriveFile; seq: number }
+  | { ok: false; notFound?: boolean; conflict?: boolean; server_file?: StudioDriveFile } {
+  const existing = getStudioDriveFile(input.rel_path);
+  if (!existing) return { ok: false, notFound: true };
+  if (existing.deleted_at) {
+    return { ok: true, file: existing, seq: getStudioDriveStats().latest_seq };
+  }
+  if (
+    typeof input.expected_version === 'number' &&
+    input.expected_version > 0 &&
+    existing.version !== input.expected_version
+  ) {
+    return { ok: false, conflict: true, server_file: existing };
+  }
+  const nextVersion = existing.version + 1;
+  const now = nowIso();
+  db.prepare(
+    `UPDATE studio_drive_files SET version = ?, updated_by = ?, deleted_at = ?, updated_at = ? WHERE rel_path = ?`
+  ).run(nextVersion, input.actor, now, now, input.rel_path);
+  const rev = db
+    .prepare(
+      `INSERT INTO studio_drive_revisions (rel_path, version, sha256, size, action, actor, created_at)
+       VALUES (?, ?, ?, ?, 'delete', ?, ?)`
+    )
+    .run(input.rel_path, nextVersion, existing.sha256, existing.size, input.actor, now);
+  return {
+    ok: true,
+    file: getStudioDriveFile(input.rel_path)!,
+    seq: Number(rev.lastInsertRowid),
+  };
+}
+
+export function restoreStudioDriveFile(
+  relPath: string,
+  actor = 'luke'
+): { ok: true; file: StudioDriveFile; seq: number } | { ok: false; error: string } {
+  const existing = getStudioDriveFile(relPath);
+  if (!existing) return { ok: false, error: 'File not found in Studio Drive index' };
+  if (!existing.deleted_at) {
+    return { ok: true, file: existing, seq: getStudioDriveStats().latest_seq };
+  }
+  const nextVersion = existing.version + 1;
+  const now = nowIso();
+  db.prepare(
+    `UPDATE studio_drive_files SET version = ?, updated_by = ?, deleted_at = NULL, updated_at = ? WHERE rel_path = ?`
+  ).run(nextVersion, actor, now, relPath);
+  const rev = db
+    .prepare(
+      `INSERT INTO studio_drive_revisions (rel_path, version, sha256, size, action, actor, created_at)
+       VALUES (?, ?, ?, ?, 'restore', ?, ?)`
+    )
+    .run(relPath, nextVersion, existing.sha256, existing.size, actor, now);
+  return {
+    ok: true,
+    file: getStudioDriveFile(relPath)!,
+    seq: Number(rev.lastInsertRowid),
+  };
+}
+
+export function listStudioDriveChangesSince(sinceSeq: number, limit = 500): {
+  latest_seq: number;
+  files: Array<{ seq: number; file: StudioDriveFile }>;
+} {
+  const latest_seq = getStudioDriveStats().latest_seq;
+  const rows = db
+    .prepare(
+      `SELECT r.rel_path, MAX(r.id) AS max_seq
+       FROM studio_drive_revisions r
+       WHERE r.id > ?
+       GROUP BY r.rel_path
+       ORDER BY max_seq ASC
+       LIMIT ?`
+    )
+    .all(Math.max(0, Math.floor(sinceSeq)), limit) as Array<{ rel_path: string; max_seq: number }>;
+
+  const files: Array<{ seq: number; file: StudioDriveFile }> = [];
+  for (const r of rows) {
+    const f = getStudioDriveFile(r.rel_path);
+    if (f) files.push({ seq: Number(r.max_seq), file: f });
+  }
+  return { latest_seq, files };
+}
+
+export function listRecentStudioDriveRevisions(limit = 30): StudioDriveRevision[] {
+  const rows = db
+    .prepare('SELECT * FROM studio_drive_revisions ORDER BY id DESC LIMIT ?')
+    .all(Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+  return rows.map(mapDriveRevision);
+}
+
+export function upsertStudioDrivePeer(input: {
+  agent_id: string;
+  sync_dir: string;
+  last_seq: number;
+  file_count: number;
+  pending_uploads: number;
+  last_sync_at?: string | null;
+  last_error?: string | null;
+}): StudioDrivePeer {
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO studio_drive_peers (
+      agent_id, sync_dir, last_seq, file_count, pending_uploads, last_sync_at, last_error, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(agent_id) DO UPDATE SET
+      sync_dir = excluded.sync_dir,
+      last_seq = excluded.last_seq,
+      file_count = excluded.file_count,
+      pending_uploads = excluded.pending_uploads,
+      last_sync_at = excluded.last_sync_at,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at
+  `).run(
+    input.agent_id,
+    input.sync_dir || '',
+    Math.max(0, Math.floor(input.last_seq || 0)),
+    Math.max(0, Math.floor(input.file_count || 0)),
+    Math.max(0, Math.floor(input.pending_uploads || 0)),
+    input.last_sync_at ?? now,
+    input.last_error ?? null,
+    now
+  );
+  const row = db
+    .prepare('SELECT * FROM studio_drive_peers WHERE agent_id = ?')
+    .get(input.agent_id) as Record<string, unknown>;
+  return mapDrivePeer(row);
+}
+
+export function listStudioDrivePeers(): StudioDrivePeer[] {
+  const rows = db
+    .prepare('SELECT * FROM studio_drive_peers ORDER BY agent_id ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapDrivePeer);
 }

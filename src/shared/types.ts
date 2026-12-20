@@ -728,3 +728,58 @@ export interface MetaProposal {
   created_at: string;
   updated_at: string;
 }
+
+// ---------- Studio Drive (Custom R2 Synced Folder) ----------
+
+export type StudioDriveSyncMode = 'auto' | 'on_demand';
+
+export interface StudioDriveFile {
+  rel_path: string;
+  sha256: string;
+  size: number;
+  mime_type: string;
+  version: number;
+  sync_mode: StudioDriveSyncMode;
+  updated_by: string;
+  mtime_ms: number;
+  deleted_at: string | null;
+  updated_at: string;
+}
+
+export interface StudioDriveRevision {
+  id: number;
+  rel_path: string;
+  version: number;
+  sha256: string;
+  size: number;
+  action: 'upsert' | 'delete' | 'restore';
+  actor: string;
+  created_at: string;
+}
+
+export interface StudioDrivePeer {
+  agent_id: string;
+  sync_dir: string;
+  last_seq: number;
+  file_count: number;
+  pending_uploads: number;
+  last_sync_at: string | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface StudioDriveStatus {
+  configured: boolean;
+  enabled: boolean;
+  account_id: string;
+  bucket: string;
+  endpoint_url: string;
+  root_dir: string;
+  max_auto_sync_mb: number;
+  latest_seq: number;
+  file_count: number;
+  deleted_count: number;
+  total_bytes: number;
+  peers: StudioDrivePeer[];
+  recent_revisions: StudioDriveRevision[];
+}

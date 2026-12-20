@@ -92,6 +92,7 @@ import {
   writeProjectCloseoutToRecord,
 } from './github-sync.js';
 import { formatExportCheckSummary, verifyStageVideoExports } from './export-qa.js';
+import { listDeliveryLinksForProject } from './studio-drive.js';
 import {
   ensureDownloadedIfNeeded,
   extractStageArtifactsFromSummary,
@@ -2645,6 +2646,13 @@ function buildProjectDeliveryPackage(
 
   const folderPath = project.folder_path || null;
   const dropboxUrl = buildDropboxFolderWebUrl(folderPath);
+  const driveLinks = listDeliveryLinksForProject(folderPath, 6);
+  for (const dl of driveLinks) {
+    if (!seenUrls.has(dl.url) && liveLinks.length < 10) {
+      seenUrls.add(dl.url);
+      liveLinks.push({ label: `R2: ${dl.name}`, url: dl.url });
+    }
+  }
 
   // Surface final media, HTML, PDFs, and key docs first
   const priorityScore = (name: string): number => {

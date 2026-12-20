@@ -13,6 +13,16 @@ import {
 import { getMimeType } from '../services/dropbox-preview.js';
 import { createAgentDelegationAsk, createStandaloneAgentAsk } from '../services/orchestrator.js';
 import { helperHubService } from '../services/helper-hub-service.js';
+import { workerHub } from '../services/worker-hub.js';
+import {
+  commitWorkerFile,
+  createPresignedShareLink,
+  deleteWorkerFile,
+  getStudioDriveStatus,
+  listWorkerDriveChanges,
+  presignWorkerUpload,
+  recordWorkerPeerStatus,
+} from '../services/studio-drive.js';
 import type { ItemOptionInput } from '../../shared/types.js';
 
 export const workerInstallRouter = Router();
@@ -1168,6 +1178,9 @@ function connect() {
     if (msg.type === 'registered') {
       const cap = Number(msg.maxConcurrentStages || msg.agent?.max_concurrent_stages || config.maxConcurrentStages || 1);
       if (Number.isFinite(cap) && cap >= 1) execSlot.setLimit(Math.min(4, Math.floor(cap)));
+      if (msg.drive && typeof msg.drive === 'object') {
+        applyStudioDriveConfig(msg.drive);
+      }
       console.log(\`[worker:\${config.agentId}] Registered as \${msg.agent?.name || config.agentId} (maxConcurrentStages=\${execSlot.limit}).\`);
     } else if (msg.type === 'config.update') {
       const cap = Number(msg.maxConcurrentStages || 1);
@@ -1175,6 +1188,10 @@ function connect() {
         execSlot.setLimit(Math.min(4, Math.floor(cap)));
         console.log(\`[worker:\${config.agentId}] Updated maxConcurrentStages=\${execSlot.limit}.\`);
       }
+    } else if (msg.type === 'drive.config') {
+      applyStudioDriveConfig(msg);
+    } else if (msg.type === 'drive.changed') {
+      scheduleStudioDriveSync('ws');
     } else if (msg.type === 'error') {
       console.error(\`[worker:\${config.agentId}] Hub rejected registration: \${msg.error}\`);
     } else if (msg.type === 'task.dispatch') {
@@ -1702,6 +1719,422 @@ async function startHelperMessagePump() {
     }
   }
 }
+
+// ---------- Studio Drive (R2 Synced Folder Daemon) ----------
+const DRIVE_STATE_FILE = path.join(os.homedir(), '.relay-worker', 'drive-state.json');
+const DRIVE_EXCLUDED_SEGMENTS = new Set(['.git', 'node_modules', '.cache', '__pycache__', '.next', '.nuxt', '_working', '_scratch', '_cache', '_renders', '_proxies', 'Adam-Media', '.Trash']);
+const DRIVE_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+const DRIVE_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.blend1', '.blend2', '.drp', '.wal', '.shm']);
+
+let driveCfg = { enabled: false, rootDir: '~/Studio/Clients', maxAutoSyncMb: 100 };
+let driveSyncRunning = false;
+let driveSyncQueued = false;
+let driveLastReportAt = 0;
+
+function loadDriveState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DRIVE_STATE_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      return { lastSeq: Number(raw.lastSeq || 0), files: raw.files && typeof raw.files === 'object' ? raw.files : {} };
+    }
+  } catch {}
+  return { lastSeq: 0, files: {} };
+}
+
+function saveDriveState(st) {
+  try {
+    fs.mkdirSync(path.dirname(DRIVE_STATE_FILE), { recursive: true, mode: 0o700 });
+    const tmp = DRIVE_STATE_FILE + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(st), { mode: 0o600 });
+    fs.renameSync(tmp, DRIVE_STATE_FILE);
+  } catch {}
+}
+
+function resolveDriveRoot() {
+  return expandHome(config.driveDir || driveCfg.rootDir || '~/Studio/Clients');
+}
+
+function isDriveExcludedRel(rel) {
+  const parts = String(rel || '').split('/').filter(Boolean);
+  if (parts.length === 0) return true;
+  for (const seg of parts) {
+    if (seg === '.' || seg === '..' || seg.startsWith('.relay-tmp-') || DRIVE_EXCLUDED_SEGMENTS.has(seg)) return true;
+  }
+  const base = parts[parts.length - 1];
+  if (DRIVE_EXCLUDED_FILES.has(base) || base.startsWith('~$')) return true;
+  const ext = path.extname(base).toLowerCase();
+  if (DRIVE_EXCLUDED_EXTS.has(ext)) return true;
+  return false;
+}
+
+function sha256FileSync(absPath) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(absPath, 'r');
+  try {
+    const buf = Buffer.alloc(256 * 1024);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+function hubJsonRequest(method, relEndpoint, bodyObj = null) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(String(config.hubUrl || '').replace(/\\/+$/, '') + relEndpoint);
+    const client = u.protocol === 'https:' ? https : http;
+    const payload = bodyObj !== null ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : null;
+    const headers = {
+      Authorization: 'Bearer ' + String(config.token || config.workerToken || ''),
+    };
+    if (payload) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = String(payload.length);
+    }
+    const req = client.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method,
+        headers,
+        timeout: 30_000,
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (d) => { raw += d.toString(); });
+        res.on('end', () => {
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch {}
+          resolve({ status: res.statusCode || 0, data: parsed, raw });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('Request timeout')); });
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function httpPutFile(urlStr, absPath, contentType) {
+  return new Promise((resolve, reject) => {
+    const st = fs.statSync(absPath);
+    const u = new URL(urlStr);
+    const client = u.protocol === 'https:' ? https : http;
+    const req = client.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType || 'application/octet-stream',
+          'Content-Length': String(st.size),
+        },
+        timeout: 120_000,
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode || 0 }));
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('R2 upload timeout')); });
+    const stream = fs.createReadStream(absPath);
+    stream.on('error', (err) => req.destroy(err));
+    stream.pipe(req);
+  });
+}
+
+function httpDownloadVerified(urlStr, destAbsPath, expectedSha256, mtimeMs) {
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(path.dirname(destAbsPath), { recursive: true });
+    const tmpPath = path.join(path.dirname(destAbsPath), '.relay-tmp-' + crypto.randomBytes(6).toString('hex'));
+    const u = new URL(urlStr);
+    const client = u.protocol === 'https:' ? https : http;
+    const req = client.request(
+      {
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method: 'GET',
+        timeout: 120_000,
+      },
+      (res) => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          try { fs.rmSync(tmpPath, { force: true }); } catch {}
+          reject(new Error('R2 download HTTP ' + (res.statusCode || 0)));
+          return;
+        }
+        const hash = crypto.createHash('sha256');
+        const out = fs.createWriteStream(tmpPath);
+        res.on('data', (chunk) => hash.update(chunk));
+        res.pipe(out);
+        out.on('finish', () => {
+          const actual = hash.digest('hex');
+          if (expectedSha256 && actual !== expectedSha256) {
+            try { fs.rmSync(tmpPath, { force: true }); } catch {}
+            reject(new Error('SHA-256 mismatch on download'));
+            return;
+          }
+          try {
+            fs.renameSync(tmpPath, destAbsPath);
+            if (mtimeMs && Number.isFinite(mtimeMs)) {
+              const sec = mtimeMs / 1000;
+              try { fs.utimesSync(destAbsPath, sec, sec); } catch {}
+            }
+            resolve(actual);
+          } catch (e) {
+            try { fs.rmSync(tmpPath, { force: true }); } catch {}
+            reject(e);
+          }
+        });
+        out.on('error', (err) => {
+          try { fs.rmSync(tmpPath, { force: true }); } catch {}
+          reject(err);
+        });
+      }
+    );
+    req.on('error', (err) => {
+      try { fs.rmSync(tmpPath, { force: true }); } catch {}
+      reject(err);
+    });
+    req.on('timeout', () => { req.destroy(new Error('R2 download timeout')); });
+    req.end();
+  });
+}
+
+function makeConflictCopyPath(absPath) {
+  const dir = path.dirname(absPath);
+  const ext = path.extname(absPath);
+  const stem = path.basename(absPath, ext);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '').slice(0, 15);
+  return path.join(dir, \`\${stem}.conflict-\${config.agentId || 'mac'}-\${stamp}\${ext}\`);
+}
+
+function walkDriveLocalFiles(rootDir) {
+  const found = new Map();
+  if (!fs.existsSync(rootDir)) return found;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const abs = path.join(dir, ent.name);
+      const rel = path.relative(rootDir, abs).replace(/\\\\/g, '/');
+      if (ent.isDirectory()) {
+        if (!DRIVE_EXCLUDED_SEGMENTS.has(ent.name) && !ent.name.startsWith('.')) stack.push(abs);
+      } else if (ent.isFile() && !isDriveExcludedRel(rel)) {
+        try {
+          const st = fs.statSync(abs);
+          found.set(rel, { abs, size: st.size, mtimeMs: Math.floor(st.mtimeMs) });
+        } catch {}
+      }
+    }
+  }
+  return found;
+}
+
+function applyStudioDriveConfig(msg) {
+  const prevEnabled = driveCfg.enabled;
+  driveCfg = {
+    enabled: Boolean(msg.enabled),
+    rootDir: String(msg.rootDir || driveCfg.rootDir || '~/Studio/Clients'),
+    maxAutoSyncMb: Math.max(5, Number(msg.maxAutoSyncMb || driveCfg.maxAutoSyncMb || 100)),
+  };
+  if (driveCfg.enabled && !prevEnabled) {
+    console.log(\`[worker:\${config.agentId}] Studio Drive enabled -> \${resolveDriveRoot()} (max auto-sync \${driveCfg.maxAutoSyncMb} MB)\`);
+    scheduleStudioDriveSync('enabled');
+  } else if (!driveCfg.enabled && prevEnabled) {
+    console.log(\`[worker:\${config.agentId}] Studio Drive paused by hub.\`);
+  }
+}
+
+function scheduleStudioDriveSync(reason) {
+  if (!driveCfg.enabled) return;
+  if (driveSyncRunning) {
+    driveSyncQueued = true;
+    return;
+  }
+  void runStudioDriveSyncPass(reason);
+}
+
+async function runStudioDriveSyncPass(_reason) {
+  if (!driveCfg.enabled || driveSyncRunning) return;
+  driveSyncRunning = true;
+  let lastError = null;
+  let pendingUploads = 0;
+  try {
+    const rootDir = resolveDriveRoot();
+    fs.mkdirSync(rootDir, { recursive: true });
+    const state = loadDriveState();
+    const maxBytes = driveCfg.maxAutoSyncMb * 1024 * 1024;
+
+    // 1. PULL remote changes since lastSeq
+    const pullRes = await hubJsonRequest('GET', \`/worker/drive/changes?since=\${state.lastSeq}&agent=\${encodeURIComponent(config.agentId || 'worker')}\`);
+    if (pullRes.status === 200 && pullRes.data && pullRes.data.enabled) {
+      for (const ch of pullRes.data.changes || []) {
+        if (isDriveExcludedRel(ch.relPath)) continue;
+        const abs = path.join(rootDir, ch.relPath);
+        const tracked = state.files[ch.relPath];
+        if (ch.deleted) {
+          if (fs.existsSync(abs)) {
+            try {
+              const curSha = sha256FileSync(abs);
+              if (!tracked || curSha === tracked.sha256) {
+                fs.rmSync(abs, { force: true });
+              }
+            } catch {}
+          }
+          delete state.files[ch.relPath];
+        } else if (ch.syncMode === 'auto' && ch.downloadUrl) {
+          let needDownload = true;
+          if (fs.existsSync(abs)) {
+            try {
+              const curSha = sha256FileSync(abs);
+              if (curSha === ch.sha256) {
+                needDownload = false;
+              } else if (tracked && curSha !== tracked.sha256) {
+                // Local file also edited since last sync -> preserve conflict copy!
+                const conflictPath = makeConflictCopyPath(abs);
+                fs.renameSync(abs, conflictPath);
+              }
+            } catch {}
+          }
+          if (needDownload) {
+            await httpDownloadVerified(ch.downloadUrl, abs, ch.sha256, ch.mtimeMs);
+          }
+          try {
+            const st = fs.statSync(abs);
+            state.files[ch.relPath] = { sha256: ch.sha256, size: st.size, mtimeMs: Math.floor(st.mtimeMs), version: ch.version };
+          } catch {}
+        }
+      }
+      if (typeof pullRes.data.latestSeq === 'number' && pullRes.data.latestSeq > state.lastSeq) {
+        state.lastSeq = pullRes.data.latestSeq;
+      }
+      saveDriveState(state);
+    }
+
+    // 2. PUSH new/modified local files
+    const localFiles = walkDriveLocalFiles(rootDir);
+    for (const [relPath, info] of localFiles.entries()) {
+      if (info.size > maxBytes) continue;
+      const tracked = state.files[relPath];
+      if (tracked && tracked.size === info.size && tracked.mtimeMs === info.mtimeMs) continue;
+      let sha = '';
+      try { sha = sha256FileSync(info.abs); } catch { continue; }
+      if (tracked && tracked.sha256 === sha) {
+        tracked.mtimeMs = info.mtimeMs;
+        continue;
+      }
+      pendingUploads++;
+      const pre = await hubJsonRequest('POST', '/worker/drive/presign-upload', {
+        relPath,
+        sha256: sha,
+        size: info.size,
+      });
+      if (pre.status !== 200 || !pre.data || !pre.data.ok) {
+        lastError = (pre.data && pre.data.error) || ('presign HTTP ' + pre.status);
+        continue;
+      }
+      if (!pre.data.alreadyExists && pre.data.uploadUrl) {
+        const putRes = await httpPutFile(pre.data.uploadUrl, info.abs, pre.data.contentType);
+        if (!putRes.ok) {
+          lastError = 'R2 PUT HTTP ' + putRes.status;
+          continue;
+        }
+      }
+      const commit = await hubJsonRequest('POST', '/worker/drive/commit', {
+        relPath,
+        sha256: sha,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        actor: config.agentId || 'worker',
+        expectedVersion: tracked ? tracked.version : null,
+      });
+      if (commit.status === 409 && commit.data && commit.data.conflict) {
+        // Remote version moved ahead -> preserve local copy as .conflict and pull server version
+        const conflictPath = makeConflictCopyPath(info.abs);
+        try { fs.renameSync(info.abs, conflictPath); } catch {}
+        if (commit.data.downloadUrl && commit.data.serverFile) {
+          await httpDownloadVerified(commit.data.downloadUrl, info.abs, commit.data.serverFile.sha256, commit.data.serverFile.mtime_ms);
+          const st = fs.statSync(info.abs);
+          state.files[relPath] = {
+            sha256: commit.data.serverFile.sha256,
+            size: st.size,
+            mtimeMs: Math.floor(st.mtimeMs),
+            version: commit.data.serverFile.version,
+          };
+        }
+        driveSyncQueued = true;
+      } else if (commit.status === 200 && commit.data && commit.data.ok) {
+        pendingUploads = Math.max(0, pendingUploads - 1);
+        state.files[relPath] = {
+          sha256: sha,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+          version: commit.data.file.version,
+        };
+        if (typeof commit.data.seq === 'number' && commit.data.seq > state.lastSeq) {
+          state.lastSeq = commit.data.seq;
+        }
+      }
+    }
+
+    // 3. Soft-delete tracked files removed locally
+    for (const relPath of Object.keys(state.files)) {
+      if (!localFiles.has(relPath)) {
+        const tracked = state.files[relPath];
+        const delRes = await hubJsonRequest('POST', '/worker/drive/delete', {
+          relPath,
+          actor: config.agentId || 'worker',
+          expectedVersion: tracked ? tracked.version : null,
+        });
+        if (delRes.status === 200 && delRes.data && delRes.data.ok) {
+          delete state.files[relPath];
+          if (typeof delRes.data.seq === 'number' && delRes.data.seq > state.lastSeq) {
+            state.lastSeq = delRes.data.seq;
+          }
+        }
+      }
+    }
+
+    saveDriveState(state);
+    if (Date.now() - driveLastReportAt > 15_000 || lastError) {
+      driveLastReportAt = Date.now();
+      await hubJsonRequest('POST', '/worker/drive/peer-status', {
+        agentId: config.agentId || 'worker',
+        syncDir: rootDir,
+        lastSeq: state.lastSeq,
+        fileCount: Object.keys(state.files).length,
+        pendingUploads,
+        lastError,
+      }).catch(() => {});
+    }
+  } catch (err) {
+    lastError = err && err.message ? err.message : String(err);
+    console.error(\`[worker:\${config.agentId}] Studio Drive sync error:\`, lastError);
+  } finally {
+    driveSyncRunning = false;
+    if (driveSyncQueued) {
+      driveSyncQueued = false;
+      setTimeout(() => scheduleStudioDriveSync('queued'), 1000);
+    }
+  }
+}
+
+setInterval(() => {
+  if (driveCfg.enabled) scheduleStudioDriveSync('poll');
+}, 8000);
 
 syncSkillsRepo();
 setInterval(syncSkillsRepo, 30 * 60 * 1000);
@@ -3161,6 +3594,136 @@ echo "Log: \$INSTALL_DIR/worker.log"
   res.send(script);
 });
 
+// ---------- Studio Drive Worker Sync API (/worker/drive/*) ----------
+
+workerInstallRouter.get('/drive/config', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const st = getStudioDriveStatus();
+  res.json({
+    enabled: st.enabled,
+    configured: st.configured,
+    rootDir: st.root_dir,
+    maxAutoSyncMb: st.max_auto_sync_mb,
+    latestSeq: st.latest_seq,
+  });
+});
+
+workerInstallRouter.get('/drive/changes', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const since = Math.max(0, Number(req.query.since || 0) || 0);
+  res.json(listWorkerDriveChanges(since));
+});
+
+workerInstallRouter.post('/drive/presign-upload', async (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  try {
+    const out = await presignWorkerUpload({
+      relPath: String(req.body?.relPath || ''),
+      sha256: String(req.body?.sha256 || ''),
+      size: Number(req.body?.size || 0),
+      contentType: typeof req.body?.contentType === 'string' ? req.body.contentType : undefined,
+    });
+    if (!out.ok) {
+      res.status(400).json(out);
+      return;
+    }
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: (err as Error).message });
+  }
+});
+
+workerInstallRouter.post('/drive/commit', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const actor = String(req.body?.actor || 'worker').trim() || 'worker';
+  const out = commitWorkerFile({
+    relPath: String(req.body?.relPath || ''),
+    sha256: String(req.body?.sha256 || ''),
+    size: Number(req.body?.size || 0),
+    mtimeMs: Number(req.body?.mtimeMs || Date.now()),
+    actor,
+    expectedVersion:
+      req.body?.expectedVersion !== undefined && req.body?.expectedVersion !== null
+        ? Number(req.body.expectedVersion)
+        : null,
+  });
+  if (!out.ok) {
+    res.status(out.conflict ? 409 : 400).json(out);
+    return;
+  }
+  if (!out.unchanged) {
+    workerHub.broadcastDriveChanged(out.seq, out.file.rel_path, actor);
+  }
+  res.json(out);
+});
+
+workerInstallRouter.post('/drive/delete', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const actor = String(req.body?.actor || 'worker').trim() || 'worker';
+  const out = deleteWorkerFile({
+    relPath: String(req.body?.relPath || ''),
+    actor,
+    expectedVersion:
+      req.body?.expectedVersion !== undefined && req.body?.expectedVersion !== null
+        ? Number(req.body.expectedVersion)
+        : null,
+  });
+  if (!out.ok) {
+    res.status('conflict' in out && out.conflict ? 409 : 400).json(out);
+    return;
+  }
+  workerHub.broadcastDriveChanged(out.seq, out.file.rel_path, actor);
+  res.json(out);
+});
+
+workerInstallRouter.post('/drive/pull-url', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const out = createPresignedShareLink({
+    relPath: String(req.body?.relPath || ''),
+    expiresHours: 1,
+    download: true,
+  });
+  if (!out.ok) {
+    res.status(404).json(out);
+    return;
+  }
+  res.json(out);
+});
+
+workerInstallRouter.post('/drive/peer-status', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const peer = recordWorkerPeerStatus({
+    agentId: String(req.body?.agentId || 'worker'),
+    syncDir: String(req.body?.syncDir || ''),
+    lastSeq: Number(req.body?.lastSeq || 0),
+    fileCount: Number(req.body?.fileCount || 0),
+    pendingUploads: Number(req.body?.pendingUploads || 0),
+    lastError: typeof req.body?.lastError === 'string' ? req.body.lastError : null,
+  });
+  res.json({ ok: true, peer });
+});
+
 workerInstallRouter.post(
   '/files',
   express.raw({ type: 'application/octet-stream', limit: '26mb' }),
@@ -3728,4 +4291,134 @@ echo "Updated and restarted Relay worker for \$AGENT_ID."
 
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   res.send(script);
+});
+
+// ---------- Studio Drive Worker Sync API (/worker/drive/*) ----------
+
+workerInstallRouter.get('/drive/config', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const st = getStudioDriveStatus();
+  res.json({
+    enabled: st.enabled,
+    configured: st.configured,
+    rootDir: st.root_dir,
+    maxAutoSyncMb: st.max_auto_sync_mb,
+    latestSeq: st.latest_seq,
+  });
+});
+
+workerInstallRouter.get('/drive/changes', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const since = Math.max(0, Number(req.query.since || 0) || 0);
+  res.json(listWorkerDriveChanges(since));
+});
+
+workerInstallRouter.post('/drive/presign-upload', async (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  try {
+    const out = await presignWorkerUpload({
+      relPath: String(req.body?.relPath || ''),
+      sha256: String(req.body?.sha256 || ''),
+      size: Number(req.body?.size || 0),
+      contentType: typeof req.body?.contentType === 'string' ? req.body.contentType : undefined,
+    });
+    if (!out.ok) {
+      res.status(400).json(out);
+      return;
+    }
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: (err as Error).message });
+  }
+});
+
+workerInstallRouter.post('/drive/commit', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const actor = String(req.body?.actor || 'worker').trim() || 'worker';
+  const out = commitWorkerFile({
+    relPath: String(req.body?.relPath || ''),
+    sha256: String(req.body?.sha256 || ''),
+    size: Number(req.body?.size || 0),
+    mtimeMs: Number(req.body?.mtimeMs || Date.now()),
+    actor,
+    expectedVersion:
+      req.body?.expectedVersion !== undefined && req.body?.expectedVersion !== null
+        ? Number(req.body.expectedVersion)
+        : null,
+  });
+  if (!out.ok) {
+    res.status(out.conflict ? 409 : 400).json(out);
+    return;
+  }
+  if (!out.unchanged) {
+    workerHub.broadcastDriveChanged(out.seq, out.file.rel_path, actor);
+  }
+  res.json(out);
+});
+
+workerInstallRouter.post('/drive/delete', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const actor = String(req.body?.actor || 'worker').trim() || 'worker';
+  const out = deleteWorkerFile({
+    relPath: String(req.body?.relPath || ''),
+    actor,
+    expectedVersion:
+      req.body?.expectedVersion !== undefined && req.body?.expectedVersion !== null
+        ? Number(req.body.expectedVersion)
+        : null,
+  });
+  if (!out.ok) {
+    res.status('conflict' in out && out.conflict ? 409 : 400).json(out);
+    return;
+  }
+  workerHub.broadcastDriveChanged(out.seq, out.file.rel_path, actor);
+  res.json(out);
+});
+
+workerInstallRouter.post('/drive/pull-url', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const out = createPresignedShareLink({
+    relPath: String(req.body?.relPath || ''),
+    expiresHours: 1,
+    download: true,
+  });
+  if (!out.ok) {
+    res.status(404).json(out);
+    return;
+  }
+  res.json(out);
+});
+
+workerInstallRouter.post('/drive/peer-status', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const peer = recordWorkerPeerStatus({
+    agentId: String(req.body?.agentId || 'worker'),
+    syncDir: String(req.body?.syncDir || ''),
+    lastSeq: Number(req.body?.lastSeq || 0),
+    fileCount: Number(req.body?.fileCount || 0),
+    pendingUploads: Number(req.body?.pendingUploads || 0),
+    lastError: typeof req.body?.lastError === 'string' ? req.body.lastError : null,
+  });
+  res.json({ ok: true, peer });
 });
