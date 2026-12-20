@@ -27,6 +27,7 @@ import type {
   StudioDigest,
   StudioDriveFile,
   StudioDriveStatus,
+  StudioBackupsStatus,
   StudioRule,
   UsageAnalyticsReport,
 } from '@shared/types';
@@ -89,6 +90,8 @@ export function StudioView({
   const [macQuotas, setMacQuotas] = useState<MacQuotaStatus[]>([]);
   const [usageLoading, setUsageLoading] = useState(false);
   const [driveSwitching, setDriveSwitching] = useState(false);
+  const [backupsStatus, setBackupsStatus] = useState<StudioBackupsStatus | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
 
   // Studio Drive (R2)
   const [driveStatus, setDriveStatus] = useState<StudioDriveStatus | null>(null);
@@ -159,12 +162,14 @@ export function StudioView({
     async (includeDeleted = driveShowDeleted) => {
       setDriveLoading(true);
       try {
-        const [stRes, filesRes] = await Promise.all([
+        const [stRes, filesRes, bkpRes] = await Promise.all([
           api.getDriveStatus(),
           api.listDriveFiles({ includeDeleted, limit: 200 }),
+          api.getBackupsStatus().catch(() => ({ backups: null })),
         ]);
         setDriveStatus(stRes.drive);
         setDriveFiles(filesRes.files || []);
+        if (bkpRes.backups) setBackupsStatus(bkpRes.backups);
         if (stRes.drive.account_id) setDriveAccountId(stRes.drive.account_id);
         if (stRes.drive.bucket) setDriveBucket(stRes.drive.bucket);
         if (stRes.drive.root_dir) setDriveRootDir(stRes.drive.root_dir);
@@ -1715,6 +1720,120 @@ export function StudioView({
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {/* Private One-Way Per-Mac Desktop & Hub DB Backups */}
+              {driveStatus?.configured && (
+                <div style={{ border: '1px solid var(--rule)', borderRadius: 14, padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div>
+                      <div className="r-mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                        PRIVATE ONE-WAY BACKUPS TO R2 (NEVER SYNCED TO OTHER MACS)
+                      </div>
+                      <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 2 }}>
+                        Backs up each agent&apos;s ~/Desktop/&lt;Agent&gt; (including Private/) every 6h and Relay&apos;s relay.db daily.
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="r-btn-secondary"
+                        disabled={backupBusy}
+                        onClick={async () => {
+                          setBackupBusy(true);
+                          try {
+                            const res = await api.runHubBackup();
+                            setBackupsStatus(res.backups);
+                            onNotify('Relay Hub database snapshot uploaded to R2');
+                          } catch (err) {
+                            onNotify((err as Error).message);
+                          } finally {
+                            setBackupBusy(false);
+                          }
+                        }}
+                      >
+                        <span className="lbl">{backupBusy ? 'Backing up…' : 'Back up Hub DB'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="r-btn-secondary"
+                        disabled={backupBusy}
+                        onClick={async () => {
+                          setBackupBusy(true);
+                          try {
+                            await api.triggerAgentBackups();
+                            onNotify('Triggered private Desktop backups on all connected Macs');
+                            setTimeout(() => void loadDrive(driveShowDeleted), 4000);
+                          } catch (err) {
+                            onNotify((err as Error).message);
+                          } finally {
+                            setBackupBusy(false);
+                          }
+                        }}
+                      >
+                        <span className="lbl">Back up all Macs now</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Hub DB Snapshot Row */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '8px 0', borderTop: '1px solid var(--rule)', fontSize: 13 }}>
+                    <div>
+                      <div style={{ fontWeight: 500 }}>M2 Pro Hub · relay.db</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                        {backupsStatus?.hub_snapshots?.[0]
+                          ? `${backupsStatus.hub_snapshots[0].r2_key} · ${(backupsStatus.hub_snapshots[0].size_bytes / 1024).toFixed(1)} KB`
+                          : 'No snapshot yet'}
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                      {backupsStatus?.hub_snapshots?.[0]
+                        ? new Date(backupsStatus.hub_snapshots[0].created_at).toLocaleString()
+                        : 'Pending'}
+                    </div>
+                  </div>
+
+                  {/* Agent Desktop Backup Rows */}
+                  {backupsStatus && backupsStatus.agents.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {backupsStatus.agents.map((a) => (
+                        <div
+                          key={a.agent_id}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 12,
+                            padding: '8px 0',
+                            borderTop: '1px solid var(--rule)',
+                            fontSize: 13,
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontWeight: 500 }}>
+                              {a.agent_id}
+                              {a.includes_private ? (
+                                <span style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 400 }}> · Private/ included</span>
+                              ) : null}
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>{a.source_dir}</div>
+                          </div>
+                          <div style={{ textAlign: 'right', fontSize: 12, color: a.last_error ? 'var(--red)' : 'var(--muted)' }}>
+                            <div>
+                              {a.file_count} files ({(a.total_bytes / (1024 * 1024)).toFixed(1)} MB)
+                              {a.uploaded_last_run > 0 ? ` · ${a.uploaded_last_run} new` : ''}
+                            </div>
+                            <div>{a.last_error || (a.last_backup_at ? new Date(a.last_backup_at).toLocaleString() : '')}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 12.5, color: 'var(--muted)', borderTop: '1px solid var(--rule)', paddingTop: 8 }}>
+                      No Mac Desktop backups recorded yet. Click &ldquo;Back up all Macs now&rdquo; or wait for the automatic 6-hour pass.
+                    </div>
+                  )}
                 </div>
               )}
 

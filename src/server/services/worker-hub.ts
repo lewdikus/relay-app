@@ -216,6 +216,19 @@ class WorkerHub {
     }
   }
 
+  broadcastBackupNow(): void {
+    const msg = JSON.stringify({ type: 'backup.now' });
+    for (const ws of this.sockets.values()) {
+      if (ws.readyState === 1) {
+        try {
+          ws.send(msg);
+        } catch {
+          // ignore send failure
+        }
+      }
+    }
+  }
+
   broadcastDriveConfig(
     enabled: boolean,
     rootDir: string,

@@ -103,6 +103,12 @@ import {
   seedStudioDriveFromFolder,
   testSavedOrProvidedR2,
 } from '../services/studio-drive.js';
+import {
+  createAgentRestoreManifest,
+  getLatestHubBackupDownloadUrl,
+  getStudioBackupsStatus,
+  runHubDatabaseBackup,
+} from '../services/studio-backups.js';
 import { listStudioDriveFiles } from '../db/index.js';
 import {
   ensureDownloadedIfNeeded,
@@ -1477,4 +1483,42 @@ apiRouter.post('/drive/seed-from-dropbox', async (req, res) => {
     workerHub.broadcastDriveChanged(st.latest_seq, '*');
   }
   res.json({ result, drive: buildEnrichedDriveStatus() });
+});
+
+// ---------- Private One-Way Per-Mac & Hub DB Backups (/api/backups/*) ----------
+
+apiRouter.get('/backups/status', (_req, res) => {
+  res.json({ backups: getStudioBackupsStatus() });
+});
+
+apiRouter.post('/backups/run-hub', async (_req, res) => {
+  const out = await runHubDatabaseBackup();
+  if (!out.ok) {
+    res.status(400).json(out);
+    return;
+  }
+  res.json({ ...out, backups: getStudioBackupsStatus() });
+});
+
+apiRouter.post('/backups/trigger-agents', (_req, res) => {
+  workerHub.broadcastBackupNow();
+  res.json({ ok: true, triggered: true });
+});
+
+apiRouter.post('/backups/restore-manifest', (req, res) => {
+  const out = createAgentRestoreManifest(String(req.body?.agent_id || ''));
+  if (!out.ok) {
+    res.status(400).json(out);
+    return;
+  }
+  res.json(out);
+});
+
+apiRouter.get('/backups/hub-download', (_req, res) => {
+  const out = getLatestHubBackupDownloadUrl();
+  if (!out.ok) {
+    res.status(404).json(out);
+    return;
+  }
+  res.json(out);
 });

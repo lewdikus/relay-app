@@ -22,6 +22,7 @@ import type {
   StudioDigest,
   StudioDriveFile,
   StudioDriveStatus,
+  StudioBackupsStatus,
   MacQuotaStatus,
   StudioRule,
   UsageAnalyticsReport,
@@ -382,6 +383,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ target }),
     }),
+
+  getBackupsStatus: () => req<{ backups: StudioBackupsStatus }>('/api/backups/status'),
+
+  runHubBackup: () =>
+    req<{ ok: boolean; backups: StudioBackupsStatus }>('/api/backups/run-hub', {
+      method: 'POST',
+    }),
+
+  triggerAgentBackups: () =>
+    req<{ ok: boolean; triggered: boolean }>('/api/backups/trigger-agents', {
+      method: 'POST',
+    }),
+
+  getLatestHubBackupDownload: () =>
+    req<{ ok: boolean; downloadUrl: string; snapshot: { r2_key: string; size_bytes: number; created_at: string } }>(
+      '/api/backups/hub-download'
+    ),
 
   createRule: (body: {
     scope: 'studio' | 'client';

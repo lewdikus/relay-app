@@ -23,6 +23,11 @@ import {
   presignWorkerUpload,
   recordWorkerPeerStatus,
 } from '../services/studio-drive.js';
+import {
+  commitAgentBackupFile,
+  presignAgentBackupUpload,
+  recordAgentBackupStatus,
+} from '../services/studio-backups.js';
 import type { ItemOptionInput } from '../../shared/types.js';
 
 export const workerInstallRouter = Router();
@@ -1312,6 +1317,8 @@ function connect() {
       applyStudioDriveConfig(msg);
     } else if (msg.type === 'drive.changed') {
       scheduleStudioDriveSync('ws');
+    } else if (msg.type === 'backup.now') {
+      void runDesktopBackupPass('ws');
     } else if (msg.type === 'error') {
       console.error(\`[worker:\${config.agentId}] Hub rejected registration: \${msg.error}\`);
     } else if (msg.type === 'task.dispatch') {
@@ -2307,6 +2314,137 @@ async function runStudioDriveSyncPass(_reason) {
 setInterval(() => {
   if (driveCfg.enabled) scheduleStudioDriveSync('poll');
 }, 8000);
+
+// ---------- Private One-Way Agent Desktop Backup to R2 (includes Private/) ----------
+const BACKUP_STATE_PATH = path.join(os.homedir(), '.relay-worker', 'backup-state.json');
+const BACKUP_EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.cache', '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.Trash', '_cache', '_tmp']);
+const BACKUP_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+const BACKUP_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.wal', '.shm', '.pyc']);
+const BACKUP_MAX_FILE_BYTES = 100 * 1024 * 1024;
+let backupRunning = false;
+
+function loadBackupState() {
+  try {
+    if (!fs.existsSync(BACKUP_STATE_PATH)) return { files: {} };
+    const parsed = JSON.parse(fs.readFileSync(BACKUP_STATE_PATH, 'utf8'));
+    return { files: parsed && typeof parsed.files === 'object' && parsed.files ? parsed.files : {} };
+  } catch {
+    return { files: {} };
+  }
+}
+
+function saveBackupState(st) {
+  try {
+    fs.mkdirSync(path.dirname(BACKUP_STATE_PATH), { recursive: true });
+    const tmp = BACKUP_STATE_PATH + '.tmp.' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(st));
+    fs.renameSync(tmp, BACKUP_STATE_PATH);
+  } catch {}
+}
+
+function walkDesktopBackupFiles(rootDir) {
+  const found = [];
+  if (!rootDir || !fs.existsSync(rootDir)) return found;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const abs = path.join(dir, ent.name);
+      const rel = path.relative(rootDir, abs).replace(/\\\\/g, '/');
+      if (ent.isDirectory()) {
+        if (BACKUP_EXCLUDED_DIRS.has(ent.name)) continue;
+        // Include .claude (agent settings) and Private/, skip other hidden dirs
+        if (ent.name.startsWith('.') && ent.name !== '.claude') continue;
+        stack.push(abs);
+      } else if (ent.isFile()) {
+        if (BACKUP_EXCLUDED_FILES.has(ent.name) || ent.name.startsWith('._') || ent.name.startsWith('~$')) continue;
+        const ext = path.extname(ent.name).toLowerCase();
+        if (BACKUP_EXCLUDED_EXTS.has(ext)) continue;
+        try {
+          const st = fs.statSync(abs);
+          if (st.size <= BACKUP_MAX_FILE_BYTES) {
+            found.push({ rel, abs, size: st.size, mtimeMs: Math.floor(st.mtimeMs) });
+          }
+        } catch {}
+      }
+    }
+  }
+  return found;
+}
+
+async function runDesktopBackupPass(_reason) {
+  if (backupRunning) return;
+  const sourceDir = expandHome(config.workingDir || '');
+  if (!sourceDir || !fs.existsSync(sourceDir)) return;
+  backupRunning = true;
+  let uploaded = 0;
+  let totalBytes = 0;
+  let lastError = null;
+  try {
+    const state = loadBackupState();
+    const files = walkDesktopBackupFiles(sourceDir);
+    for (const f of files) {
+      totalBytes += f.size;
+      const tracked = state.files[f.rel];
+      if (tracked && tracked.size === f.size && tracked.mtimeMs === f.mtimeMs) continue;
+      let sha = '';
+      try { sha = sha256FileSync(f.abs); } catch { continue; }
+      if (tracked && tracked.sha256 === sha) {
+        tracked.mtimeMs = f.mtimeMs;
+        continue;
+      }
+      const pre = await hubJsonRequest('POST', '/worker/backup/presign', {
+        agentId: config.agentId || 'worker',
+        relPath: f.rel,
+        sha256: sha,
+        size: f.size,
+      });
+      if (pre.status !== 200 || !pre.data || !pre.data.ok) {
+        lastError = (pre.data && pre.data.error) || ('backup presign HTTP ' + pre.status);
+        continue;
+      }
+      if (!pre.data.alreadyExists && pre.data.uploadUrl) {
+        const putRes = await httpPutFile(pre.data.uploadUrl, f.abs, pre.data.contentType);
+        if (!putRes.ok) {
+          lastError = 'backup R2 PUT HTTP ' + putRes.status;
+          continue;
+        }
+      }
+      const com = await hubJsonRequest('POST', '/worker/backup/commit', {
+        agentId: config.agentId || 'worker',
+        relPath: f.rel,
+        sha256: sha,
+        size: f.size,
+        mtimeMs: f.mtimeMs,
+      });
+      if (com.status === 200 && com.data && com.data.ok) {
+        state.files[f.rel] = { sha256: sha, size: f.size, mtimeMs: f.mtimeMs };
+        uploaded++;
+      }
+    }
+    saveBackupState(state);
+    await hubJsonRequest('POST', '/worker/backup/status', {
+      agentId: config.agentId || 'worker',
+      sourceDir,
+      fileCount: files.length,
+      totalBytes,
+      uploadedLastRun: uploaded,
+      includesPrivate: true,
+      lastError,
+    }).catch(() => {});
+  } catch (err) {
+    lastError = err && err.message ? err.message : String(err);
+    console.error(\`[worker:\${config.agentId}] Desktop backup error:\`, lastError);
+  } finally {
+    backupRunning = false;
+  }
+}
+
+setTimeout(() => void runDesktopBackupPass('startup'), 90_000);
+setInterval(() => void runDesktopBackupPass('interval'), 6 * 3600 * 1000);
 
 syncSkillsRepo();
 setInterval(syncSkillsRepo, 30 * 60 * 1000);
@@ -3891,6 +4029,129 @@ def drive_sync_once():
         DRIVE_LOCK.release()
 
 
+BACKUP_STATE_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "backup-state.json")
+BACKUP_EXCLUDED_DIRS = {".git", "node_modules", ".cache", "__pycache__", ".venv", "venv", ".next", ".nuxt", ".Trash", "_cache", "_tmp"}
+BACKUP_EXCLUDED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+BACKUP_EXCLUDED_EXTS = {".tmp", ".part", ".crdownload", ".wal", ".shm", ".pyc"}
+BACKUP_MAX_FILE_BYTES = 100 * 1024 * 1024
+BACKUP_WAKE = threading.Event()
+BACKUP_LOCK = threading.Lock()
+
+
+def backup_load_state():
+    try:
+        if os.path.isfile(BACKUP_STATE_PATH):
+            with open(BACKUP_STATE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return {"files": data.get("files") if isinstance(data.get("files"), dict) else {}}
+    except Exception:
+        pass
+    return {"files": {}}
+
+
+def backup_save_state(st):
+    try:
+        os.makedirs(os.path.dirname(BACKUP_STATE_PATH), exist_ok=True)
+        tmp = f"{BACKUP_STATE_PATH}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        os.replace(tmp, BACKUP_STATE_PATH)
+    except Exception:
+        pass
+
+
+def desktop_backup_once():
+    if not BACKUP_LOCK.acquire(blocking=False):
+        return
+    agent_id = CONFIG.get("agentId", "agent")
+    source_dir = expand_home(CONFIG.get("workingDir") or "")
+    if not source_dir or not os.path.isdir(source_dir):
+        BACKUP_LOCK.release()
+        return
+    uploaded = 0
+    total_bytes = 0
+    file_count = 0
+    last_error = None
+    try:
+        state = backup_load_state()
+        for dp, dirnames, filenames in os.walk(source_dir):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in BACKUP_EXCLUDED_DIRS and (not d.startswith(".") or d == ".claude")
+            ]
+            for fn in filenames:
+                if fn in BACKUP_EXCLUDED_FILES or fn.startswith("._") or fn.startswith("~$"):
+                    continue
+                if os.path.splitext(fn)[1].lower() in BACKUP_EXCLUDED_EXTS:
+                    continue
+                abs_p = os.path.join(dp, fn)
+                if os.path.islink(abs_p):
+                    continue
+                try:
+                    st = os.stat(abs_p)
+                except Exception:
+                    continue
+                if st.st_size > BACKUP_MAX_FILE_BYTES:
+                    continue
+                rel = os.path.relpath(abs_p, source_dir).replace("\\\\", "/")
+                mtime_ms = int(st.st_mtime * 1000)
+                file_count += 1
+                total_bytes += st.st_size
+                tracked = state["files"].get(rel)
+                if tracked and tracked.get("size") == st.st_size and tracked.get("mtimeMs") == mtime_ms:
+                    continue
+                try:
+                    sha = drive_sha256_file(abs_p)
+                except Exception:
+                    continue
+                if tracked and tracked.get("sha256") == sha:
+                    tracked["mtimeMs"] = mtime_ms
+                    continue
+                pcode, pdata = drive_hub_json("POST", "/worker/backup/presign", {
+                    "agentId": agent_id, "relPath": rel, "sha256": sha, "size": st.st_size,
+                })
+                if pcode != 200 or not isinstance(pdata, dict) or not pdata.get("ok"):
+                    last_error = (pdata or {}).get("error") or f"backup presign HTTP {pcode}"
+                    continue
+                if not pdata.get("alreadyExists") and pdata.get("uploadUrl"):
+                    ok_put, put_status = drive_http_put(pdata["uploadUrl"], abs_p, pdata.get("contentType"))
+                    if not ok_put:
+                        last_error = f"backup R2 PUT HTTP {put_status}"
+                        continue
+                ccode, cdata = drive_hub_json("POST", "/worker/backup/commit", {
+                    "agentId": agent_id, "relPath": rel, "sha256": sha, "size": st.st_size, "mtimeMs": mtime_ms,
+                })
+                if ccode == 200 and isinstance(cdata, dict) and cdata.get("ok"):
+                    state["files"][rel] = {"sha256": sha, "size": st.st_size, "mtimeMs": mtime_ms}
+                    uploaded += 1
+        backup_save_state(state)
+        try:
+            drive_hub_json("POST", "/worker/backup/status", {
+                "agentId": agent_id,
+                "sourceDir": source_dir,
+                "fileCount": file_count,
+                "totalBytes": total_bytes,
+                "uploadedLastRun": uploaded,
+                "includesPrivate": True,
+                "lastError": last_error,
+            })
+        except Exception:
+            pass
+    except Exception as exc:
+        print(f"[worker:{agent_id}] Desktop backup error: {exc}", file=sys.stderr, flush=True)
+    finally:
+        BACKUP_LOCK.release()
+
+
+def start_desktop_backup_loop():
+    BACKUP_WAKE.wait(timeout=90.0)
+    while True:
+        BACKUP_WAKE.clear()
+        desktop_backup_once()
+        BACKUP_WAKE.wait(timeout=6 * 3600.0)
+
+
 def start_studio_drive_loop():
     while True:
         DRIVE_WAKE.wait(timeout=8.0)
@@ -3905,6 +4166,7 @@ def main():
     retry = 1.5
     threading.Thread(target=start_helper_message_pump, daemon=True).start()
     threading.Thread(target=start_studio_drive_loop, daemon=True).start()
+    threading.Thread(target=start_desktop_backup_loop, daemon=True).start()
 
     while True:
         ws = None
@@ -3980,6 +4242,8 @@ def main():
                     drive_apply_config(msg)
                 elif mtype == "drive.changed":
                     DRIVE_WAKE.set()
+                elif mtype == "backup.now":
+                    BACKUP_WAKE.set()
                 elif mtype == "error":
                     print(f"[worker:{agent_id}] Hub rejected registration: {msg.get('error')}", file=sys.stderr, flush=True)
                 elif mtype == "task.dispatch":
@@ -5000,4 +5264,64 @@ workerInstallRouter.post('/drive/peer-status', (req, res) => {
     lastError: typeof req.body?.lastError === 'string' ? req.body.lastError : null,
   });
   res.json({ ok: true, peer });
+});
+
+// ---------- Private One-Way Agent Desktop Backup API (/worker/backup/*) ----------
+
+workerInstallRouter.post('/backup/presign', async (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  try {
+    const out = await presignAgentBackupUpload({
+      agentId: String(req.body?.agentId || ''),
+      relPath: String(req.body?.relPath || ''),
+      sha256: String(req.body?.sha256 || ''),
+      size: Number(req.body?.size || 0),
+    });
+    if (!out.ok) {
+      res.status(400).json(out);
+      return;
+    }
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: (err as Error).message });
+  }
+});
+
+workerInstallRouter.post('/backup/commit', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const out = commitAgentBackupFile({
+    agentId: String(req.body?.agentId || ''),
+    relPath: String(req.body?.relPath || ''),
+    sha256: String(req.body?.sha256 || ''),
+    size: Number(req.body?.size || 0),
+    mtimeMs: Number(req.body?.mtimeMs || Date.now()),
+  });
+  if (!out.ok) {
+    res.status(400).json(out);
+    return;
+  }
+  res.json(out);
+});
+
+workerInstallRouter.post('/backup/status', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const status = recordAgentBackupStatus({
+    agentId: String(req.body?.agentId || ''),
+    sourceDir: String(req.body?.sourceDir || ''),
+    fileCount: Number(req.body?.fileCount || 0),
+    totalBytes: Number(req.body?.totalBytes || 0),
+    uploadedLastRun: Number(req.body?.uploadedLastRun || 0),
+    includesPrivate: req.body?.includesPrivate !== false,
+    lastError: typeof req.body?.lastError === 'string' ? req.body.lastError : null,
+  });
+  res.json({ ok: true, status });
 });

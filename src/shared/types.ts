@@ -810,3 +810,30 @@ export interface StudioDriveStatus {
   using_studio_drive?: boolean;
   dropbox_backup_dir?: string;
 }
+
+export interface AgentBackupStatus {
+  agent_id: string;
+  source_dir: string;
+  file_count: number;
+  total_bytes: number;
+  uploaded_last_run: number;
+  includes_private: boolean;
+  last_backup_at: string | null;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface HubBackupSnapshot {
+  id: number;
+  r2_key: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+}
+
+export interface StudioBackupsStatus {
+  configured: boolean;
+  bucket: string;
+  agents: AgentBackupStatus[];
+  hub_snapshots: HubBackupSnapshot[];
+}

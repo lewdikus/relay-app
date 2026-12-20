@@ -35,6 +35,8 @@ import type {
   StudioDrivePeer,
   StudioDriveRevision,
   StudioDriveSyncMode,
+  AgentBackupStatus,
+  HubBackupSnapshot,
   StudioRule,
   TemplateStageSpec,
   TurnStatus,
@@ -385,6 +387,37 @@ export function initDb(): void {
       last_sync_at TEXT,
       last_error TEXT,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS studio_agent_backups (
+      agent_id TEXT PRIMARY KEY,
+      source_dir TEXT NOT NULL DEFAULT '',
+      file_count INTEGER NOT NULL DEFAULT 0,
+      total_bytes INTEGER NOT NULL DEFAULT 0,
+      uploaded_last_run INTEGER NOT NULL DEFAULT 0,
+      includes_private INTEGER NOT NULL DEFAULT 1,
+      last_backup_at TEXT,
+      last_error TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS studio_backup_files (
+      agent_id TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      r2_key TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      size INTEGER NOT NULL DEFAULT 0,
+      mtime_ms INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (agent_id, rel_path)
+    );
+
+    CREATE TABLE IF NOT EXISTS studio_hub_backups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      r2_key TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      sha256 TEXT NOT NULL,
+      created_at TEXT NOT NULL
     );
   `);
 
@@ -3610,4 +3643,178 @@ export function listStudioDrivePeers(): StudioDrivePeer[] {
     .prepare('SELECT * FROM studio_drive_peers ORDER BY agent_id ASC')
     .all() as Record<string, unknown>[];
   return rows.map(mapDrivePeer);
+}
+
+// ---------- Private One-Way Per-Mac & Hub DB Backups ----------
+
+export function getAgentBackupFile(
+  agentId: string,
+  relPath: string
+): { agent_id: string; rel_path: string; r2_key: string; sha256: string; size: number; mtime_ms: number; updated_at: string } | null {
+  const row = db
+    .prepare('SELECT * FROM studio_backup_files WHERE agent_id = ? AND rel_path = ?')
+    .get(agentId.toLowerCase(), relPath) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    agent_id: String(row.agent_id),
+    rel_path: String(row.rel_path),
+    r2_key: String(row.r2_key),
+    sha256: String(row.sha256),
+    size: Number(row.size || 0),
+    mtime_ms: Number(row.mtime_ms || 0),
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function upsertAgentBackupFile(input: {
+  agent_id: string;
+  rel_path: string;
+  r2_key: string;
+  sha256: string;
+  size: number;
+  mtime_ms: number;
+}): void {
+  const now = nowIso();
+  db.prepare(`
+    INSERT INTO studio_backup_files (agent_id, rel_path, r2_key, sha256, size, mtime_ms, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(agent_id, rel_path) DO UPDATE SET
+      r2_key = excluded.r2_key,
+      sha256 = excluded.sha256,
+      size = excluded.size,
+      mtime_ms = excluded.mtime_ms,
+      updated_at = excluded.updated_at
+  `).run(
+    input.agent_id.toLowerCase(),
+    input.rel_path,
+    input.r2_key,
+    input.sha256,
+    Math.max(0, Math.floor(input.size || 0)),
+    Math.floor(input.mtime_ms || 0),
+    now
+  );
+}
+
+export function listAgentBackupFiles(agentId: string): Array<{
+  rel_path: string;
+  r2_key: string;
+  sha256: string;
+  size: number;
+  mtime_ms: number;
+}> {
+  const rows = db
+    .prepare('SELECT rel_path, r2_key, sha256, size, mtime_ms FROM studio_backup_files WHERE agent_id = ? ORDER BY rel_path ASC')
+    .all(agentId.toLowerCase()) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    rel_path: String(r.rel_path),
+    r2_key: String(r.r2_key),
+    sha256: String(r.sha256),
+    size: Number(r.size || 0),
+    mtime_ms: Number(r.mtime_ms || 0),
+  }));
+}
+
+export function upsertAgentBackupStatus(input: {
+  agent_id: string;
+  source_dir: string;
+  file_count: number;
+  total_bytes: number;
+  uploaded_last_run: number;
+  includes_private?: boolean;
+  last_error?: string | null;
+}): AgentBackupStatus {
+  const now = nowIso();
+  const id = input.agent_id.toLowerCase();
+  db.prepare(`
+    INSERT INTO studio_agent_backups (
+      agent_id, source_dir, file_count, total_bytes, uploaded_last_run, includes_private, last_backup_at, last_error, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(agent_id) DO UPDATE SET
+      source_dir = excluded.source_dir,
+      file_count = excluded.file_count,
+      total_bytes = excluded.total_bytes,
+      uploaded_last_run = excluded.uploaded_last_run,
+      includes_private = excluded.includes_private,
+      last_backup_at = excluded.last_backup_at,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at
+  `).run(
+    id,
+    input.source_dir || '',
+    Math.max(0, Math.floor(input.file_count || 0)),
+    Math.max(0, Math.floor(input.total_bytes || 0)),
+    Math.max(0, Math.floor(input.uploaded_last_run || 0)),
+    input.includes_private === false ? 0 : 1,
+    now,
+    input.last_error ?? null,
+    now
+  );
+  const row = db
+    .prepare('SELECT * FROM studio_agent_backups WHERE agent_id = ?')
+    .get(id) as Record<string, unknown>;
+  return {
+    agent_id: String(row.agent_id),
+    source_dir: String(row.source_dir || ''),
+    file_count: Number(row.file_count || 0),
+    total_bytes: Number(row.total_bytes || 0),
+    uploaded_last_run: Number(row.uploaded_last_run || 0),
+    includes_private: Boolean(row.includes_private),
+    last_backup_at: row.last_backup_at ? String(row.last_backup_at) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    updated_at: String(row.updated_at),
+  };
+}
+
+export function listAgentBackupStatuses(): AgentBackupStatus[] {
+  const rows = db
+    .prepare('SELECT * FROM studio_agent_backups ORDER BY agent_id ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map((row) => ({
+    agent_id: String(row.agent_id),
+    source_dir: String(row.source_dir || ''),
+    file_count: Number(row.file_count || 0),
+    total_bytes: Number(row.total_bytes || 0),
+    uploaded_last_run: Number(row.uploaded_last_run || 0),
+    includes_private: Boolean(row.includes_private),
+    last_backup_at: row.last_backup_at ? String(row.last_backup_at) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    updated_at: String(row.updated_at),
+  }));
+}
+
+export function recordHubBackupSnapshot(input: {
+  r2_key: string;
+  size_bytes: number;
+  sha256: string;
+}): HubBackupSnapshot {
+  const now = nowIso();
+  const res = db
+    .prepare(
+      'INSERT INTO studio_hub_backups (r2_key, size_bytes, sha256, created_at) VALUES (?, ?, ?, ?)'
+    )
+    .run(input.r2_key, Math.max(0, Math.floor(input.size_bytes || 0)), input.sha256, now);
+  // Keep latest 30 snapshot records
+  db.prepare(
+    'DELETE FROM studio_hub_backups WHERE id NOT IN (SELECT id FROM studio_hub_backups ORDER BY id DESC LIMIT 30)'
+  ).run();
+  return {
+    id: Number(res.lastInsertRowid),
+    r2_key: input.r2_key,
+    size_bytes: Math.max(0, Math.floor(input.size_bytes || 0)),
+    sha256: input.sha256,
+    created_at: now,
+  };
+}
+
+export function listHubBackupSnapshots(limit = 15): HubBackupSnapshot[] {
+  const rows = db
+    .prepare('SELECT * FROM studio_hub_backups ORDER BY id DESC LIMIT ?')
+    .all(Math.max(1, Math.min(50, limit))) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: Number(r.id),
+    r2_key: String(r.r2_key),
+    size_bytes: Number(r.size_bytes || 0),
+    sha256: String(r.sha256),
+    created_at: String(r.created_at),
+  }));
 }
