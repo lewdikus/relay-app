@@ -352,6 +352,30 @@ interface PlanOutput {
   }>;
 }
 
+function normalizeStageWriteScope(
+  project: Pick<ProjectRecord, 'folder_path'>,
+  rawScope: string | null | undefined,
+  position: number,
+  fallbackSubdir: string
+): string {
+  const trimmed = String(rawScope || '').trim();
+  const folder = String(project.folder_path || '').replace(/^clients\//i, '').replace(/^\/+|\/+$/g, '');
+  if (!folder) return trimmed || fallbackSubdir;
+  const expectedPrefix = `Clients/${folder}/`;
+  if (trimmed.toLowerCase().startsWith(expectedPrefix.toLowerCase())) {
+    return trimmed;
+  }
+  const tail = trimmed
+    .replace(/^clients\//i, '')
+    .replace(/^projects\/[^/]+\//i, '')
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .pop();
+  const sub = slugify(tail || fallbackSubdir || 'stage') || 'stage';
+  const prefix = String(Math.max(1, position)).padStart(2, '0');
+  return `${expectedPrefix}Output/${prefix}-${sub}/`;
+}
+
 export async function planProject(projectId: string, revisionNote?: string): Promise<ProjectWithStages> {
   const project = getProject(projectId);
   if (!project) throw new Error('Project not found');
@@ -485,8 +509,14 @@ Available Agents: ${eligibleIds.join(', ')}${
     const stageTier = (Math.max(minTier, s.risk_tier ?? projectTier) as 0 | 1 | 2);
     const scopeFolder = slugify(ownerAgent?.title || owner || 'work');
     const defaultScope = project.folder_path
-      ? `Clients/${project.folder_path}/${scopeFolder}/`
+      ? `Clients/${project.folder_path}/Output/${String(idx + 1).padStart(2, '0')}-${scopeFolder}/`
       : `clients/${slug}/${scopeFolder}/`;
+    const normalizedWriteScope = normalizeStageWriteScope(
+      project,
+      s.write_scope,
+      idx + 1,
+      scopeFolder
+    );
     const stageRole = s.role || scopeFolder;
     const routed = pickStageRoute({
       role: stageRole,
@@ -517,7 +547,7 @@ Available Agents: ${eligibleIds.join(', ')}${
         s.effort === 'xhigh'
           ? 'high'
           : s.effort || routed.effort,
-      write_scope: s.write_scope || defaultScope,
+      write_scope: normalizedWriteScope || defaultScope,
       max_attempts: getSettings().max_attempts_default || 3,
       review_status: (stageTier === 2
         ? 'required'
@@ -3201,15 +3231,26 @@ function buildStageHandoffPrompt(
     );
   }
 
+  const effectiveWriteScope = normalizeStageWriteScope(
+    project,
+    stage.write_scope,
+    stage.position,
+    slugify(stage.title || stage.owner || 'stage')
+  );
   parts.push(
     ``,
     `## 1. Goal`,
     stage.description,
     ``,
     `## 2. Write Scope`,
-    stage.write_scope
-      ? `Primary write scope: ${stage.write_scope} (keep changes scoped cleanly; skip any folder starting with "_").`
-      : `Work inside the shared Clients folder in your domain scope (skip any folder starting with "_").`,
+    effectiveWriteScope
+      ? `Primary write scope: ${effectiveWriteScope} (inside your synced Dropbox Clients folder at $RELAY_CLIENTS_DIR — keep changes scoped cleanly and skip any folder starting with "_").`
+      : `Work inside the shared Dropbox Clients folder ($RELAY_CLIENTS_DIR) in your domain scope (skip any folder starting with "_").`,
+    ...(project.folder_path
+      ? [
+          `- Required for review and Hace upload: Save all deliverables, Hace HTML boards, images, audio sketches, and rendered videos inside Dropbox under ${effectiveWriteScope} (never only in a local Desktop folder), and list their Clients/... paths in your summary so Relay can verify and publish them to Hace automatically.`,
+        ]
+      : []),
     ``,
     `## 3. Deliverables & Acceptance Checks`,
     ...(stage.deliverables.length
