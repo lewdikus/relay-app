@@ -68,7 +68,7 @@ export function NeedsYouView({
   const [saveAsRule, setSaveAsRule] = useState(false);
   const [ruleScope, setRuleScope] = useState<'studio' | 'client'>('studio');
   const [ruleReviewBy, setRuleReviewBy] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busyItemIds, setBusyItemIds] = useState<Set<string>>(() => new Set());
   const [showFullReport, setShowFullReport] = useState(false);
   const [itemFiles, setItemFiles] = useState<DeliverableFile[]>([]);
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
@@ -98,6 +98,7 @@ export function NeedsYouView({
 
   const selectedWaiting =
     waiting.find((w) => w.id === selectedId) || waiting[0] || null;
+  const busy = Boolean(selectedWaiting && busyItemIds.has(selectedWaiting.id));
 
   useEffect(() => {
     if (selectedWaiting) {
@@ -137,7 +138,11 @@ export function NeedsYouView({
   }, [selectedWaiting?.id, selectedWaiting?.project_id, selectedWaiting?.stage_id]);
 
   const submitAnswer = async (item: NeedsYouItem, optionId: string, text?: string) => {
-    setBusy(true);
+    setBusyItemIds((prev) => {
+      const next = new Set(prev);
+      next.add(item.id);
+      return next;
+    });
     try {
       const proj = item.project_id ? projectMap.get(item.project_id) : null;
       const trimmed = text?.trim() || undefined;
@@ -166,7 +171,12 @@ export function NeedsYouView({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not send answer');
     } finally {
-      setBusy(false);
+      setBusyItemIds((prev) => {
+        if (!prev.has(item.id)) return prev;
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
     }
   };
 

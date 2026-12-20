@@ -3031,7 +3031,6 @@ export async function handleNeedsYouAnswer(params: {
           if (updatedBrief) {
             updateProject(project.id, { brief: updatedBrief });
           }
-          await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, 'Pre-flight answers');
           const firstStage = listStages(project.id).find(
             (s) => s.state === 'pending' || s.state === 'ready'
           );
@@ -3041,10 +3040,27 @@ export async function handleNeedsYouAnswer(params: {
               `Pre-flight inputs from Luke before Stage 1:\n${trimmedAnswerText}`
             );
           }
+          updateProject(project.id, { state: 'in_progress' });
+          void (async () => {
+            await syncPendingPlanFromFeedback(project.id, trimmedAnswerText, 'Pre-flight answers');
+            await startProjectPipeline(project.id);
+          })().catch((err) => {
+            console.error(`[orchestrator] startProjectPipeline failed for ${project.id}:`, err);
+          });
+        } else {
+          updateProject(project.id, { state: 'in_progress' });
+          void startProjectPipeline(project.id).catch((err) => {
+            console.error(`[orchestrator] startProjectPipeline failed for ${project.id}:`, err);
+          });
         }
-        await startProjectPipeline(project.id);
       } else if (params.option_id === 'revise' || (isCustomOption && trimmedAnswerText)) {
-        await planProject(project.id, trimmedAnswerText || 'Please refine the brief and stages.');
+        updateProject(project.id, { state: 'planning' });
+        void planProject(
+          project.id,
+          trimmedAnswerText || 'Please refine the brief and stages.'
+        ).catch((err) => {
+          console.error(`[orchestrator] planProject failed for ${project.id}:`, err);
+        });
       } else {
         updateProject(project.id, { state: 'paused' });
       }
