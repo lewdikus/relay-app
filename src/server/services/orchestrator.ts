@@ -1226,6 +1226,81 @@ const stageAutoFixCycleCounts = new Map<string, number>();
 const inFlightOrchestratorStages = new Set<string>();
 const alertedSilentTaskIds = new Set<string>();
 const deferredStageAsks = new Map<string, ParsedAgentAsk[]>();
+const stageProgressLineBuffers = new Map<string, { pending: string; hasStreamingStep: boolean }>();
+
+// eslint-disable-next-line no-control-regex
+const STAGE_ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function cleanStageStepLine(raw: string): string {
+  const cleaned = raw
+    .replace(STAGE_ANSI_RE, '')
+    .replace(/^\[[^\]]+\]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (/^[-=_*#•·~.\s`]+$/.test(cleaned)) return '';
+  if (cleaned.length <= 220) return cleaned;
+  const slice = cleaned.slice(0, 220);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace >= 130 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,;:\-]+$/, '').trim()}…`;
+}
+
+function appendStageProgressStepChunk(stageId: string, chunk: string): void {
+  const normalized = chunk.replace(/\r\n?/g, '\n');
+  const buf = stageProgressLineBuffers.get(stageId) || { pending: '', hasStreamingStep: false };
+  const combined = buf.pending + normalized;
+  const parts = combined.split('\n');
+  const completeLines = parts.slice(0, -1);
+  buf.pending = parts[parts.length - 1] || '';
+
+  const cur = getStage(stageId);
+  if (!cur) {
+    stageProgressLineBuffers.set(stageId, buf);
+    return;
+  }
+
+  const steps = [...(cur.steps || [])];
+  let changed = false;
+
+  for (const rawLine of completeLines) {
+    const text = cleanStageStepLine(rawLine);
+    if (text) {
+      if (buf.hasStreamingStep && steps.length > 0) {
+        steps[steps.length - 1] = { ...steps[steps.length - 1], text };
+        buf.hasStreamingStep = false;
+      } else {
+        steps.push({ time: shortClock(), text });
+      }
+      changed = true;
+    } else if (buf.hasStreamingStep) {
+      buf.hasStreamingStep = false;
+    }
+  }
+
+  const tailText = cleanStageStepLine(buf.pending);
+  if (tailText) {
+    if (buf.hasStreamingStep && steps.length > 0) {
+      if (steps[steps.length - 1].text !== tailText) {
+        steps[steps.length - 1] = { ...steps[steps.length - 1], text: tailText };
+        changed = true;
+      }
+    } else {
+      steps.push({ time: shortClock(), text: tailText });
+      buf.hasStreamingStep = true;
+      changed = true;
+    }
+  }
+
+  stageProgressLineBuffers.set(stageId, buf);
+  if (changed) {
+    updateStage(stageId, { steps: steps.slice(-20) });
+  }
+}
+
+function clearStageProgressBuffer(stageId: string): void {
+  stageProgressLineBuffers.delete(stageId);
+}
 
 function customAnswerApprovesStage(text: string): boolean {
   const t = text.trim();
@@ -1549,18 +1624,7 @@ export async function runStage(
   const callbacks = {
     onProgress: (chunk: string) => {
       appendStageLog(stage.id, chunk);
-      const cleanLine = chunk
-        .replace(/^\[[^\]]+\]\s*/, '')
-        .trim()
-        .split('\n')[0]
-        ?.slice(0, 140);
-      if (cleanLine) {
-        const cur = getStage(stage.id);
-        if (cur) {
-          const steps = [...(cur.steps || []), { time: shortClock(), text: cleanLine }].slice(-20);
-          updateStage(stage.id, { steps });
-        }
-      }
+      appendStageProgressStepChunk(stage.id, chunk);
       eventBus.publish({ type: 'stage.log', projectId: project.id, stageId: stage.id, chunk });
     },
     onAsk: (ask: ParsedAgentAsk) => {
@@ -1586,11 +1650,13 @@ export async function runStage(
     },
     onError: (errMsg: string, exitCode?: number | null) => {
       deferredStageAsks.delete(stage.id);
+  clearStageProgressBuffer(stage.id);
       failStageExecution(project.id, stage.id, errMsg, exitCode);
     },
   };
 
   deferredStageAsks.delete(stage.id);
+  clearStageProgressBuffer(stage.id);
 
   const stageResourceLocks = inferStageResourceLocks(freshStage);
   const dispatched = workerHub.dispatch(
@@ -2052,6 +2118,7 @@ async function finishStageExecutionAsync(
   const allInlineAsks = rawExtracted.asks.length > 0 ? rawExtracted.asks : summaryExtracted.asks;
   const bufferedAsks = deferredStageAsks.get(stage.id) || [];
   deferredStageAsks.delete(stage.id);
+  clearStageProgressBuffer(stage.id);
   const pendingAsksToCreate: ParsedAgentAsk[] = [...bufferedAsks, ...allInlineAsks];
 
   const summary = summaryExtracted.cleaned || `Finished ${stage.title.toLowerCase()}.`;

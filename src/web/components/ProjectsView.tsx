@@ -29,6 +29,7 @@ import type {
   StageRecord,
 } from '@shared/types';
 import { api, type DeliverableFile } from '../lib/api';
+import { getReadableStageSteps } from '../utils/steps';
 import { DeliverableIcon, FilePreviewModal } from './FilePreviewModal';
 import {
   agentDisplayName,
@@ -1862,24 +1863,32 @@ export function ProjectsView({
               >
                 <RelayMark size={16} flip />
                 <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--text)' }}>
-                    {openStage.steps[openStage.steps.length - 1]?.text || 'Working on stage'}
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
-                    Step {Math.max(1, openStage.steps.length)} of about 5
-                  </div>
-                  <div
-                    className="m-prog"
-                    style={
-                      {
-                        marginTop: 10,
-                        '--from': '15%',
-                        '--to': `${Math.min(90, Math.max(20, openStage.steps.length * 20))}%`,
-                      } as React.CSSProperties
-                    }
-                  >
-                    <i />
-                  </div>
+                  {(() => {
+                    const liveSteps = getReadableStageSteps(openStage, formatShortDate);
+                    const latestStep = liveSteps[liveSteps.length - 1]?.text || 'Working on stage';
+                    return (
+                      <>
+                        <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--text)', lineHeight: 1.3 }}>
+                          {stripMarkdown(latestStep)}
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
+                          Step {Math.max(1, liveSteps.length)} of about 5
+                        </div>
+                        <div
+                          className="m-prog"
+                          style={
+                            {
+                              marginTop: 10,
+                              '--from': '15%',
+                              '--to': `${Math.min(90, Math.max(20, liveSteps.length * 20))}%`,
+                            } as React.CSSProperties
+                          }
+                        >
+                          <i />
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
                 <button
                   type="button"
@@ -2558,19 +2567,7 @@ export function ProjectsView({
 
             {/* STEPS with times (Item #20: always show steps on running and finished stages) */}
             {(() => {
-              const displaySteps =
-                openStage.steps && openStage.steps.length > 0
-                  ? openStage.steps
-                  : openStage.started_at || openStage.completed_at
-                    ? [
-                        ...(openStage.started_at
-                          ? [{ time: formatShortDate(openStage.started_at), text: `Started ${openStage.title.toLowerCase()}` }]
-                          : []),
-                        ...(openStage.completed_at
-                          ? [{ time: formatShortDate(openStage.completed_at), text: `Finished ${openStage.title.toLowerCase()}` }]
-                          : []),
-                      ]
-                    : [];
+              const displaySteps = getReadableStageSteps(openStage, formatShortDate);
               if (displaySteps.length === 0) return null;
               return (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -2582,7 +2579,7 @@ export function ProjectsView({
                       listStyle: 'none',
                       display: 'flex',
                       flexDirection: 'column',
-                      gap: 6,
+                      gap: 10,
                     }}
                   >
                     {displaySteps.map((st, i) => (
@@ -2591,16 +2588,21 @@ export function ProjectsView({
                         className="m-line"
                         style={{
                           display: 'grid',
-                          gridTemplateColumns: '64px minmax(0,1fr)',
-                          gap: 12,
+                          gridTemplateColumns: '42px minmax(0,1fr)',
+                          gap: 10,
                           fontSize: 13,
-                          lineHeight: 1.35,
+                          lineHeight: 1.3,
                         }}
                       >
-                        <span className="r-date" style={{ paddingTop: 2 }}>
+                        <span
+                          className="r-date"
+                          style={{ paddingTop: 1, fontVariantNumeric: 'tabular-nums' }}
+                        >
                           {st.time}
                         </span>
-                        <span style={{ color: 'var(--text)' }}>{stripMarkdown(st.text)}</span>
+                        <span style={{ color: 'var(--text)', overflowWrap: 'anywhere' }}>
+                          {stripMarkdown(st.text)}
+                        </span>
                       </li>
                     ))}
                   </ul>

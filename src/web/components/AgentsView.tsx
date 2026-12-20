@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { MessageSquare, Pause, Plus, Settings, X } from 'lucide-react';
 import type { AgentRecord, NeedsYouItem, ProjectWithStages, StageRecord } from '@shared/types';
 import { api } from '../lib/api';
+import { getReadableStageSteps } from '../utils/steps';
 import {
   formatShortDate,
   formatTimeAgoCompact,
@@ -475,9 +476,11 @@ export function AgentsView({
                 >
                   <RelayMark size={16} flip />
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ fontSize: 14, fontWeight: 500 }}>
-                      {selectedRunning.stage.steps[selectedRunning.stage.steps.length - 1]?.text ||
-                        selectedRunning.stage.title}
+                    <div style={{ fontSize: 14, fontWeight: 500, lineHeight: 1.3 }}>
+                      {(() => {
+                        const readable = getReadableStageSteps(selectedRunning.stage, formatShortDate);
+                        return readable[readable.length - 1]?.text || selectedRunning.stage.title;
+                      })()}
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
                       {selectedRunning.project.title} · stage {selectedRunning.stage.position}

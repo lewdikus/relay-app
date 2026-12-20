@@ -843,6 +843,9 @@ function runTask(msg) {
     }
   };
 
+  let plainStdoutBuf = '';
+  let plainStderrBuf = '';
+
   child.stdout.on('data', (buf) => {
     const chunk = buf.toString();
     if (useCodexJson) {
@@ -874,9 +877,14 @@ function runTask(msg) {
     }
     if (!useClaudeStreamJson) {
       stdout += chunk;
-      scanTextLines(chunk);
-      if (msg.kind === 'stage') {
-        safeSend({ type: 'task.progress', taskId, chunk });
+      plainStdoutBuf += chunk;
+      const plainLines = plainStdoutBuf.split(/\\r?\\n/);
+      plainStdoutBuf = plainLines.pop() || '';
+      for (const rawLine of plainLines) {
+        scanTextLines(rawLine);
+        if (msg.kind === 'stage' && rawLine.trim()) {
+          safeSend({ type: 'task.progress', taskId, chunk: rawLine + '\\n' });
+        }
       }
       return;
     }
@@ -934,8 +942,15 @@ function runTask(msg) {
   child.stderr.on('data', (buf) => {
     const chunk = buf.toString();
     stderr += chunk;
+    plainStderrBuf += chunk;
+    const errLines = plainStderrBuf.split(/\\r?\\n/);
+    plainStderrBuf = errLines.pop() || '';
     if (msg.kind === 'stage') {
-      safeSend({ type: 'task.progress', taskId, chunk });
+      for (const rawLine of errLines) {
+        if (rawLine.trim()) {
+          safeSend({ type: 'task.progress', taskId, chunk: rawLine + '\\n' });
+        }
+      }
     }
   });
 
@@ -949,6 +964,17 @@ function runTask(msg) {
   });
 
   child.on('close', async (code) => {
+    if (!useCodexJson && !useClaudeStreamJson && plainStdoutBuf.trim()) {
+      scanTextLines(plainStdoutBuf);
+      if (msg.kind === 'stage') {
+        safeSend({ type: 'task.progress', taskId, chunk: plainStdoutBuf + '\\n' });
+      }
+      plainStdoutBuf = '';
+    }
+    if (plainStderrBuf.trim() && msg.kind === 'stage') {
+      safeSend({ type: 'task.progress', taskId, chunk: plainStderrBuf + '\\n' });
+      plainStderrBuf = '';
+    }
     activeProcs.delete(taskId);
     releaseTaskSlot(taskId);
     // Keep skills + project-record synced across Macs after each completed task
