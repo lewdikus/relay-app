@@ -1357,11 +1357,15 @@ apiRouter.post('/drive/switch-root', async (req, res) => {
     } else {
       updateSettings({ client_folder: studioClientsDir });
     }
+    const studioRelClients = resolveStudioDriveClientsDir(drive.root_dir);
+    for (const ag of listAgents()) {
+      updateAgent(ag.id, { shared_repo_dir: studioRelClients });
+    }
     workerHub.broadcastDriveConfig(
       drive.enabled,
       drive.root_dir,
       drive.max_auto_sync_mb,
-      resolveStudioDriveClientsDir(drive.root_dir)
+      studioRelClients
     );
     eventBus.publish({ type: 'project.updated', projectId: 'drive' });
     res.json({

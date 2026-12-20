@@ -92,7 +92,7 @@ import {
   writeProjectCloseoutToRecord,
 } from './github-sync.js';
 import { formatExportCheckSummary, verifyStageVideoExports } from './export-qa.js';
-import { listDeliveryLinksForProject } from './studio-drive.js';
+import { isRelayUsingStudioDrive, listDeliveryLinksForProject } from './studio-drive.js';
 import {
   ensureDownloadedIfNeeded,
   extractStageArtifactsFromSummary,
@@ -2292,6 +2292,52 @@ async function finishStageExecutionAsync(
   }
 
   const reviewedStage = getStage(stage.id) || stage;
+  const allStagesEarly = listStages(project.id);
+  const reviewNeedsChangesEarly = reviewedStage.review_status === 'blocked';
+  const missingSecondProviderEarly =
+    reviewNeedsChangesEarly &&
+    /no second provider/i.test(reviewedStage.review_summary || '');
+  const latestProjectEarly = getProject(project.id);
+  const autoFixRoundsEarly = Math.max(0, Math.min(5, settings.auto_fix_review_rounds ?? 2));
+  const usedAutoFixesEarly = stageAutoFixCycleCounts.get(stage.id) || 0;
+  const hardAttemptCeilingEarly = Math.max(reviewedStage.max_attempts || 3, 10);
+  const paidStageEarly = isPaidGenerationStage(reviewedStage);
+  const hasBlockingCredentialAsk = pendingAsksToCreate.some(
+    (a) => a.kind === 'secret' || a.kind === 'account'
+  );
+  const agentReportedPreWorkBlocker =
+    /\bstage\s+\d+\s+is\s+blocked\b|\bblocked\s+on\s+luke\b|\bcannot\s+start\b/i.test(summary);
+  if (
+    reviewNeedsChangesEarly &&
+    !missingSecondProviderEarly &&
+    !paidStageEarly &&
+    !hasBlockingCredentialAsk &&
+    !agentReportedPreWorkBlocker &&
+    latestProjectEarly?.state !== 'paused' &&
+    usedAutoFixesEarly < autoFixRoundsEarly &&
+    reviewedStage.attempt_count < hardAttemptCeilingEarly
+  ) {
+    // Run the Must-Fix auto-fix cycle BEFORE opening Hace or paging Luke with a checkpoint ask.
+    const fixRound = usedAutoFixesEarly + 1;
+    stageAutoFixCycleCounts.set(stage.id, fixRound);
+    const conciseReview = (reviewedStage.review_summary || 'Independent review requested changes.')
+      .replace(/\s*VERDICT:\s*CHANGES_REQUESTED\s*$/i, '')
+      .trim()
+      .slice(0, 2200);
+    const autoFeedback = `Independent review did not pass yet (auto-fix round ${fixRound}/${autoFixRoundsEarly}). Fix ONLY the must-fix issues in this stage's scope, re-run verification checks, and re-submit cleanly (including any decision ask once fixed):\n\n${conciseReview}`;
+
+    updateStage(stage.id, { state: 'pending' });
+    logActivity(
+      'orchestrator',
+      'stage.auto_fix',
+      `Auto-sending ${stage.title.toLowerCase()} back to ${agentDisplayName(stage.owner)} to fix review findings before paging Luke (round ${fixRound}/${autoFixRoundsEarly}).`,
+      project.id,
+      { stageId: stage.id, round: fixRound, maxRounds: autoFixRoundsEarly, deferredAskCount: pendingAsksToCreate.length }
+    );
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    void runStage(project.id, stage.id, autoFeedback);
+    return;
+  }
 
   // Upload any visual Hace preview BEFORE creating the Needs-you row so neither SSE nor polling
   // can ever render a decision card before its "Open in Hace" link is attached.
@@ -2870,7 +2916,8 @@ function buildProjectDeliveryPackage(
   }
 
   const folderPath = project.folder_path || null;
-  const dropboxUrl = buildDropboxFolderWebUrl(folderPath);
+  const usingStudioDrive = isRelayUsingStudioDrive();
+  const dropboxUrl = usingStudioDrive ? null : buildDropboxFolderWebUrl(folderPath);
   const driveLinks = listDeliveryLinksForProject(folderPath, 6);
   for (const dl of driveLinks) {
     if (!seenUrls.has(dl.url) && liveLinks.length < 10) {
@@ -2897,7 +2944,9 @@ function buildProjectDeliveryPackage(
     `All ${stages.length} stage${stages.length === 1 ? '' : 's'} are approved and complete.`,
   ];
 
-  if (dropboxUrl && folderPath) {
+  if (usingStudioDrive && folderPath) {
+    lines.push('', `Studio Drive folder: ~/Studio/Clients/${folderPath}`);
+  } else if (dropboxUrl && folderPath) {
     lines.push('', `Dropbox folder: Clients/${folderPath}`, dropboxUrl);
   } else if (folderPath) {
     lines.push('', `Dropbox folder: Clients/${folderPath}`);
@@ -3486,18 +3535,25 @@ function buildStageHandoffPrompt(
     stage.position,
     slugify(stage.title || stage.owner || 'stage')
   );
+  const usingStudioDrive = isRelayUsingStudioDrive();
   parts.push(
     ``,
     `## 1. Goal`,
     stage.description,
     ``,
     `## 2. Write Scope`,
-    effectiveWriteScope
-      ? `Primary write scope: ${effectiveWriteScope} (inside your synced Dropbox Clients folder at $RELAY_CLIENTS_DIR — keep changes scoped cleanly and skip any folder starting with "_").`
-      : `Work inside the shared Dropbox Clients folder ($RELAY_CLIENTS_DIR) in your domain scope (skip any folder starting with "_").`,
+    usingStudioDrive
+      ? effectiveWriteScope
+        ? `Primary write scope: ${effectiveWriteScope} (inside your synced Studio Drive Clients folder at $RELAY_CLIENTS_DIR — ~/Studio/Clients. Write ONLY inside $RELAY_CLIENTS_DIR and NEVER to Dropbox; keep changes scoped cleanly and skip any folder starting with "_").`
+        : `Work inside your synced Studio Drive Clients folder ($RELAY_CLIENTS_DIR — ~/Studio/Clients) in your domain scope. Never save deliverables to Dropbox, and skip any folder starting with "_".`
+      : effectiveWriteScope
+        ? `Primary write scope: ${effectiveWriteScope} (inside your synced Dropbox Clients folder at $RELAY_CLIENTS_DIR — keep changes scoped cleanly and skip any folder starting with "_").`
+        : `Work inside the shared Dropbox Clients folder ($RELAY_CLIENTS_DIR) in your domain scope (skip any folder starting with "_").`,
     ...(project.folder_path
       ? [
-          `- Review & final deliverables in Dropbox: Save ONLY review round packages (Hace HTML boards with web-sized assets, review MP4 cuts, screenshots, docs) and final deliverables inside Dropbox under ${effectiveWriteScope}, and list their Clients/... paths in your summary so Relay can verify and publish them to Hace. Keep heavy working media (raw footage, ProRes intermediates, frame PNG sequences, Blender caches, and raw multitrack WAV stems) on local storage (such as Adam-Media), never in Dropbox.`,
+          usingStudioDrive
+            ? `- Review & final deliverables in Studio Drive: Save ONLY review round packages (Hace HTML boards with web-sized assets, review MP4 cuts, screenshots, docs) and final deliverables inside $RELAY_CLIENTS_DIR under ${effectiveWriteScope} (NEVER in Dropbox), and list their Clients/... paths in your summary so Relay can verify and publish them to Hace. Keep heavy working media (raw footage, ProRes intermediates, frame PNG sequences, Blender caches, and raw multitrack WAV stems) on local storage (such as Adam-Media), never in Studio Drive.`
+            : `- Review & final deliverables in Dropbox: Save ONLY review round packages (Hace HTML boards with web-sized assets, review MP4 cuts, screenshots, docs) and final deliverables inside Dropbox under ${effectiveWriteScope}, and list their Clients/... paths in your summary so Relay can verify and publish them to Hace. Keep heavy working media (raw footage, ProRes intermediates, frame PNG sequences, Blender caches, and raw multitrack WAV stems) on local storage (such as Adam-Media), never in Dropbox.`,
         ]
       : []),
     ``,
