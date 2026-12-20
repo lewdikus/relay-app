@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { approvalCard, approvalChallenge } from './dialog-store.mjs';
+import { approvalCard, approvalChallenge, isNonActionableDialog } from './dialog-store.mjs';
 
 export const CHALLENGE_TTL_MS = 120_000;
 export const CODE_TTL_MS = 10 * 60_000;
@@ -82,7 +82,7 @@ export class ApprovalBroker {
 
   /** What the page lists: restricted dialogs that are open, with the buttons. Blocked dialogs are shown read-only. */
   state() {
-    const dialogs = this.store._all().filter((d) => d.state === 'open' && d.class !== 'auto').sort((a, b) => b.seq - a.seq).slice(0, 20).map((d) => ({ ...this.store.view(d), computer_name: this._name(d.computer_id) }));
+    const dialogs = this.store._all().filter((d) => d.state === 'open' && d.class !== 'auto' && !isNonActionableDialog(d)).sort((a, b) => b.seq - a.seq).slice(0, 20).map((d) => ({ ...this.store.view(d), computer_name: this._name(d.computer_id) }));
     return { rp_id: this.rpId, origin: this.origin, passkeys: this.signer.passkeys(), registration_open: this._readCode() !== null, dialogs };
   }
 

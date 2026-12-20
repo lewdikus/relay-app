@@ -54,7 +54,10 @@ function dialogCard(d) {
     kids.push(el('p', { class: 'note', text: `Press "${sel.confirm.button}" in "${sel.confirm.title}" on ${sel.confirm.computer}? Face ID confirms exactly this.` }),
       el('div', { class: 'buttons' }, el('button', { class: 'act primary', id: 'confirm', text: 'Confirm with Face ID', disabled: busy, onclick: () => approve(sel) }),
         el('button', { class: 'act', id: 'cancel', text: 'Cancel', onclick: () => cancel(sel) })));
-  } else kids.push(el('div', { class: 'buttons' }, d.buttons.map((b) => el('button', { class: 'act', text: b.title, onclick: () => choose(d, b) }))));
+  } else {
+    const labeled = d.buttons.filter((b) => String(b?.title ?? '').trim().length > 0);
+    if (labeled.length) kids.push(el('div', { class: 'buttons' }, labeled.map((b) => el('button', { class: 'act', text: b.title, onclick: () => choose(d, b) }))));
+  }
   if (sel?.result) kids.push(el('p', { class: `note ${sel.result.ok ? 'ok' : 'bad'}`, id: 'result', text: sel.result.text }));
   return el('div', { class: 'card', id: d.dialog_id }, kids);
 }

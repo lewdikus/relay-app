@@ -41,6 +41,51 @@ const MAX_STORED = 5000;
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const isStr = (s, max) => typeof s === 'string' && s.length <= max;
 
+/** macOS desktop/menu-bar chrome processes that Accessibility occasionally surfaces as dialogs. */
+export const IGNORED_DIALOG_BUNDLES = new Set([
+  'com.apple.menubaragent',
+  'com.apple.notificationcenterui',
+  'com.apple.controlcenter',
+  'com.apple.dock',
+  'com.apple.windowmanager',
+  'com.apple.systemuiserver',
+  'com.apple.spotlight',
+]);
+export const IGNORED_DIALOG_APPS = new Set([
+  'menubaragent',
+  'notification center',
+  'control center',
+  'dock',
+  'windowmanager',
+  'systemuiserver',
+  'spotlight',
+]);
+
+/**
+ * True when a dialog record is macOS desktop chrome or a non-actionable status HUD
+ * (such as Wispr Flow's floating "Status" pill with zero buttons, or MenuBarAgent with blank buttons).
+ * Real `blocked` system prompts (e.g. UserNotificationCenter or Keychain) stay visible as long as
+ * they carry a title, body text, or labeled buttons.
+ */
+export function isNonActionableDialog(d) {
+  if (!d || typeof d !== 'object') return true;
+  const bundleId = String(d.app?.bundle_id ?? d.bundle_id ?? '').trim().toLowerCase();
+  const appName = String(typeof d.app === 'string' ? d.app : (d.app?.name ?? '')).trim().toLowerCase();
+  if ((bundleId && IGNORED_DIALOG_BUNDLES.has(bundleId)) || (appName && IGNORED_DIALOG_APPS.has(appName))) {
+    return true;
+  }
+  const title = String(d.title ?? '').trim();
+  const texts = Array.isArray(d.texts) ? d.texts.map((t) => String(t ?? '').trim()).filter(Boolean) : [];
+  const labeledButtons = Array.isArray(d.buttons)
+    ? d.buttons.filter((b) => String(typeof b === 'string' ? b : (b?.title ?? '')).trim().length > 0)
+    : [];
+  // Restricted dialogs exist solely so Luke can press a labeled button with Face ID.
+  if (d.class === 'restricted' && labeledButtons.length === 0) return true;
+  // Ignore completely blank ghost windows for any class.
+  if (!title && texts.length === 0 && labeledButtons.length === 0) return true;
+  return false;
+}
+
 /** The bytes Yueh and the helper both hash: the same six fields as the helper's `DialogTarget`. */
 export function targetBytes({ computerId, dialogId, fingerprint, buttonIndex, buttonTitle }) {
   return Buffer.from(JSON.stringify({ button_index: buttonIndex, button_title: buttonTitle, computer_id: computerId, dialog_id: dialogId,
@@ -75,6 +120,17 @@ export class DialogStore {
     this.data = { seq: 0, dialogs: {} };
     if (file && fs.existsSync(file)) this.data = { ...this.data, ...JSON.parse(fs.readFileSync(file, 'utf8')) };
     this.hub = null;
+    // Close any legacy open non-actionable HUD/desktop-chrome dialogs loaded from disk.
+    let cleaned = false;
+    const nowIso = iso(this.now());
+    for (const d of Object.values(this.data.dialogs)) {
+      if (d && d.state === 'open' && isNonActionableDialog(d)) {
+        d.state = 'gone';
+        d.state_at = nowIso;
+        cleaned = true;
+      }
+    }
+    if (cleaned) this._write();
   }
   attach(hub) { this.hub = hub; }
   save() {
@@ -95,6 +151,15 @@ export class DialogStore {
     this.attach(hub);
     const r = checkSeen(f);
     if (r.reason) return hub._error(s, r.reason, f.id), true;
+    if (isNonActionableDialog(r.record)) {
+      const existing = this.data.dialogs[r.record.dialog_id];
+      if (existing && existing.state === 'open') {
+        existing.state = 'gone';
+        existing.state_at = iso(this.now());
+        this._write();
+      }
+      return true;
+    }
     const old = this.data.dialogs[r.record.dialog_id];
     if (old) {
       // A repeat (the helper reports open dialogs again after a sign-in). Another computer's id, or a dialog that

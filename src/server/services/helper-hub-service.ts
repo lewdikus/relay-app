@@ -146,6 +146,7 @@ class HelperHubService {
   private approvalScreen: ApprovalScreenHandle | null = null;
   private approvalOrigin: string | null = null;
   private dialogCardIds = new Map<string, string>();
+  private isNonActionableDialog: ((d: Record<string, unknown>) => boolean) | null = null;
   private apiToken = '';
   private authorityKeyCount = 0;
   private tailscaleHost: string | null = null;
@@ -179,7 +180,7 @@ class HelperHubService {
         { MessageStore, messagePlugin },
         { PeerDirectory, peerDirectoryPlugin },
         { ClipboardRelay, clipboardRelayPlugin },
-        { DialogStore, dialogPlugin },
+        { DialogStore, dialogPlugin, isNonActionableDialog },
         { ReleaseStore, releasePlugin },
         { ApprovalBroker, authoritySigner },
         { listenApprovalScreen },
@@ -210,6 +211,7 @@ class HelperHubService {
         // Never allow unsigned dev approvals on the production M2 hub
         allowDevApprovals: false,
       });
+      this.isNonActionableDialog = isNonActionableDialog;
       const releaseStore: ReleaseStoreInstance = new ReleaseStore({
         releaseKeys,
         file: RELEASES_STORE_FILE,
@@ -379,29 +381,15 @@ class HelperHubService {
       const texts = Array.isArray(detail.texts) ? detail.texts.map((s) => String(s).trim()).filter(Boolean) : [];
       const buttons = Array.isArray(detail.buttons) ? detail.buttons.map((s) => String(s).trim()).filter(Boolean) : [];
 
-      // Ignore macOS desktop/menu-bar chrome that Helper's Accessibility watcher occasionally surfaces as a dialog
-      const IGNORED_DIALOG_BUNDLES = new Set([
-        'com.apple.menubaragent',
-        'com.apple.notificationcenterui',
-        'com.apple.controlcenter',
-        'com.apple.dock',
-        'com.apple.windowmanager',
-        'com.apple.systemuiserver',
-        'com.apple.spotlight',
-      ]);
-      const IGNORED_DIALOG_APPS = new Set([
-        'menubaragent',
-        'notification center',
-        'control center',
-        'dock',
-        'windowmanager',
-        'systemuiserver',
-        'spotlight',
-      ]);
-      const isSystemUiNoise =
-        (bundleId && IGNORED_DIALOG_BUNDLES.has(bundleId)) ||
-        IGNORED_DIALOG_APPS.has(appName.trim().toLowerCase()) ||
-        (!rawTitle && texts.length === 0 && buttons.length <= 1);
+      const isSystemUiNoise = this.isNonActionableDialog
+        ? this.isNonActionableDialog({
+            class: dialogClass,
+            title: rawTitle,
+            texts,
+            buttons,
+            app: { name: appName, bundle_id: bundleId },
+          })
+        : dialogClass === 'restricted' && buttons.length === 0;
       if (isSystemUiNoise) {
         eventBus.publish({ type: 'computer.updated', computerId });
         return;
