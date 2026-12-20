@@ -2956,7 +2956,11 @@ export async function handleNeedsYouAnswer(params: {
       const itemMeta = (item.meta || {}) as { delivery_summary?: boolean };
       if (itemMeta.delivery_summary === true) {
         // Final delivery acknowledgment card: project is already completed; never re-open or re-run it
-        return item;
+        return {
+          ok: true,
+          item,
+          project: getProjectWithStages(project.id),
+        };
       }
       const chosenOption = item.options.find((o) => o.id === params.option_id);
       const chosenLabel = isCustomOption
