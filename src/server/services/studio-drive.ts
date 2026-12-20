@@ -187,10 +187,15 @@ export function blobKeyForSha256(sha256: string): string {
 }
 
 export function normalizeDriveRelPath(raw: string): string | null {
-  const norm = String(raw || '')
-    .replace(/\\/g, '/')
-    .replace(/^clients\//i, '')
-    .replace(/^\/+|\/+$/g, '');
+  const cfgRoot = String(loadStudioDriveConfig()?.root_dir || DEFAULT_ROOT_DIR)
+    .trim()
+    .replace(/\/+$/, '');
+  const rootIsClientsOnly = /\/Clients$/i.test(cfgRoot);
+  let norm = String(raw || '').replace(/\\/g, '/');
+  if (rootIsClientsOnly) {
+    norm = norm.replace(/^clients\//i, '');
+  }
+  norm = norm.replace(/^\/+|\/+$/g, '');
   if (!norm || norm.includes('\0')) return null;
   const parts = norm.split('/').filter(Boolean);
   if (parts.length === 0) return null;
