@@ -1716,7 +1716,36 @@ export async function runStage(
       : dispatchAgent.provider === 'gemini' || dispatchAgent.provider === 'openai'
         ? dispatchAgent.provider
         : 'anthropic');
-  const effectiveModel = stage.model_hint || computedRoute.model || dispatchAgent.model;
+  const modelMatchesProvider = (
+    provider: 'anthropic' | 'gemini' | 'openai',
+    model: string | null | undefined
+  ): boolean => {
+    const m = String(model || '').trim().toLowerCase();
+    if (!m || m === 'default') return true;
+    const isAnthropicAlias =
+      m.includes('claude') || /^(opus|sonnet|haiku|fable)(\b|[-_0-9.])/.test(m);
+    const isGeminiModel = m.includes('gemini');
+    const isOpenAiModel = /^(gpt|o1|o3|o4|codex)(\b|[-_0-9.])/.test(m);
+    if (provider === 'gemini') return isGeminiModel;
+    if (provider === 'openai') return !isAnthropicAlias && !isGeminiModel;
+    return !isGeminiModel && !isOpenAiModel;
+  };
+  const stageModelHint = modelMatchesProvider(effectiveProvider, stage.model_hint)
+    ? stage.model_hint
+    : null;
+  const routeModelHint = modelMatchesProvider(effectiveProvider, computedRoute.model)
+    ? computedRoute.model
+    : null;
+  const agentModelHint = modelMatchesProvider(effectiveProvider, dispatchAgent.model)
+    ? dispatchAgent.model
+    : null;
+  const providerFallbackModel =
+    effectiveProvider === 'gemini'
+      ? 'gemini-4-neon-medium'
+      : effectiveProvider === 'openai'
+        ? 'default'
+        : 'sonnet';
+  const effectiveModel = stageModelHint || routeModelHint || agentModelHint || providerFallbackModel;
   const authorProvider = effectiveProvider;
 
   const taskId = makeId('tsk');

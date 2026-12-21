@@ -808,7 +808,8 @@ function runTask(msg) {
       '-o',
       tmpCodexOut,
     ];
-    if (model && model !== 'default' && model !== 'codex-default' && !model.includes('claude') && !model.includes('gemini')) {
+    const isClaudeAlias = /^(opus|sonnet|haiku|fable)(\b|[-_0-9.])/i.test(model || '');
+    if (model && model !== 'default' && model !== 'codex-default' && !model.includes('claude') && !isClaudeAlias && !model.includes('gemini')) {
       args.push('-m', model);
     }
     args.push('-c', \`model_reasoning_effort="\${normalizeEffort(effort)}"\`, '-');
@@ -818,11 +819,13 @@ function runTask(msg) {
       args = ['--dangerously-skip-permissions'];
       const eff = normalizeEffort(effort);
       let agyModel = '';
+      const isClaudeAlias = /^(opus|sonnet|haiku|fable)(\b|[-_0-9.])/i.test(model || '');
       if (
         model &&
         model !== 'default' &&
         !model.startsWith('gemini-2.5-') &&
         !model.includes('claude') &&
+        !isClaudeAlias &&
         !model.includes('gpt')
       ) {
         agyModel = /-(low|medium|high|xhigh)$/i.test(model)
@@ -2951,7 +2954,8 @@ def _run_task_locked(ws, msg):
         fd, tmp_codex_out = tempfile.mkstemp(prefix="relay-worker-codex-", suffix=".txt")
         os.close(fd)
         args = [bin_path, "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", tmp_codex_out]
-        if model and model not in ("default", "codex-default"):
+        is_claude_alias = bool(re.match(r"^(opus|sonnet|haiku|fable)(\b|[-_0-9.])", model or "", re.I))
+        if model and model not in ("default", "codex-default") and "claude" not in model.lower() and not is_claude_alias and "gemini" not in model.lower():
             args += ["-m", model]
         args += ["-c", f'model_reasoning_effort="{normalize_effort(effort)}"', "-"]
     elif provider == "gemini":
@@ -2961,7 +2965,8 @@ def _run_task_locked(ws, msg):
             args = [bin_path, "--dangerously-skip-permissions"]
             eff = normalize_effort(effort)
             agy_model = ""
-            if model and model != "default" and not model.startswith("gemini-2.5-") and "claude" not in model and "gpt" not in model:
+            is_claude_alias = bool(re.match(r"^(opus|sonnet|haiku|fable)(\b|[-_0-9.])", model or "", re.I))
+            if model and model != "default" and not model.startswith("gemini-2.5-") and "claude" not in model.lower() and not is_claude_alias and "gpt" not in model.lower():
                 agy_model = re.sub(r"-(low|medium|high|xhigh)$", f"-{eff}", model, flags=re.I) if re.search(r"-(low|medium|high|xhigh)$", model, re.I) else model
                 agy_resolved_model = agy_model
                 args += ["--model", agy_model]
