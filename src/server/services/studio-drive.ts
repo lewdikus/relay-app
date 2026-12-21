@@ -44,7 +44,7 @@ export interface StudioDriveConfig {
 }
 
 const DEFAULT_ROOT_DIR = '~/Studio';
-const DEFAULT_MAX_AUTO_SYNC_MB = 100;
+const DEFAULT_MAX_AUTO_SYNC_MB = 2048;
 
 export function resolveStudioDriveClientsDir(rootDir?: string): string {
   const raw = String(rootDir || loadStudioDriveConfig()?.root_dir || DEFAULT_ROOT_DIR)
@@ -119,7 +119,7 @@ export function loadStudioDriveConfig(): StudioDriveConfig | null {
       root_dir: String(raw.root_dir || DEFAULT_ROOT_DIR).trim() || DEFAULT_ROOT_DIR,
       max_auto_sync_mb: Math.max(
         5,
-        Math.min(2048, Number(raw.max_auto_sync_mb || DEFAULT_MAX_AUTO_SYNC_MB))
+        Math.min(4096, Number(raw.max_auto_sync_mb || DEFAULT_MAX_AUTO_SYNC_MB))
       ),
     };
   } catch {
@@ -148,7 +148,7 @@ export function saveStudioDriveConfig(input: {
     root_dir: String(input.root_dir ?? existing?.root_dir ?? DEFAULT_ROOT_DIR).trim() || DEFAULT_ROOT_DIR,
     max_auto_sync_mb: Math.max(
       5,
-      Math.min(2048, Number(input.max_auto_sync_mb ?? existing?.max_auto_sync_mb ?? DEFAULT_MAX_AUTO_SYNC_MB))
+      Math.min(4096, Number(input.max_auto_sync_mb ?? existing?.max_auto_sync_mb ?? DEFAULT_MAX_AUTO_SYNC_MB))
     ),
   };
   if (!merged.bucket || !merged.access_key_id || !merged.secret_access_key) {

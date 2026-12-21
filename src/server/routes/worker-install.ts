@@ -1856,7 +1856,7 @@ const DRIVE_EXCLUDED_SEGMENTS = new Set(['.git', 'node_modules', '.cache', '__py
 const DRIVE_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const DRIVE_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.blend1', '.blend2', '.drp', '.wal', '.shm']);
 
-let driveCfg = { enabled: false, rootDir: '~/Studio', maxAutoSyncMb: 100, clientsDirOverride: null };
+let driveCfg = { enabled: false, rootDir: '~/Studio', maxAutoSyncMb: 2048, clientsDirOverride: null };
 let driveSyncRunning = false;
 let driveSyncQueued = false;
 let driveLastReportAt = 0;
@@ -2076,18 +2076,21 @@ function walkDriveLocalFiles(rootDir) {
 function applyStudioDriveConfig(msg) {
   const prevEnabled = driveCfg.enabled;
   const prevRoot = driveCfg.rootDir;
+  const prevMax = driveCfg.maxAutoSyncMb;
   driveCfg = {
     enabled: Boolean(msg.enabled),
     rootDir: String(msg.rootDir || driveCfg.rootDir || '~/Studio'),
-    maxAutoSyncMb: Math.max(5, Number(msg.maxAutoSyncMb || driveCfg.maxAutoSyncMb || 100)),
+    maxAutoSyncMb: Math.max(5, Number(msg.maxAutoSyncMb || driveCfg.maxAutoSyncMb || 2048)),
     clientsDirOverride:
       msg.clientsDirOverride !== undefined
         ? (msg.clientsDirOverride ? String(msg.clientsDirOverride) : null)
         : (driveCfg.clientsDirOverride || null),
   };
-  if (driveCfg.enabled && (!prevEnabled || prevRoot !== driveCfg.rootDir)) {
+  if (driveCfg.enabled && (!prevEnabled || prevRoot !== driveCfg.rootDir || prevMax !== driveCfg.maxAutoSyncMb)) {
     console.log(\`[worker:\${config.agentId}] Studio Drive enabled -> \${resolveDriveRoot()} (max auto-sync \${driveCfg.maxAutoSyncMb} MB)\`);
-    scheduleStudioDriveSync(prevRoot !== driveCfg.rootDir ? 'root-changed' : 'enabled');
+    scheduleStudioDriveSync(
+      prevRoot !== driveCfg.rootDir ? 'root-changed' : prevMax !== driveCfg.maxAutoSyncMb ? 'limit-changed' : 'enabled'
+    );
   } else if (!driveCfg.enabled && prevEnabled) {
     console.log(\`[worker:\${config.agentId}] Studio Drive paused by hub.\`);
   }
@@ -3663,7 +3666,7 @@ DRIVE_EXCLUDED_SEGMENTS = {
 }
 DRIVE_EXCLUDED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 DRIVE_EXCLUDED_EXTS = {".tmp", ".part", ".crdownload", ".blend1", ".blend2", ".drp", ".wal", ".shm"}
-DRIVE_CFG = {"enabled": False, "rootDir": "~/Studio", "maxAutoSyncMb": 100, "clientsDirOverride": None}
+DRIVE_CFG = {"enabled": False, "rootDir": "~/Studio", "maxAutoSyncMb": 2048, "clientsDirOverride": None}
 DRIVE_WAKE = threading.Event()
 DRIVE_LOCK = threading.Lock()
 DRIVE_LAST_REPORT = [0.0]

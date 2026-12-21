@@ -105,7 +105,7 @@ export function StudioView({
   const [driveAccessKeyId, setDriveAccessKeyId] = useState('');
   const [driveSecretKey, setDriveSecretKey] = useState('');
   const [driveRootDir, setDriveRootDir] = useState('~/Studio/Clients');
-  const [driveMaxMb, setDriveMaxMb] = useState('100');
+  const [driveMaxMb, setDriveMaxMb] = useState('2048');
 
   // Rules form
   const [ruleFilter, setRuleFilter] = useState<'all' | 'studio' | 'client'>('all');
@@ -1622,10 +1622,10 @@ export function StudioView({
                     className="r-field"
                     type="number"
                     min={5}
-                    max={2048}
+                    max={4096}
                     value={driveMaxMb}
                     onChange={(e) => setDriveMaxMb(e.target.value)}
-                    placeholder="Max auto-sync MB (100)"
+                    placeholder="Max auto-sync MB (2048)"
                   />
                 </div>
                 <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1643,7 +1643,7 @@ export function StudioView({
                           access_key_id: driveAccessKeyId.trim() || undefined,
                           secret_access_key: driveSecretKey.trim() || undefined,
                           root_dir: driveRootDir.trim() || '~/Studio/Clients',
-                          max_auto_sync_mb: Number(driveMaxMb) || 100,
+                          max_auto_sync_mb: Number(driveMaxMb) || 2048,
                         });
                         setDriveStatus(res.drive);
                         setDriveAccessKeyId('');
