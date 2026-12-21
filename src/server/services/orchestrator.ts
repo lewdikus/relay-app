@@ -1992,6 +1992,64 @@ function normalizeAskOption(
   return input ? { id, label, style, input } : { id, label, style };
 }
 
+function finalizeAgentAskOptions(
+  rawOptions: ParsedAgentAsk['options'],
+  fallback: ItemOption[]
+): ItemOption[] {
+  const normalized: ItemOption[] =
+    Array.isArray(rawOptions) && rawOptions.length > 0
+      ? rawOptions
+          .filter((o) => o && typeof o.label === 'string' && o.label.trim())
+          .map((o, idx) => normalizeAskOption(o, idx))
+      : fallback;
+
+  // Never trap Luke in "Approve with changes" without a real "Ask for changes" (revise) option.
+  const seenRevise = { found: false };
+  const fixedOpts: ItemOption[] = [];
+  for (const o of normalized) {
+    const isApproveWithChanges =
+      o.id === 'changes' || /\bapprove\s+with\s+changes\b/i.test(o.label.trim());
+    if (isApproveWithChanges) {
+      if (seenRevise.found) continue;
+      seenRevise.found = true;
+      fixedOpts.push({
+        ...o,
+        id: 'revise',
+        label: 'Ask for changes',
+        style: 'default',
+        input: o.input || {
+          type: 'text',
+          label: 'What should change?',
+          required: true,
+        },
+      });
+    } else {
+      if (o.id === 'revise') seenRevise.found = true;
+      fixedOpts.push(o);
+    }
+  }
+
+  const hasRevise = fixedOpts.some(
+    (o) =>
+      o.id === 'revise' ||
+      /\b(ask for changes|request changes|revise|redo|rework)\b/i.test(o.label)
+  );
+  if (!hasRevise) {
+    const stopIdx = fixedOpts.findIndex(
+      (o) => o.id === 'pause' || o.id === 'dismiss' || o.style === 'destructive'
+    );
+    const reviseOpt: ItemOption = {
+      id: 'revise',
+      label: 'Ask for changes',
+      style: 'default',
+      input: { type: 'text', label: 'What should change?', required: true },
+    };
+    if (stopIdx >= 0) fixedOpts.splice(stopIdx, 0, reviseOpt);
+    else fixedOpts.push(reviseOpt);
+  }
+  return fixedOpts;
+}
+
 function createAgentAskItem(
   projectId: string,
   stageId: string,
@@ -2036,14 +2094,10 @@ function createAgentAskItem(
         },
         { id: 'pause', label: 'Pause project', style: 'destructive' as const },
       ]
-    : Array.isArray(ask.options) && ask.options.length > 0
-      ? ask.options
-          .filter((o) => o && typeof o.label === 'string' && o.label.trim())
-          .map((o, idx) => normalizeAskOption(o, idx))
-      : [
-          { id: 'confirm', label: 'Confirm and continue', style: 'primary' as const },
-          { id: 'pause', label: 'Pause project', style: 'destructive' as const },
-        ];
+    : finalizeAgentAskOptions(ask.options, [
+        { id: 'confirm', label: 'Confirm and continue', style: 'primary' },
+        { id: 'pause', label: 'Pause project', style: 'destructive' },
+      ]);
 
   const targetMachine = agent.machine_name || agent.name;
   const bodyBase = String(ask.body || '').trim() || cleanTitle;
@@ -3346,14 +3400,20 @@ export async function handleNeedsYouAnswer(params: {
       const isCustomHoldOrQuestion =
         isCustomOption && !customAnswerApprovesStage(trimmedAnswerText);
 
+      const optionLabelAsksForChanges = /\b(ask for changes|request changes|with changes|revise|revision|redo|rework)\b/i.test(
+        chosenOption?.label || ''
+      );
+
       const shouldRerunStage =
         Boolean(stage) &&
         (params.option_id === 'revise' ||
+          params.option_id === 'changes' ||
           params.option_id === 'redo' ||
           params.option_id === 'provide' ||
           params.option_id === 'retry' ||
           params.option_id === 'fix' ||
           params.option_id === 'rework' ||
+          optionLabelAsksForChanges ||
           isCustomHoldOrQuestion ||
           stage?.review_status === 'blocked');
 
@@ -3792,7 +3852,7 @@ function buildStageHandoffPrompt(
     `- Use your own domain expertise, local agent folder, skills repo (~/Developer/skills/skills/), standing rules (~/Developer/skills/rules/RULES.md), and shared Clients folder.`,
     `- Approvals: routine decisions inside the brief, permissions and budget are yours. Sends, posts, spend, anything a client sees, and Amply OS deletes/money/access changes require Luke's approval first.`,
     `- Asking Luke for a blocking decision (pauses the pipeline before the next stage runs): ONLY emit \`RELAY_ASK_JSON:\` for (1) real taste/creative choices (picking a direction, approving rough cut or visual proof), (2) missing credentials/access or paid external spend, or (3) irreversible public actions (production deploy, DNS switch, client delivery). NEVER interrupt Luke for local engineering or process choices you can safely solve yourself (such as working from a clean local scratch copy when a folder has no git repo, picking a temp folder, or asking to re-check a prior stage Relay already marked PASSED). Format as a single line starting with \`RELAY_ASK_JSON:\`:`,
-    `  RELAY_ASK_JSON:{"title":"Short decision title","body":"Concise context, recommendation, and trade-offs.","options":[{"id":"confirm","label":"Confirm recommendation","style":"primary"},{"id":"changes","label":"Approve with changes","style":"default","input":{"type":"text","label":"What should change?","required":true}},{"id":"pause","label":"Pause project","style":"destructive"}]}`,
+    `  RELAY_ASK_JSON:{"title":"Short decision title","body":"Concise context, recommendation, and trade-offs.","options":[{"id":"confirm","label":"Confirm recommendation","style":"primary"},{"id":"revise","label":"Ask for changes","style":"default","input":{"type":"text","label":"What should change?","required":true}},{"id":"pause","label":"Pause project","style":"destructive"}]}`,
     `  Include \`"input":{"type":"text","label":"...","required":true}\` on any option where Luke needs to write changes or a reply. Relay will hold the next stage, send the question to Luke's Needs you inbox (and Yueh), and pass his decision and text into the next stage automatically. Only emit \`RELAY_ASK_JSON:\` when a real decision from Luke is needed before the next stage runs.`,
     `- Requesting a missing credential, API key, or account sign-in (NEVER ask Luke to paste a secret or token into chat or Needs you): emit \`RELAY_ASK_JSON:\` with \`"kind":"secret"\` (for API keys/tokens) or \`"kind":"account"\` (for CLI/OAuth logins like \`gh auth login\` or \`vercel login\`) and numbered \`"steps"\` explaining where to place it on your Mac:`,
     `  RELAY_ASK_JSON:{"kind":"secret","title":"Add Vercel token on ${agent?.machine_name || capitalize(stage.owner)}","body":"Needed to deploy staging previews.","steps":["Screen Share or SSH into ${agent?.machine_name || capitalize(stage.owner)}","Run: vercel login (or place VERCEL_TOKEN in a chmod 600 .env file outside Dropbox)"]}`,
@@ -4832,14 +4892,10 @@ export function createStandaloneAgentAsk(params: {
         },
         { id: 'pause', label: 'Dismiss', style: 'default' as const },
       ]
-    : Array.isArray(ask.options) && ask.options.length > 0
-      ? ask.options
-          .filter((o) => o && typeof o.label === 'string' && o.label.trim())
-          .map((o, idx) => normalizeAskOption(o, idx))
-      : [
-          { id: 'approve', label: 'Approve', style: 'primary' as const },
-          { id: 'dismiss', label: 'Not now', style: 'default' as const },
-        ];
+    : finalizeAgentAskOptions(ask.options, [
+        { id: 'approve', label: 'Approve', style: 'primary' },
+        { id: 'dismiss', label: 'Not now', style: 'default' },
+      ]);
 
   const bodyBase = String(ask.body || '').trim() || cleanTitle;
   const body =
