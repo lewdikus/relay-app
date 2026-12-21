@@ -2008,7 +2008,8 @@ function finalizeAgentAskOptions(
   const fixedOpts: ItemOption[] = [];
   for (const o of normalized) {
     const isApproveWithChanges =
-      o.id === 'changes' || /\bapprove\s+with\s+changes\b/i.test(o.label.trim());
+      o.id === 'changes' ||
+      /\bapprove\s+with\s+(?:minor\s+)?(?:changes|edits|revisions|tweaks)\b/i.test(o.label.trim());
     if (isApproveWithChanges) {
       if (seenRevise.found) continue;
       seenRevise.found = true;
@@ -2853,6 +2854,7 @@ function failStageExecution(
       id: 'retry',
       label: paidStage ? 'Retry (reuse existing files)' : 'Retry stage',
       style: stage.attempt_count >= 2 && !paidStage ? ('default' as const) : ('primary' as const),
+      input: { type: 'text' as const, label: 'Extra guidance (optional)', required: false },
     },
     { id: 'skip', label: 'Skip and continue', style: 'default' as const },
     { id: 'pause', label: 'Pause project', style: 'destructive' as const },
@@ -4827,7 +4829,7 @@ function buildChatPromptWithHistory(
       '',
       '## Sending files & asking Luke for approval',
       '- If you create or fetch an image, document, or other file for Luke, save it inside the directory in $RELAY_OUT_DIR (or include a single line `RELAY_FILES_JSON:["/full/path/to/file"]` at the end of your reply) so Relay attaches the file directly to your chat reply.',
-      '- If you need Luke to approve or pick from choices on his phone (Needs you / Yueh), include a single line `RELAY_ASK_JSON:{"title":"Short title","body":"Concise context","options":[{"id":"approve","label":"Approve","style":"primary"},{"id":"changes","label":"Ask for changes","style":"default","input":{"type":"text","label":"What should change?","required":true}},{"id":"decline","label":"Not now","style":"default"}]}` (or `"kind":"secret"`/`"kind":"account"` with `"steps":[...]` for on-machine credentials). Relay will push a real Needs you card to Luke and automatically follow up with you once he answers.'
+      '- If you need Luke to approve or pick from choices on his phone (Needs you / Yueh), include a single line `RELAY_ASK_JSON:{"title":"Short title","body":"Concise context","options":[{"id":"approve","label":"Approve","style":"primary"},{"id":"revise","label":"Ask for changes","style":"default","input":{"type":"text","label":"What should change?","required":true}},{"id":"decline","label":"Not now","style":"default"}]}` (or `"kind":"secret"`/`"kind":"account"` with `"steps":[...]` for on-machine credentials). Relay will push a real Needs you card to Luke and automatically follow up with you once he answers.'
     );
   }
 
@@ -5576,7 +5578,13 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
       machine: getAgent(stage.owner)?.machine_name || os.hostname(),
       options: [
         { id: 'approve', label: 'Approve and continue', style: 'primary' },
-        { id: 'pause', label: 'Keep paused', style: 'default' },
+        {
+          id: 'revise',
+          label: 'Ask for changes',
+          style: 'default',
+          input: { type: 'text', label: 'What should change?', required: true },
+        },
+        { id: 'pause', label: 'Keep paused', style: 'destructive' },
       ],
       answer_mode: 'phone',
       expires_at: hoursFromNowIso(24),
