@@ -3234,16 +3234,28 @@ export async function handleNeedsYouAnswer(params: {
       } else if (params.option_id === 'revise' || (isCustomOption && trimmedAnswerText)) {
         const targetStage = getStage(targetStageId);
         const reviewNote = targetStage?.review_summary?.trim() || '';
+        const itemMeta = (item.meta || {}) as {
+          client_hace_feedback?: unknown;
+          hace_feedback?: unknown;
+        };
         const clientHaceFeedback =
-          typeof (item.meta as { client_hace_feedback?: unknown } | null)?.client_hace_feedback ===
-          'string'
-            ? String((item.meta as { client_hace_feedback?: string }).client_hace_feedback).trim()
+          typeof itemMeta.client_hace_feedback === 'string'
+            ? itemMeta.client_hace_feedback.trim()
             : '';
+        const storedHaceFeedback =
+          typeof itemMeta.hace_feedback === 'string'
+            ? itemMeta.hace_feedback.trim()
+            : /^Hace review reached \d+ rounds:/i.test(item.title) && item.body?.trim()
+              ? item.body.trim()
+              : '';
+        const effectiveHaceFeedback = storedHaceFeedback || clientHaceFeedback;
         // Fresh auto-fix budget for this manual revision cycle so Relay resolves minor reviewer follow-ups before paging Luke again
         stageAutoFixCycleCounts.delete(targetStageId);
         const baseRevisionParts: string[] = [];
         if (trimmedAnswerText) baseRevisionParts.push(`Luke's direction:\n${trimmedAnswerText}`);
-        if (clientHaceFeedback) {
+        if (storedHaceFeedback) {
+          baseRevisionParts.push(`Feedback from Hace to address:\n${storedHaceFeedback}`);
+        } else if (clientHaceFeedback) {
           baseRevisionParts.push(`Approved client feedback from Hace to address:\n${clientHaceFeedback}`);
         } else if (reviewNote) {
           baseRevisionParts.push(`Independent review findings to address:\n${reviewNote}`);
@@ -3252,11 +3264,11 @@ export async function handleNeedsYouAnswer(params: {
           baseRevisionParts.length > 0
             ? baseRevisionParts.join('\n\n')
             : 'Luke requested revisions.';
-        if (trimmedAnswerText || clientHaceFeedback) {
+        if (trimmedAnswerText || effectiveHaceFeedback) {
           void (async () => {
             await syncPendingPlanFromFeedback(
               project.id,
-              trimmedAnswerText || clientHaceFeedback,
+              [trimmedAnswerText, effectiveHaceFeedback].filter(Boolean).join('\n\n'),
               item.title,
               {
                 includeStageId: targetStageId,
@@ -5171,7 +5183,7 @@ function capitalize(s: string): string {
 
 // ---------- Hace Hosted Review Lifecycle & Poller ----------
 
-const MAX_HACE_AUTO_ROUNDS = 3;
+const MAX_HACE_AUTO_ROUNDS = 5;
 
 export async function sendStageToHace(params: {
   projectId: string;
@@ -5433,7 +5445,16 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
       { stageId: stage.id, reviewId: record.id }
     );
 
-    if (record.round_number < MAX_HACE_AUTO_ROUNDS) {
+    // Count actual completed revision rounds in this mode/audience (never count canceled/superseded rounds).
+    const decidedRevisionRounds = listHaceReviewsForStage(stage.id).filter(
+      (r) =>
+        r.mode === record.mode &&
+        r.audience === record.audience &&
+        r.status === 'completed' &&
+        (r.decision === 'changes_requested' || r.decision === 'approved_with_changes')
+    ).length;
+
+    if (decidedRevisionRounds < MAX_HACE_AUTO_ROUNDS) {
       updateStage(stage.id, { requires_approval: true });
       stageAutoFixCycleCounts.delete(stage.id);
       await syncPendingPlanFromFeedback(project.id, feedback, stage.title, {
@@ -5464,6 +5485,11 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
         answer_mode: 'phone',
         expires_at: hoursFromNowIso(24),
         stages: stagesToYuehSummary(listStages(project.id)),
+        meta: {
+          hace_feedback: feedback,
+          hace_review_id: record.id,
+          hace_round: record.round_number,
+        },
       });
       eventBus.publish({ type: 'item.updated', itemId: capItem.id });
     }
