@@ -452,7 +452,7 @@ Your job is to intake a project request and produce a crisp, practical Project B
 Rules:
 1. Focus on requirements, what success looks like (acceptance checks), clear deliverables, explicit non-overlapping write scopes inside the shared client repo, and clean handoffs between agents.
 2. Leave execution craft up to each specialist agent — they are experts with their own skills and repos. Do NOT micromanage how they do their craft.
-3. Only assign stages to these available agents: ${eligibleIds.join(', ')}.
+3. Only assign stages to these available agents: ${eligibleIds.join(', ')}. Any Blender, DaVinci Resolve, 3D, or video render, edit, grade, or mix stage must always be assigned to adam (when available), never bob.
 4. Assign a risk_tier to the project and each stage:
    - 0 (trivial): internal tweaks, formatting, docs, non-security config.
    - 1 (normal): features, refactors, bug fixes, or ANY client-facing output.
@@ -943,28 +943,46 @@ function parsePlanJson(
     const clampEffort = (v: unknown): StageRecord['effort'] =>
       v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' ? v : 'medium';
 
-    const stages = parsed.stages.map((s, idx) => ({
-      title: toSentenceCase(String(s.title || 'Project stage')),
-      description: String(s.description || ''),
-      owner: allowedOwners.includes(String(s.owner || '').toLowerCase())
+    const adamAvailable = allowedOwners.includes('adam');
+    const requiresAdamMediaEngine = (title: string, desc: string, deliverables: string[]): boolean => {
+      const hay = `${title}\n${desc}\n${deliverables.join(' ')}`;
+      return /\b(blender|davinci|resolve|fairlight|adam-media|3d\s+render|final\s+render|video\s+render|film\s+render|color\s+grade|final\s+grade|audio\s+mix|sound\s+mix|video\s+edit|rough\s+cut|animatic)\b/i.test(
+        hay
+      );
+    };
+
+    const stages = parsed.stages.map((s, idx) => {
+      const title = toSentenceCase(String(s.title || 'Project stage'));
+      const description = String(s.description || '');
+      const deliverables = Array.isArray(s.deliverables) ? s.deliverables.map(String) : [];
+      const rawOwner = allowedOwners.includes(String(s.owner || '').toLowerCase())
         ? String(s.owner).toLowerCase()
-        : fallbackOwner,
-      risk_tier: clampTier(s.risk_tier ?? parsed.risk_tier ?? project.risk_tier),
-      role: s.role ? String(s.role) : undefined,
-      effort: clampEffort(s.effort),
-      write_scope: s.write_scope ? String(s.write_scope) : undefined,
-      deliverables: Array.isArray(s.deliverables) ? s.deliverables.map(String) : [],
-      requires_approval: Boolean(s.requires_approval),
-      depends_on: Array.isArray(s.depends_on)
-        ? Array.from(
-            new Set(
-              s.depends_on
-                .map((n) => Number(n))
-                .filter((n) => Number.isInteger(n) && n >= 1 && n < idx + 1)
+        : fallbackOwner;
+      const owner =
+        adamAvailable && requiresAdamMediaEngine(title, description, deliverables)
+          ? 'adam'
+          : rawOwner;
+      return {
+        title,
+        description,
+        owner,
+        risk_tier: clampTier(s.risk_tier ?? parsed.risk_tier ?? project.risk_tier),
+        role: s.role ? String(s.role) : undefined,
+        effort: clampEffort(s.effort),
+        write_scope: s.write_scope ? String(s.write_scope) : undefined,
+        deliverables,
+        requires_approval: Boolean(s.requires_approval),
+        depends_on: Array.isArray(s.depends_on)
+          ? Array.from(
+              new Set(
+                s.depends_on
+                  .map((n) => Number(n))
+                  .filter((n) => Number.isInteger(n) && n >= 1 && n < idx + 1)
+              )
             )
-          )
-        : null,
-    }));
+          : null,
+      };
+    });
 
     return {
       risk_tier: clampTier(parsed.risk_tier ?? project.risk_tier),
