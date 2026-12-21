@@ -3762,7 +3762,7 @@ function buildStageHandoffPrompt(
   const isVisualStage =
     stage.owner === 'adam' ||
     stage.role === 'multimodal' ||
-    /(design|concept|ui|page|site|website|landing|brand|demo|prototype|visual|banner|layout)/i.test(
+    /(design|concept|ui|page|site|website|landing|brand|demo|prototype|visual|banner|layout|video|film|animatic|rough\s+cut|storyboard|motion|animation)/i.test(
       `${stage.title} ${stage.description}`
     );
 
@@ -3777,7 +3777,10 @@ function buildStageHandoffPrompt(
       ? [
           ``,
           `## Building Visual Work for Hace Review (Path B)`,
-          `- Relay automatically opens a hosted Hace review (review.hace.cloud) when this stage produces an HTML web preview (index.html + local assets, including short muted looping .mp4/.webm clips), raster screenshots (.png, .jpg, .webp, .gif), or a standalone native video (.mp4 H.264/VP9/AV1 or .webm VP9/AV1, up to 50 GB) for frame-accurate video review.`,
+          `- Always write a small \`hace.json\` manifest in your stage output folder so Relay never has to guess what to upload:`,
+          `  - For an interactive web/board preview: \`{"type":"web","entry":"index.html","exclude":["_archive","motion","source","reviews"]}\``,
+          `  - For a standalone frame-accurate video review: \`{"type":"video","file":"your-cut.mp4"}\``,
+          `- Relay automatically opens a hosted Hace review (review.hace.cloud) using your \`hace.json\` manifest (interactive HTML preview, raster screenshots, or standalone native video up to 50 GB).`,
           `- Make HTML previews 100% self-contained: bundle every CSS, JS, image, and font locally using relative POSIX paths (no external URLs, no CDN scripts, no Google Fonts links, no fetch/XHR/websockets, no <base> tag, no .. paths leaving the preview folder, no %, ?, # in filenames).`,
           `- Use readable, stable class names and IDs (e.g. .pricing__card) and keep them consistent across revision rounds so pinned reviewer comments stay anchored.`,
           `- Verify your build and take raster screenshots (not .svg) at Desktop (1440) and Mobile (390) widths with zero console errors. Keep files <= 25 MB each and total <= 50 MB.`,

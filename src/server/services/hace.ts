@@ -93,8 +93,75 @@ const PREVIEW_EXTS = new Set([
 ]);
 const NATIVE_VIDEO_EXTS = new Set(['.mp4', '.webm']);
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.ogv', '.mkv', '.avi']);
-const PREVIEW_SKIP_DIRS = new Set(['node_modules', '.git', '.next', '.cache', 'target', '__pycache__']);
+const PREVIEW_SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.next',
+  '.cache',
+  'target',
+  '__pycache__',
+  '_archive',
+  'archive',
+  '_working',
+  'source',
+  'src',
+  'review-frames',
+  'qa',
+  'tmp',
+]);
+const ARCHIVED_PATH_RE = /(?:^|\/)(?:_archive|archive|_working|source|review-frames|qa|round-\d+)(?:\/|$)/i;
+const QA_WALKTHROUGH_VIDEO_RE = /(?:^|\/)(?:motion|qa|review-frames|reviews|assets)(?:\/|$)|walkthrough|capture|screen-?rec/i;
 const MAX_PREVIEW_FILES = 1000;
+
+interface HaceManifest {
+  type?: 'web' | 'video' | 'screenshots';
+  entry?: string;
+  file?: string;
+  exclude?: string[];
+}
+
+function loadHaceManifestForStage(
+  project: ProjectRecord,
+  stage: StageRecord,
+  deliverables: Array<{ relPath: string; name: string }>
+): { manifest: HaceManifest; dirAbs: string } | null {
+  const candidateDirs = new Set<string>();
+  const scopeRel = String(stage.write_scope || '')
+    .replace(/^clients\//i, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (scopeRel) {
+    const resolved = resolveSafeClientsPath(scopeRel);
+    if (resolved) {
+      candidateDirs.add(resolved.stat.isDirectory() ? resolved.absPath : path.dirname(resolved.absPath));
+    }
+  }
+  for (const d of deliverables) {
+    if (ARCHIVED_PATH_RE.test(d.relPath)) continue;
+    const resolved = resolveSafeClientsPath(d.relPath);
+    if (resolved && !resolved.stat.isDirectory()) {
+      candidateDirs.add(path.dirname(resolved.absPath));
+    }
+  }
+  if (project.folder_path) {
+    const resolvedProj = resolveSafeClientsPath(project.folder_path);
+    if (resolvedProj && resolvedProj.stat.isDirectory()) {
+      candidateDirs.add(resolvedProj.absPath);
+    }
+  }
+  for (const dirAbs of candidateDirs) {
+    const manifestPath = path.join(dirAbs, 'hace.json');
+    if (!fs.existsSync(manifestPath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as HaceManifest;
+      if (parsed && typeof parsed === 'object' && (parsed.type === 'web' || parsed.type === 'video' || parsed.type === 'screenshots')) {
+        return { manifest: parsed, dirAbs };
+      }
+    } catch {
+      // Ignore malformed manifest and fall back safely
+    }
+  }
+  return null;
+}
 
 export interface HaceVideoMetadata {
   fps: string;
@@ -541,8 +608,15 @@ export async function openHaceReviewForStage(params: {
   const latestPrior = priorSameMode[priorSameMode.length - 1] || null;
   const roundNumber = latestPrior ? latestPrior.round_number + 1 : 1;
 
-  // Gather verified Dropbox deliverable files for this stage
-  const deliverables = resolveStageDeliverables(project, stage).filter((d) => d.kind !== 'folder');
+  // Gather verified Studio Drive / Clients deliverable files for this stage, excluding archived prior rounds
+  const rawDeliverables = resolveStageDeliverables(project, stage).filter((d) => d.kind !== 'folder');
+  const nonArchived = rawDeliverables.filter((d) => !ARCHIVED_PATH_RE.test(d.relPath));
+  const deliverables = nonArchived.length > 0 ? nonArchived : rawDeliverables;
+  const manifestHit = loadHaceManifestForStage(project, stage, deliverables);
+  const manifest = manifestHit?.manifest || null;
+  const manifestExclude = new Set(
+    (manifest?.exclude || []).map((x) => String(x || '').replace(/^\/+|\/+$/g, '').toLowerCase()).filter(Boolean)
+  );
   const screenshots: Array<{
     width: number;
     name: string;
@@ -602,14 +676,25 @@ export async function openHaceReviewForStage(params: {
       ? allHtmlDeliverables.filter((d) => !isBuildHarnessHtml(d.relPath, d.name))
       : allHtmlDeliverables;
 
-  const stageLooksLikeVideoDeliverable =
-    videoCandidates.length > 0 &&
-    /\b(mp4|video|reel|motion|animation|cut|export|render)\b/i.test(
+  const stageIsWebOrDesign =
+    /\b(website|homepage|landing\s+page|web\s+app|design\s+system|creative\s+direction|mood\s*board|page\s+template|concept\s+direction|ui\s+design|prototype|web\s+preview)\b/i.test(
       `${stage.title} ${stage.deliverables.join(' ')}`
     );
 
-  // Pick the entry HTML page: prefer the most recently modified HTML file (e.g. a new boards.html from Round 2),
-  // breaking ties (within 10s) in favor of index.html.
+  // Exclude internal QA walkthrough videos (e.g. motion/homepage-ab-walkthrough-390.mp4) when HTML exists
+  const primaryVideoCandidates =
+    htmlDeliverables.length > 0
+      ? videoCandidates.filter((v) => !QA_WALKTHROUGH_VIDEO_RE.test(v.d.relPath))
+      : videoCandidates;
+
+  const stageLooksLikeVideoDeliverable =
+    primaryVideoCandidates.length > 0 &&
+    !stageIsWebOrDesign &&
+    /\b(mp4|video|film|reel|explainer|rough\s+cut|final\s+cut|animatic|master\s+render|video\s+export)\b/i.test(
+      `${stage.title} ${stage.deliverables.join(' ')}`
+    );
+
+  // Pick the entry HTML page: honor explicit hace.json first; otherwise prefer index.html or newest HTML.
   const rankedHtml = htmlDeliverables
     .map((d) => {
       const r = resolveSafeClientsPath(d.relPath);
@@ -618,35 +703,63 @@ export async function openHaceReviewForStage(params: {
     .filter((x) => x.mtimeMs > 0);
   const newestMtime = rankedHtml.reduce((m, x) => Math.max(m, x.mtimeMs), 0);
   const recentIndex = rankedHtml.find(
-    (x) => x.d.name.toLowerCase() === 'index.html' && newestMtime - x.mtimeMs <= 10_000
+    (x) => x.d.name.toLowerCase() === 'index.html' && newestMtime - x.mtimeMs <= 60_000
   );
-  const newestHtml = rankedHtml.sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
+  const newestHtml = [...rankedHtml].sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
   const candidateEntryHtml =
     recentIndex?.d ||
-    newestHtml?.d ||
     htmlDeliverables.find((d) => d.name.toLowerCase() === 'index.html') ||
+    newestHtml?.d ||
     htmlDeliverables[0];
 
-  // If this stage is delivering a video/reel and the only remaining HTML isn't an explicit storyboard/review board,
-  // prefer native Phase V video review so the reviewer gets the frame-accurate video player.
   const htmlIsExplicitReviewBoard = Boolean(
     candidateEntryHtml &&
-      /\b(storyboard|board|showcase|hace|review|preview|page|site)\b/i.test(
+      /\b(storyboard|board|showcase|hace|review|preview|page|site|website|homepage|index)\b/i.test(
         `${candidateEntryHtml.relPath} ${candidateEntryHtml.name}`
       )
   );
+
+  let explicitEntryAbs: string | null = null;
+  let explicitVideoAbs: string | null = null;
+  if (manifest && manifestHit) {
+    if (manifest.type === 'web') {
+      const targetEntry = path.resolve(manifestHit.dirAbs, manifest.entry || 'index.html');
+      if (targetEntry.startsWith(manifestHit.dirAbs) && fs.existsSync(targetEntry) && fs.statSync(targetEntry).isFile()) {
+        explicitEntryAbs = targetEntry;
+      }
+    } else if (manifest.type === 'video' && manifest.file) {
+      const targetVid = path.resolve(manifestHit.dirAbs, manifest.file);
+      if (targetVid.startsWith(manifestHit.dirAbs) && fs.existsSync(targetVid) && fs.statSync(targetVid).isFile()) {
+        explicitVideoAbs = targetVid;
+      }
+    }
+  }
+
   const entryHtml =
-    stageLooksLikeVideoDeliverable && !htmlIsExplicitReviewBoard ? undefined : candidateEntryHtml;
+    manifest?.type === 'video' || manifest?.type === 'screenshots'
+      ? undefined
+      : explicitEntryAbs
+        ? { relPath: '', name: path.basename(explicitEntryAbs) }
+        : stageLooksLikeVideoDeliverable && !htmlIsExplicitReviewBoard
+          ? undefined
+          : candidateEntryHtml;
+
   if (entryHtml) {
-    const resolvedEntry = resolveSafeClientsPath(entryHtml.relPath);
-    if (resolvedEntry && !resolvedEntry.stat.isDirectory()) {
-      const rootDir = path.dirname(resolvedEntry.absPath);
-      const entryPage = path.basename(resolvedEntry.absPath);
+    const resolvedEntryAbs = explicitEntryAbs
+      ? explicitEntryAbs
+      : (() => {
+          const r = resolveSafeClientsPath(entryHtml.relPath);
+          return r && !r.stat.isDirectory() ? r.absPath : null;
+        })();
+    if (resolvedEntryAbs) {
+      const rootDir = path.dirname(resolvedEntryAbs);
+      const entryPage = path.basename(resolvedEntryAbs);
       const previewFiles: Array<{ path: string; sha256: string; size: number; base64?: string }> = [];
       const seenPaths = new Set<string>();
+      const collectedPaths: Array<{ abs: string; relPosix: string; priority: number; size: number }> = [];
 
-      const walkPreview = (dir: string, depth: number) => {
-        if (depth > 5 || previewFiles.length >= MAX_PREVIEW_FILES) return;
+      const collectPreview = (dir: string, depth: number) => {
+        if (depth > 5 || collectedPaths.length >= MAX_PREVIEW_FILES * 2) return;
         let entries: fs.Dirent[];
         try {
           entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -654,54 +767,75 @@ export async function openHaceReviewForStage(params: {
           return;
         }
         for (const ent of entries) {
-          if (previewFiles.length >= MAX_PREVIEW_FILES) break;
-          if (ent.name.startsWith('.') || PREVIEW_SKIP_DIRS.has(ent.name)) continue;
+          if (ent.name.startsWith('.') || ent.name.startsWith('_')) continue;
+          const lowerName = ent.name.toLowerCase();
+          if (PREVIEW_SKIP_DIRS.has(lowerName) || /^round-\d+$/i.test(ent.name)) continue;
           const abs = path.join(dir, ent.name);
+          const relPosix = path.relative(rootDir, abs).split(path.sep).join('/');
+          if (manifestExclude.has(lowerName) || manifestExclude.has(relPosix.toLowerCase())) continue;
           if (ent.isDirectory()) {
-            walkPreview(abs, depth + 1);
+            collectPreview(abs, depth + 1);
             continue;
           }
           if (!ent.isFile()) continue;
           const fileExt = path.extname(ent.name).toLowerCase();
           if (!PREVIEW_EXTS.has(fileExt)) continue;
-          const relPosix = path.relative(rootDir, abs).split(path.sep).join('/');
-          if (!isValidPreviewRelPath(relPosix) || seenPaths.has(relPosix)) continue;
+          if (!isValidPreviewRelPath(relPosix)) continue;
           try {
             const st = fs.statSync(abs);
             if (st.size <= 0 || st.size > MAX_SINGLE_FILE_BYTES) continue;
-            ensureDownloadedIfNeeded(abs);
-            const buf = fs.readFileSync(abs);
-            if (buf.length <= 0 || buf.length > MAX_SINGLE_FILE_BYTES) continue;
-
-            const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-            const isNewSha = !fileBuffersBySha.has(sha256);
-            if (isNewSha) {
-              if (totalUniqueBytes + buf.length > MAX_TOTAL_REVIEW_BYTES) continue;
-              totalUniqueBytes += buf.length;
-              fileBuffersBySha.set(sha256, buf);
-            }
-
-            const canInline =
-              buf.length <= MAX_INLINE_FILE_BYTES &&
-              totalInlineBytes + buf.length <= MAX_INLINE_TOTAL_BYTES;
-            const inlineB64 = canInline ? buf.toString('base64') : undefined;
-            if (inlineB64) totalInlineBytes += buf.length;
-
-            seenPaths.add(relPosix);
-            const fEntry: { path: string; sha256: string; size: number; base64?: string } = {
-              path: relPosix,
-              sha256,
-              size: buf.length,
-            };
-            if (inlineB64) fEntry.base64 = inlineB64;
-            previewFiles.push(fEntry);
+            // Priority order guarantees entry HTML, companion HTML/CSS/JS, fonts, and assets ALWAYS fit before large MP4s.
+            let priority = 4;
+            if (relPosix === entryPage) priority = 0;
+            else if (!relPosix.includes('/') && (fileExt === '.html' || fileExt === '.css' || fileExt === '.js')) priority = 1;
+            else if (relPosix.startsWith('fonts/') || relPosix.startsWith('assets/')) priority = 2;
+            else if (fileExt === '.mp4' || fileExt === '.webm') priority = 5;
+            else priority = 3;
+            collectedPaths.push({ abs, relPosix, priority, size: st.size });
           } catch {
-            // Skip unreadable asset cleanly
+            // Skip unreadable asset
           }
         }
       };
 
-      walkPreview(rootDir, 0);
+      collectPreview(rootDir, 0);
+      collectedPaths.sort((a, b) => a.priority - b.priority || a.size - b.size || a.relPosix.localeCompare(b.relPosix));
+
+      for (const item of collectedPaths) {
+        if (previewFiles.length >= MAX_PREVIEW_FILES) break;
+        if (seenPaths.has(item.relPosix)) continue;
+        try {
+          ensureDownloadedIfNeeded(item.abs);
+          const buf = fs.readFileSync(item.abs);
+          if (buf.length <= 0 || buf.length > MAX_SINGLE_FILE_BYTES) continue;
+
+          const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+          const isNewSha = !fileBuffersBySha.has(sha256);
+          if (isNewSha) {
+            if (totalUniqueBytes + buf.length > MAX_TOTAL_REVIEW_BYTES) continue;
+            totalUniqueBytes += buf.length;
+            fileBuffersBySha.set(sha256, buf);
+          }
+
+          const canInline =
+            buf.length <= MAX_INLINE_FILE_BYTES &&
+            totalInlineBytes + buf.length <= MAX_INLINE_TOTAL_BYTES;
+          const inlineB64 = canInline ? buf.toString('base64') : undefined;
+          if (inlineB64) totalInlineBytes += buf.length;
+
+          seenPaths.add(item.relPosix);
+          const fEntry: { path: string; sha256: string; size: number; base64?: string } = {
+            path: item.relPosix,
+            sha256,
+            size: buf.length,
+          };
+          if (inlineB64) fEntry.base64 = inlineB64;
+          previewFiles.push(fEntry);
+        } catch {
+          // Skip unreadable asset cleanly
+        }
+      }
+
       if (previewFiles.length > 0 && seenPaths.has(entryPage)) {
         preview = {
           commit: `${stage.id}-r${roundNumber}`,
@@ -713,9 +847,11 @@ export async function openHaceReviewForStage(params: {
   }
 
   // Phase V native frame-accurate video review: when there is no HTML showcase preview,
-  // pick the newest .mp4/.webm deliverable (one video per review, up to 50 GiB, streamed via chunked upload).
-  if (!preview) {
-    const primaryVideo = videoCandidates[0];
+  // pick the explicit hace.json video file or the newest non-walkthrough .mp4/.webm deliverable.
+  if (!preview && manifest?.type !== 'screenshots') {
+    const primaryVideo = explicitVideoAbs
+      ? { absPath: explicitVideoAbs, d: { name: path.basename(explicitVideoAbs) } }
+      : primaryVideoCandidates[0] || videoCandidates[0];
     if (primaryVideo) {
       ensureDownloadedIfNeeded(primaryVideo.absPath);
       const stat = fs.statSync(primaryVideo.absPath);
