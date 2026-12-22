@@ -7028,7 +7028,7 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
     };
   }
 
-  // General Cloud Gateway request:
+  // General Cloud Gateway request (works for any task type with zero hardcoded presets):
   // - Lower-tier scoped tasks (kind === 'task') auto-start (skip brief approval when risk_tier <= 1).
   // - Whole projects or larger tasks (kind === 'project') wait for Luke's 1-tap approval in Yueh.
   const isScopedTask = gwReq.kind === 'task';
@@ -7037,12 +7037,41 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
       ? inputs.agent.trim().toLowerCase()
       : null;
 
+  // Collect any URLs inside structured inputs (e.g. figma_url, website_url, url, links)
+  const extraLinks: string[] = [];
+  for (const key of ['figma_url', 'figmaUrl', 'website_url', 'websiteUrl', 'doc_url', 'docUrl']) {
+    const val = inputs[key];
+    if (typeof val === 'string' && /^https?:\/\//i.test(val.trim())) {
+      extraLinks.push(val.trim());
+    }
+  }
+  const allLinks = Array.from(new Set([...links, ...extraLinks]));
+
+  // Preserve structured task context (phase, priority, dates, intake answers, notes) in Relay's direction
+  const structuredLines: string[] = [];
+  const skipKeys = new Set(['links', 'agent', 'reviewer_email']);
+  for (const [k, v] of Object.entries(inputs)) {
+    if (skipKeys.has(k) || v === null || v === undefined || v === '') continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      structuredLines.push(`- ${k}: ${v}`);
+    } else if (typeof v === 'object') {
+      try {
+        const serialized = JSON.stringify(v, null, 2);
+        if (serialized && serialized !== '{}' && serialized !== '[]') {
+          structuredLines.push(`- ${k}:\n${serialized.slice(0, 3000)}`);
+        }
+      } catch {
+        // ignore non-serializable input
+      }
+    }
+  }
+
   const { project } = await intakeProject({
     title: gwReq.title,
     direction: [
       gwReq.direction || gwReq.title,
-      siteUrl ? `URL: ${siteUrl}` : '',
-      `Requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}, type: ${gwReq.task_type}).`,
+      structuredLines.length > 0 ? `Task details from ${gwReq.agency_id.toUpperCase()} OS:\n${structuredLines.join('\n')}` : '',
+      `Requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}).`,
     ]
       .filter(Boolean)
       .join('\n\n'),
@@ -7050,7 +7079,7 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
     reviewer_email: reviewerEmail || undefined,
     source: 'api',
     source_ref: idemKey,
-    links,
+    links: allLinks,
     assignees: requestedAgent ? [requestedAgent] : undefined,
     execution_mode: requestedAgent ? 'single' : 'team',
     single_agent_id: requestedAgent,
