@@ -86,7 +86,7 @@ import { eventBus } from './event-bus.js';
 import { dispatchWebhookEvent } from './webhooks.js';
 import { workerHub, type WorkerUploadedFile } from './worker-hub.js';
 import { helperHubService } from './helper-hub-service.js';
-import { ensureClientAndProjectWorkspace } from './clients-sync.js';
+import { ensureClientAndProjectWorkspace, resolveClientsRoot } from './clients-sync.js';
 import {
   mirrorRelayRulesToSkillsRepo,
   writeProjectCloseoutToRecord,
@@ -6930,6 +6930,255 @@ function notifyGatewayForProject(
   });
 }
 
+function isSafePublicHttpsUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!/^https:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    const h = u.hostname.toLowerCase();
+    if (
+      h === 'localhost' ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal') ||
+      h === '127.0.0.1' ||
+      h === '0.0.0.0' ||
+      h.startsWith('10.') ||
+      h.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+      h.startsWith('169.254.') ||
+      h === '::1'
+    ) {
+      return null;
+    }
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function extFromContentTypeOrUrl(contentType: string | null, urlStr: string): string {
+  const ct = (contentType || '').split(';')[0].trim().toLowerCase();
+  const map: Record<string, string> = {
+    'image/svg+xml': '.svg',
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/webp': '.webp',
+    'image/avif': '.avif',
+    'image/gif': '.gif',
+    'application/pdf': '.pdf',
+  };
+  if (map[ct]) return map[ct];
+  try {
+    const pathname = new URL(urlStr).pathname;
+    const ext = path.extname(pathname).toLowerCase();
+    if (/^\.[a-z0-9]{2,5}$/.test(ext)) return ext;
+  } catch {
+    // ignore
+  }
+  return '.png';
+}
+
+function safeSlugName(raw: string, fallback: string): string {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return s || fallback;
+}
+
+async function downloadDesignSystemAsset(urlStr: string, destBaseNoExt: string): Promise<string | null> {
+  const safeUrl = isSafePublicHttpsUrl(urlStr);
+  if (!safeUrl) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const resp = await fetch(safeUrl, { signal: controller.signal });
+    if (!resp.ok) return null;
+    const len = Number(resp.headers.get('content-length') || 0);
+    if (len > 25 * 1024 * 1024) return null;
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length === 0 || buf.length > 25 * 1024 * 1024) return null;
+    const ext = extFromContentTypeOrUrl(resp.headers.get('content-type'), safeUrl);
+    const fullPath = `${destBaseNoExt}${ext}`;
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, buf);
+    return fullPath;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractDesignSystemLinks(ds: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  for (const k of ['figma_url', 'figmaUrl', 'figma', 'figma_file_url', 'figmaFileUrl']) {
+    const u = isSafePublicHttpsUrl(ds[k]);
+    if (u) out.push(u);
+  }
+  const examples = Array.isArray(ds.examples) ? ds.examples : [];
+  for (const ex of examples) {
+    if (!ex || typeof ex !== 'object') continue;
+    const rec = ex as Record<string, unknown>;
+    for (const k of ['figma_url', 'figmaUrl', 'figma']) {
+      const u = isSafePublicHttpsUrl(rec[k]);
+      if (u) out.push(u);
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+function summarizeDesignSystemForPrompt(
+  ds: Record<string, unknown>,
+  localRelDir?: string | null
+): string {
+  const lines: string[] = ['Client design system (from OS):'];
+  if (localRelDir) {
+    lines.push(
+      `- Full untruncated spec & downloaded logos/examples saved locally at: Clients/${localRelDir}/ (read design-system.json and README.md; use local files in logos/ and examples/ instead of expiring download links).`
+    );
+  }
+  for (const k of ['figma_url', 'figmaUrl', 'figma', 'figma_file_url', 'figmaFileUrl']) {
+    if (typeof ds[k] === 'string' && ds[k]) {
+      lines.push(`- Figma: ${ds[k]}`);
+      break;
+    }
+  }
+  const colors = Array.isArray(ds.colors) ? ds.colors : [];
+  if (colors.length > 0) {
+    const colorSummary = colors
+      .slice(0, 16)
+      .map((c) => {
+        if (!c || typeof c !== 'object') return String(c);
+        const r = c as Record<string, unknown>;
+        return [r.name, r.hex, r.role ? `(${r.role})` : ''].filter(Boolean).join(' ');
+      })
+      .join(', ');
+    lines.push(`- Colors (${colors.length}): ${colorSummary}`);
+  }
+  const headingFont = ds.heading_font || ds.headingFont || (ds.fonts as Record<string, unknown> | undefined)?.heading;
+  const bodyFont = ds.body_font || ds.bodyFont || (ds.fonts as Record<string, unknown> | undefined)?.body;
+  if (headingFont || bodyFont) {
+    lines.push(`- Fonts: heading=${String(headingFont || 'n/a')}, body=${String(bodyFont || 'n/a')}`);
+  }
+  const usageNotes = ds.usage_notes || ds.usageNotes || ds.notes;
+  if (typeof usageNotes === 'string' && usageNotes.trim()) {
+    lines.push(`- Usage notes: ${usageNotes.trim().slice(0, 800)}`);
+  }
+  const logos = Array.isArray(ds.logos) ? ds.logos : [];
+  if (logos.length > 0) {
+    lines.push(
+      `- Logos (${logos.length}): ${logos
+        .slice(0, 12)
+        .map((l) => {
+          if (!l || typeof l !== 'object') return String(l);
+          const r = l as Record<string, unknown>;
+          const bg = r.background || r.bg || r.variant || r.theme || '';
+          const local = r.local_path ? ` -> ${r.local_path}` : '';
+          return `${String(r.name || 'logo')}${bg ? ` [${bg}]` : ''}${local}`;
+        })
+        .join(', ')}`
+    );
+  }
+  const examples = Array.isArray(ds.examples) ? ds.examples : [];
+  if (examples.length > 0) {
+    lines.push(
+      `- Examples (${examples.length}): ${examples
+        .slice(0, 12)
+        .map((e) => {
+          if (!e || typeof e !== 'object') return String(e);
+          const r = e as Record<string, unknown>;
+          const local = r.local_path ? ` -> ${r.local_path}` : '';
+          return `${String(r.name || 'example')}${r.kind ? ` (${r.kind})` : ''}${local}`;
+        })
+        .join(', ')}`
+    );
+  }
+  return lines.join('\n');
+}
+
+async function materializeGatewayDesignSystem(
+  project: ProjectRecord,
+  rawDs: Record<string, unknown>
+): Promise<{ relDir: string | null; enrichedDs: Record<string, unknown> }> {
+  const clientsRoot = resolveClientsRoot();
+  if (!clientsRoot || !project.folder_path) {
+    return { relDir: null, enrichedDs: rawDs };
+  }
+  const relDir = path.posix.join(project.folder_path.replace(/\\/g, '/'), 'Context', 'design-system');
+  const absDir = path.join(clientsRoot, relDir);
+  fs.mkdirSync(absDir, { recursive: true });
+
+  const enriched: Record<string, unknown> = JSON.parse(JSON.stringify(rawDs));
+  const logos = Array.isArray(enriched.logos) ? enriched.logos : [];
+  const downloadedLogos: string[] = [];
+  for (let i = 0; i < logos.length && i < 24; i++) {
+    const item = logos[i];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const urlStr = String(
+      rec.download_url || rec.downloadUrl || rec.url || rec.file_url || rec.fileUrl || ''
+    ).trim();
+    if (!urlStr) continue;
+    const bg = String(rec.background || rec.bg || rec.variant || rec.theme || '').trim();
+    const stem = safeSlugName(`${rec.name || `logo-${i + 1}`}${bg ? `-${bg}` : ''}`, `logo-${i + 1}`);
+    const saved = await downloadDesignSystemAsset(urlStr, path.join(absDir, 'logos', stem));
+    if (saved) {
+      const rel = path.relative(absDir, saved).replace(/\\/g, '/');
+      rec.local_path = rel;
+      downloadedLogos.push(rel);
+    }
+  }
+
+  const examples = Array.isArray(enriched.examples) ? enriched.examples : [];
+  const downloadedExamples: string[] = [];
+  for (let i = 0; i < examples.length && i < 24; i++) {
+    const item = examples[i];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const urlStr = String(
+      rec.picture_url ||
+        rec.pictureUrl ||
+        rec.image_url ||
+        rec.imageUrl ||
+        rec.download_url ||
+        rec.downloadUrl ||
+        rec.url ||
+        ''
+    ).trim();
+    if (!urlStr) continue;
+    const stem = safeSlugName(`${rec.name || `example-${i + 1}`}`, `example-${i + 1}`);
+    const saved = await downloadDesignSystemAsset(urlStr, path.join(absDir, 'examples', stem));
+    if (saved) {
+      const rel = path.relative(absDir, saved).replace(/\\/g, '/');
+      rec.local_path = rel;
+      downloadedExamples.push(rel);
+    }
+  }
+
+  fs.writeFileSync(path.join(absDir, 'design-system.json'), JSON.stringify(enriched, null, 2) + '\n');
+  const mdLines = [
+    `# Client Design System — ${project.client || project.title}`,
+    '',
+    `Saved from OS intake on ${new Date().toISOString()}. All logos and example images below were downloaded locally so they do not expire after 7 days.`,
+    '',
+    summarizeDesignSystemForPrompt(enriched, relDir),
+    '',
+    'See `design-system.json` in this folder for the complete structured color, font, type style, token, logo, and example data.',
+  ];
+  fs.writeFileSync(path.join(absDir, 'README.md'), mdLines.join('\n') + '\n');
+  logActivity(
+    'orchestrator',
+    'gateway.design_system_saved',
+    `Saved client design system locally (${downloadedLogos.length} logos, ${downloadedExamples.length} examples) to Clients/${relDir}.`,
+    project.id
+  );
+  return { relDir, enrichedDs: enriched };
+}
+
 async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
   relay_project_id: string;
   relay_stage_id?: string | null;
@@ -7077,8 +7326,12 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
       ? inputs.agent.trim().toLowerCase()
       : null;
 
-  // Collect any URLs inside structured inputs (e.g. figma_url, website_url, url, links)
-  const extraLinks: string[] = [];
+  // Collect any URLs inside structured inputs (e.g. figma_url, website_url, url, links, design_system)
+  const rawDesignSystem =
+    inputs.design_system && typeof inputs.design_system === 'object' && !Array.isArray(inputs.design_system)
+      ? (inputs.design_system as Record<string, unknown>)
+      : null;
+  const extraLinks: string[] = rawDesignSystem ? extractDesignSystemLinks(rawDesignSystem) : [];
   for (const key of ['figma_url', 'figmaUrl', 'website_url', 'websiteUrl', 'doc_url', 'docUrl']) {
     const val = inputs[key];
     if (typeof val === 'string' && /^https?:\/\//i.test(val.trim())) {
@@ -7087,9 +7340,20 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
   }
   const allLinks = Array.from(new Set([...links, ...extraLinks]));
 
-  // Preserve structured task context (phase, priority, dates, intake answers, notes) in Relay's direction
+  // Preserve structured task context (phase, priority, dates, intake answers, notes) in Relay's direction.
+  // design_system is saved untruncated to Context/design-system/ (with logos & examples downloaded locally)
+  // so it never gets truncated at 3,000 chars and expiring 7-day URLs never break.
   const structuredLines: string[] = [];
-  const skipKeys = new Set(['links', 'agent', 'reviewer_email']);
+  const skipKeys = new Set([
+    'links',
+    'agent',
+    'reviewer_email',
+    'reviewer_emails',
+    'assigned_email',
+    'assignee_email',
+    'assignee_emails',
+    'design_system',
+  ]);
   for (const [k, v] of Object.entries(inputs)) {
     if (skipKeys.has(k) || v === null || v === undefined || v === '') continue;
     if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
@@ -7106,15 +7370,17 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
     }
   }
 
-  const { project } = await intakeProject({
+  const baseDirectionParts = [
+    gwReq.direction || gwReq.title,
+    structuredLines.length > 0 ? `Task details from ${gwReq.agency_id.toUpperCase()} OS:\n${structuredLines.join('\n')}` : '',
+    `Requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}).`,
+  ].filter(Boolean);
+
+  const { project, deduplicated } = await intakeProject({
     title: gwReq.title,
-    direction: [
-      gwReq.direction || gwReq.title,
-      structuredLines.length > 0 ? `Task details from ${gwReq.agency_id.toUpperCase()} OS:\n${structuredLines.join('\n')}` : '',
-      `Requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}).`,
-    ]
-      .filter(Boolean)
-      .join('\n\n'),
+    direction: rawDesignSystem
+      ? [...baseDirectionParts, summarizeDesignSystemForPrompt(rawDesignSystem, null)].join('\n\n')
+      : baseDirectionParts.join('\n\n'),
     client: clientName,
     reviewer_email: reviewerEmail || undefined,
     source: 'api',
@@ -7126,9 +7392,29 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
     risk_tier: isScopedTask ? 1 : 1,
     auto_advance: true,
     idempotency_key: idemKey,
-    async_planning: true,
+    skip_planning: Boolean(rawDesignSystem),
+    async_planning: !rawDesignSystem,
     skip_brief_approval: isScopedTask,
   });
+
+  if (rawDesignSystem && !deduplicated) {
+    const { relDir, enrichedDs } = await materializeGatewayDesignSystem(project, rawDesignSystem);
+    const dsSummary = summarizeDesignSystemForPrompt(enrichedDs, relDir);
+    updateProject(project.id, {
+      direction: [...baseDirectionParts, dsSummary].join('\n\n'),
+      state: 'planning',
+    });
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    setImmediate(() => {
+      void planProject(project.id, undefined, { skipBriefApproval: isScopedTask }).catch((err) => {
+        const msg = (err as Error)?.message || String(err);
+        console.error(`[orchestrator] async planProject failed for ${project.id}:`, err);
+        logActivity('orchestrator', 'project.plan_failed', `Planning failed: ${msg}`, project.id);
+        updateProject(project.id, { state: 'failed' });
+        eventBus.publish({ type: 'project.updated', projectId: project.id });
+      });
+    });
+  }
 
   return {
     relay_project_id: project.id,
