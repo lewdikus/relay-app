@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  getChatTurn,
   getNeedsYouItem,
   getSettings,
   listAgents,
@@ -1702,7 +1703,67 @@ function hydrateMentionedClientsFiles(promptText, clientsDir) {
   for (const f of files) hydrateClientsFile(f);
 }
 
-function runHelperMessageTask(m, env) {
+function appendLocalMessageLog(entry) {
+  try {
+    const baseDir = expandHome(config.workingDir) || path.join(os.homedir(), '.relay-worker');
+    const logDir = path.join(baseDir, 'Messages');
+    const logPath = path.join(logDir, 'inbox-log.md');
+    fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+    const ts = String(entry.createdAt || new Date().toISOString());
+    const from = String(entry.from || 'unknown');
+    const to = String(entry.to || 'unknown');
+    const thr = String(entry.threadId || '');
+    const mid = String(entry.msgId || '');
+    const body = String(entry.body || '').trim().slice(0, 4000);
+    const block = \`### \${ts} · \${from} → \${to} (\${thr} / \${mid})\\n\\n\${body}\\n\\n---\\n\\n\`;
+    let existing = '';
+    try {
+      existing = fs.readFileSync(logPath, 'utf8');
+    } catch {}
+    const combined = (block + existing).slice(0, 180000);
+    fs.writeFileSync(logPath, combined, { mode: 0o600 });
+  } catch {}
+}
+
+async function fetchRecentPeerHistory(peerAgent, excludeMsgId) {
+  try {
+    const me = String(config.agentId || '').trim().toLowerCase();
+    const peer = String(peerAgent || '').trim().toLowerCase();
+    if (!me || !peer || !config.hubUrl) return '';
+    const qs = \`?agent=\${encodeURIComponent(me)}&peer=\${encodeURIComponent(peer)}&limit=8&days=14\`;
+    const res = await Promise.race([
+      hubJsonRequest('GET', '/worker/messages' + qs),
+      new Promise((resolve) => setTimeout(() => resolve({ status: 0, data: null }), 5000)),
+    ]);
+    const list = Array.isArray(res?.data?.messages) ? res.data.messages : [];
+    const prior = list
+      .filter((x) => x && x.msg_id && x.msg_id !== excludeMsgId)
+      .sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0))
+      .slice(-6);
+    if (prior.length === 0) return '';
+    const lines = prior.map((x) => {
+      const f = x.from?.agent_id || '?';
+      const t = x.to?.agent_id || '?';
+      const ts = String(x.created_at || '').slice(0, 19).replace('T', ' ');
+      const excerpt = String(x.body || '').replace(/\\s+/g, ' ').trim().slice(0, 600);
+      return \`- [\${ts} UTC] \${f} → \${t} (thread \${x.thread_id || ''}): \${excerpt}\`;
+    });
+    return \`[RECENT MESSAGE HISTORY BETWEEN \${me.toUpperCase()} AND \${peer.toUpperCase()} (last 14 days — verified from Hub)]\\n\${lines.join('\\n')}\\n[END MESSAGE HISTORY]\\n\\n\`;
+  } catch {
+    return '';
+  }
+}
+
+async function runHelperMessageTask(m, env) {
+  const historyPrefix = await fetchRecentPeerHistory(m.from_agent, m.msg_id);
+  appendLocalMessageLog({
+    createdAt: m.created_at || new Date().toISOString(),
+    from: m.from_agent || 'agent',
+    to: config.agentId || 'agent',
+    threadId: m.thread_id || '',
+    msgId: m.msg_id || '',
+    body: m.prompt || m.body || '',
+  });
   return new Promise((resolve) => {
     const cwd = expandHome(config.workingDir) || process.cwd();
     const clientsDir = expandHome(driveCfg.clientsDirOverride || config.sharedRepoDir || '');
@@ -1783,9 +1844,11 @@ function runHelperMessageTask(m, env) {
       resolve({ ok: code === 0, output: msgOut.trim(), readOnly });
     });
     child.stdin.on('error', () => {});
-    const promptBody = readOnly && !m.reply_to
-      ? \`\${String(m.prompt || '')}\\n\\n[Note: You are running in read-only mode without shell tools. Write your direct reply text as your response — the worker will automatically send it back to \${m.from_agent || 'the sender'}.]\`
-      : String(m.prompt || '');
+    const myId = String(config.agentId || 'me');
+    const readOnlyGuard = readOnly && !m.reply_to
+      ? \`\\n\\n[IMPORTANT — READ-ONLY MESSAGE SESSION:\\n- You have NO write tools and NO shell tools in this session. You CANNOT edit files, start renders, queue jobs, or update STATUS.md.\\n- Answer questions, review files, and report verified facts from disk and the message history above.\\n- NEVER promise delivery dates, say "I'll do X", or accept a work request as if a job has started.\\n- If \${m.from_agent || 'the sender'} is asking you to DO work (export video, edit files, write copy, run commands, build, deploy), reply clearly: "I cannot start work from a read-only message. Send this via ~/.relay-worker/relay-ask delegate --to \${myId} --title \\"<short title>\\" --prompt \\"<instructions>\\" so it runs as a real job on my Mac."\\n- Write your direct reply text as your response — the worker will automatically send it back to \${m.from_agent || 'the sender'}.]\`
+      : '';
+    const promptBody = \`\${historyPrefix}\${String(m.prompt || '')}\${readOnlyGuard}\`;
     child.stdin.end(promptBody);
   });
 }
@@ -1831,6 +1894,14 @@ async function startHelperMessagePump() {
               console.error(\`[worker:\${config.agentId}] auto-reply for \${r.message.msg_id} failed: \${sent.error}\`);
             } else {
               console.log(\`[worker:\${config.agentId}] Sent auto-reply for \${r.message.msg_id} to \${r.message.from_agent}\`);
+              appendLocalMessageLog({
+                createdAt: new Date().toISOString(),
+                from: config.agentId || 'agent',
+                to: r.message.from_agent || 'agent',
+                threadId: r.message.thread_id || '',
+                msgId: (sent && sent.msg_id) || \`reply-\${r.message.msg_id}\`,
+                body: replyBody,
+              });
             }
           }
         }
@@ -2500,6 +2571,7 @@ import threading
 import time
 from urllib.parse import quote, urlparse
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "config.json")
@@ -3504,7 +3576,68 @@ def hydrate_mentioned_clients_files(prompt_text, clients_dir):
         hydrate_clients_file(f)
 
 
+def append_local_message_log(created_at, from_agent, to_agent, thread_id, msg_id, body):
+    try:
+        base_dir = expand_home(CONFIG.get("workingDir") or "") or os.path.join(os.path.expanduser("~"), ".relay-worker")
+        log_dir = os.path.join(base_dir, "Messages")
+        log_path = os.path.join(log_dir, "inbox-log.md")
+        os.makedirs(log_dir, mode=0o700, exist_ok=True)
+        ts = str(created_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        block = f"### {ts} · {from_agent} → {to_agent} ({thread_id} / {msg_id})\\n\\n{str(body or '').strip()[:4000]}\\n\\n---\\n\\n"
+        existing = ""
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                existing = fh.read()
+        except Exception:
+            pass
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write((block + existing)[:180000])
+        try:
+            os.chmod(log_path, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def fetch_recent_peer_history(peer_agent, exclude_msg_id):
+    try:
+        me = str(CONFIG.get("agentId") or "").strip().lower()
+        peer = str(peer_agent or "").strip().lower()
+        if not me or not peer or not CONFIG.get("hubUrl"):
+            return ""
+        qs = f"?agent={urllib.parse.quote(me)}&peer={urllib.parse.quote(peer)}&limit=8&days=14"
+        code, data = drive_hub_json("GET", "/worker/messages" + qs)
+        if code != 200 or not isinstance(data, dict):
+            return ""
+        items = data.get("messages") or []
+        prior = [x for x in items if isinstance(x, dict) and x.get("msg_id") and x.get("msg_id") != exclude_msg_id]
+        prior.sort(key=lambda x: int(x.get("seq") or 0))
+        prior = prior[-6:]
+        if not prior:
+            return ""
+        lines = []
+        for x in prior:
+            f = (x.get("from") or {}).get("agent_id") or "?"
+            t = (x.get("to") or {}).get("agent_id") or "?"
+            ts = str(x.get("created_at") or "")[:19].replace("T", " ")
+            excerpt = re.sub(r"\\s+", " ", str(x.get("body") or "")).strip()[:600]
+            lines.append(f"- [{ts} UTC] {f} → {t} (thread {x.get('thread_id') or ''}): {excerpt}")
+        return f"[RECENT MESSAGE HISTORY BETWEEN {me.upper()} AND {peer.upper()} (last 14 days — verified from Hub)]\\n" + "\\n".join(lines) + "\\n[END MESSAGE HISTORY]\\n\\n"
+    except Exception:
+        return ""
+
+
 def run_helper_message_task(m, env):
+    history_prefix = fetch_recent_peer_history(m.get("from_agent"), m.get("msg_id"))
+    append_local_message_log(
+        m.get("created_at"),
+        m.get("from_agent") or "agent",
+        CONFIG.get("agentId") or "agent",
+        m.get("thread_id") or "",
+        m.get("msg_id") or "",
+        m.get("prompt") or m.get("body") or "",
+    )
     cwd = expand_home(CONFIG.get("workingDir") or "")
     if not os.path.isdir(cwd):
         cwd = os.path.expanduser("~")
@@ -3561,10 +3694,19 @@ def run_helper_message_task(m, env):
         if skills_dir and os.path.isdir(skills_dir):
             args += ["--add-dir", skills_dir]
 
-    prompt_body = str(m.get("prompt") or "")
+    prompt_body = history_prefix + str(m.get("prompt") or "")
     if read_only and not m.get("reply_to"):
         sender = str(m.get("from_agent") or "the sender")
-        prompt_body += f"\\n\\n[Note: You are running in read-only mode without shell tools. Write your direct reply text as your response — the worker will automatically send it back to {sender}.]"
+        my_id = str(CONFIG.get("agentId") or "me")
+        prompt_body += (
+            f"\\n\\n[IMPORTANT — READ-ONLY MESSAGE SESSION:\\n"
+            f"- You have NO write tools and NO shell tools in this session. You CANNOT edit files, start renders, queue jobs, or update STATUS.md.\\n"
+            f"- Answer questions, review files, and report verified facts from disk and the message history above.\\n"
+            f"- NEVER promise delivery dates, say 'I will do X', or accept a work request as if a job has started.\\n"
+            f"- If {sender} is asking you to DO work (export video, edit files, write copy, run commands, build, deploy), reply clearly: "
+            f"'I cannot start work from a read-only message. Send this via ~/.relay-worker/relay-ask delegate --to {my_id} --title \\"<short title>\\" --prompt \\"<instructions>\\" so it runs as a real job on my Mac.'\\n"
+            f"- Write your direct reply text as your response — the worker will automatically send it back to {sender}.]"
+        )
 
     try:
         proc = subprocess.Popen(
@@ -3645,6 +3787,14 @@ def start_helper_message_pump():
                             print(f"[worker:{agent_id}] auto-reply for {msg_id} failed: {sent.get('error')}", file=sys.stderr, flush=True)
                         else:
                             print(f"[worker:{agent_id}] Sent auto-reply for {msg_id} to {msg['from_agent']}", flush=True)
+                            append_local_message_log(
+                                None,
+                                agent_id,
+                                msg.get("from_agent") or "agent",
+                                msg.get("thread_id") or "",
+                                (sent.get("msg_id") if isinstance(sent, dict) else None) or f"reply-{msg_id}",
+                                reply_body,
+                            )
                 f = run_helper_cli(cli_path, ["msg", "finish", msg_id, "done" if ok else "failed"], env, timeout_s=30)
                 if isinstance(f, dict) and f.get("error"):
                     print(f"[worker:{agent_id}] msg finish {msg_id}: {f.get('error')}", file=sys.stderr, flush=True)
@@ -4824,6 +4974,7 @@ import json
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 CFG_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "config.json")
@@ -4864,20 +5015,50 @@ def run_thread_cmd(argv):
         print(resp.read().decode("utf-8"))
 
 
+def run_messages_cmd(argv):
+    mp = argparse.ArgumentParser(
+        prog="relay-ask messages",
+        description="Read your recent sent and received agent-to-agent messages from the Relay Hub.",
+    )
+    mp.add_argument("--with", dest="peer", default="", help="Filter to messages exchanged with a specific agent (e.g. adam, cami, bob)")
+    mp.add_argument("--limit", type=int, default=15, help="Max messages to return (1-100)")
+    mp.add_argument("--days", type=int, default=14, help="Lookback window in days (0 = all)")
+    margs = mp.parse_args(argv)
+
+    if not os.path.exists(CFG_PATH):
+        print("Missing ~/.relay-worker/config.json", file=sys.stderr)
+        sys.exit(1)
+    with open(CFG_PATH, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    hub = str(cfg.get("hubUrl") or "").rstrip("/")
+    token = str(cfg.get("token") or cfg.get("workerToken") or "")
+    agent_id = str(cfg.get("agentId") or "agent")
+    limit = max(1, min(int(margs.limit or 15), 100))
+    days = max(0, int(margs.days or 0))
+    url = f"{hub}/worker/messages?agent={urllib.parse.quote(agent_id)}&limit={limit}&days={days}"
+    if margs.peer.strip():
+        url += f"&peer={urllib.parse.quote(margs.peer.strip().lower())}"
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        print(resp.read().decode("utf-8"))
+
+
 def run_delegate_cmd(argv):
     dp = argparse.ArgumentParser(
         prog="relay-ask delegate",
-        description="Ask Luke for 1-tap phone approval to run a full-access task on another studio agent.",
+        description="Delegate a full-access task to another studio agent. Low-risk internal studio work auto-starts immediately; external/costly/risky work asks Luke for 1-tap phone approval.",
     )
     dp.add_argument("--to", required=True, help="Target agent id (bob, cami, adam, zach, lucy)")
-    dp.add_argument("--title", required=True, help="Short task title for Luke's approval card")
-    dp.add_argument("--body", default="", help="Concise summary shown on Luke's approval card")
+    dp.add_argument("--title", required=True, help="Short task title")
+    dp.add_argument("--body", default="", help="Concise summary for Updates or Luke's approval card")
     dp.add_argument("--prompt", default="", help="Full task instructions for the target agent (defaults to --body)")
     dp.add_argument("--prompt-file", default="", help="Read full task instructions from a file")
     dp.add_argument("--project-id", default=None, help="Optional Relay project_id")
     dp.add_argument("--expires-hours", type=int, default=24)
+    dp.add_argument("--require-approval", action="store_true", help="Always ask Luke on his phone before starting")
     dp.add_argument("--no-notify", action="store_true", help="Do not ask the target agent to ping you when done")
-    dp.add_argument("--wait", action="store_true", help="Poll until Luke approves or declines and print JSON result")
+    dp.add_argument("--wait", action="store_true", help="Poll until completed (auto-approved) or approved/declined by Luke")
     dp.add_argument("--poll-seconds", type=int, default=5)
     dargs = dp.parse_args(argv)
 
@@ -4911,6 +5092,7 @@ def run_delegate_cmd(argv):
         "project_id": dargs.project_id,
         "notify_sender": not bool(dargs.no_notify),
         "expires_hours": dargs.expires_hours,
+        "require_approval": bool(dargs.require_approval),
     }
 
     req = urllib.request.Request(
@@ -4935,7 +5117,8 @@ def run_delegate_cmd(argv):
         preq = urllib.request.Request(poll_url, headers={"Authorization": "Bearer " + token})
         with urllib.request.urlopen(preq, timeout=20) as presp:
             status = json.loads(presp.read().decode("utf-8"))
-        if status.get("state") != "waiting":
+        st = status.get("state") or status.get("status")
+        if st not in ("waiting", "queued", "running"):
             print(json.dumps(status))
             return
 
@@ -4943,6 +5126,9 @@ def run_delegate_cmd(argv):
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "thread":
         run_thread_cmd(sys.argv[2:])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "messages":
+        run_messages_cmd(sys.argv[2:])
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "delegate":
         run_delegate_cmd(sys.argv[2:])
@@ -5044,7 +5230,7 @@ if __name__ == "__main__":
     main()
 `;
 
-workerInstallRouter.post('/delegate', (req, res) => {
+workerInstallRouter.post('/delegate', async (req, res) => {
   if (!isValidWorkerBearer(req.headers.authorization)) {
     res.status(401).json({ error: 'Invalid worker token.' });
     return;
@@ -5063,7 +5249,7 @@ workerInstallRouter.post('/delegate', (req, res) => {
     return;
   }
   try {
-    const item = createAgentDelegationAsk({
+    const result = await createAgentDelegationAsk({
       fromAgentId: fromAgent,
       toAgentId: toAgent,
       title,
@@ -5072,17 +5258,65 @@ workerInstallRouter.post('/delegate', (req, res) => {
       projectId: typeof req.body?.project_id === 'string' ? req.body.project_id : null,
       notifySender: req.body?.notify_sender !== false,
       expiresHours: Number(req.body?.expires_hours) || 24,
+      requireApproval: Boolean(req.body?.require_approval),
     });
     res.status(201).json({
-      item_id: item.id,
-      external_id: item.external_id,
-      state: item.state,
+      item_id: result.item.id,
+      external_id: result.item.external_id,
+      state: result.autoApproved ? 'running' : result.item.state,
+      auto_approved: result.autoApproved,
+      turn_id: result.turnId,
+      risk_reasons: result.riskReasons,
       to_agent: toAgent,
-      poll_url: `/worker/asks/${item.id}`,
+      poll_url: result.autoApproved && result.turnId
+        ? `/worker/turns/${result.turnId}`
+        : `/worker/asks/${result.item.id}`,
     });
   } catch (err) {
     res.status(400).json({ error: (err as Error).message });
   }
+});
+
+workerInstallRouter.get('/messages', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+  const agent = String(req.query.agent || '').trim().toLowerCase();
+  const peer = String(req.query.peer || '').trim().toLowerCase();
+  const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
+  const days = req.query.days !== undefined ? Math.max(0, Number(req.query.days) || 0) : 14;
+  if (!agent) {
+    res.status(400).json({ error: 'agent query param is required.' });
+    return;
+  }
+  const messages = helperHubService.listAgentMessages({
+    agentId: agent,
+    peerId: peer || undefined,
+    limit,
+    sinceDays: days > 0 ? days : undefined,
+  });
+  res.json({ agent_id: agent, peer_id: peer || null, messages });
+});
+
+workerInstallRouter.get('/turns/:turnId', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+  const turn = getChatTurn(String(req.params.turnId || '').trim());
+  if (!turn) {
+    res.status(404).json({ error: 'Turn not found.' });
+    return;
+  }
+  res.json({
+    turn_id: turn.id,
+    agent_id: turn.agent_id,
+    status: turn.status,
+    state: turn.status,
+    result: turn.reply || null,
+    updated_at: turn.updated_at || null,
+  });
 });
 
 workerInstallRouter.get('/threads/:threadId', async (req, res) => {

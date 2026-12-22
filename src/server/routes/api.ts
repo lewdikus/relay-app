@@ -1009,6 +1009,15 @@ apiRouter.post('/computers/:id/switches/off', (req, res) => {
   res.status(code).json(payload);
 });
 
+apiRouter.get('/agent-messages', (req, res) => {
+  const agent = String(req.query.agent || '').trim().toLowerCase() || undefined;
+  const search = String(req.query.q || '').trim() || undefined;
+  const limit = Math.min(Math.max(Number(req.query.limit) || 60, 1), 200);
+  const threads = helperHubService.listThreads({ agentId: agent, search, limit });
+  const totalMessages = threads.reduce((sum, t) => sum + t.message_count, 0);
+  res.json({ threads, total_messages: totalMessages });
+});
+
 // ---------- Project Priority & Client-Facing Hace Delivery ----------
 
 apiRouter.post('/projects/:id/priority', (req, res) => {

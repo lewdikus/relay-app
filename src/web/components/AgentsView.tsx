@@ -12,6 +12,7 @@ import {
   type StatusWord,
 } from './RelayPrimitives';
 import { AddAgentDialog, ConnectMacDialog } from './AgentDialogs';
+import { AgentMessagesPanel } from './AgentMessagesPanel';
 import { ComputersPanel } from './ComputersPanel';
 
 interface Props {
@@ -37,7 +38,7 @@ export function AgentsView({
   onNotify,
   onRefresh,
 }: Props) {
-  const [subTab, setSubTab] = useState<'agents' | 'computers'>('agents');
+  const [subTab, setSubTab] = useState<'agents' | 'computers' | 'messages'>('agents');
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [addAgentOpen, setAddAgentOpen] = useState(false);
   const [connectAgentId, setConnectAgentId] = useState<string | null>(null);
@@ -205,7 +206,7 @@ export function AgentsView({
         </div>
       </header>
 
-      {/* Text tabs: Agents | Computers */}
+      {/* Text tabs: Agents | Computers | Messages */}
       <div
         style={{
           height: 48,
@@ -221,6 +222,7 @@ export function AgentsView({
           [
             ['agents', 'Agents'],
             ['computers', 'Computers'],
+            ['messages', 'Messages'],
           ] as const
         ).map(([id, label]) => {
           const active = subTab === id;
@@ -230,7 +232,7 @@ export function AgentsView({
               type="button"
               onClick={() => {
                 setSubTab(id);
-                if (id === 'computers') setSelectedAgentId(null);
+                if (id !== 'agents') setSelectedAgentId(null);
               }}
               style={{
                 height: 36,
@@ -251,6 +253,8 @@ export function AgentsView({
         <div className="flex-1 min-h-0 overflow-y-auto" style={{ padding: 24, maxWidth: 960 }}>
           <ComputersPanel onNotify={onNotify} />
         </div>
+      ) : subTab === 'messages' ? (
+        <AgentMessagesPanel agents={agents} />
       ) : (
       /* Body split: table on left, 440px Detail panel starts BELOW header (Item #15) */
       <div className="flex-1 min-h-0 flex">

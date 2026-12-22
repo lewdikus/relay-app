@@ -4037,7 +4037,7 @@ function buildStageHandoffPrompt(
     `  Include \`"input":{"type":"text","label":"...","required":true}\` on any option where Luke needs to write changes or a reply. Relay will hold the next stage, send the question to Luke's Needs you inbox (and Yueh), and pass his decision and text into the next stage automatically. Only emit \`RELAY_ASK_JSON:\` when a real decision from Luke is needed before the next stage runs.`,
     `- Requesting a missing credential, API key, or account sign-in (NEVER ask Luke to paste a secret or token into chat or Needs you): emit \`RELAY_ASK_JSON:\` with \`"kind":"secret"\` (for API keys/tokens) or \`"kind":"account"\` (for CLI/OAuth logins like \`gh auth login\` or \`vercel login\`) and numbered \`"steps"\` explaining where to place it on your Mac:`,
     `  RELAY_ASK_JSON:{"kind":"secret","title":"Add Vercel token on ${agent?.machine_name || capitalize(stage.owner)}","body":"Needed to deploy staging previews.","steps":["Screen Share or SSH into ${agent?.machine_name || capitalize(stage.owner)}","Run: vercel login (or place VERCEL_TOKEN in a chmod 600 .env file outside Dropbox)"]}`,
-    `- Asking another studio agent (\`bob\`, \`cami\`, \`adam\`, \`zach\`, \`lucy\`): for read-only questions, reviews, or sign-off text, run \`~/.local/bin/yueh-helper msg send --to <agent_id> "Concise question with project/file context"\` and read their reply via \`~/.relay-worker/relay-ask thread <thread_id> --wait 45\`. When you need another agent to actually edit files, run shell commands, or deploy (e.g. Cloudflare/GitHub), request a 1-tap Luke approval via \`~/.relay-worker/relay-ask delegate --to <agent_id> --title "Short title" --prompt "Full instructions"\` — once Luke taps Approve on his phone, Relay runs it with full permissions on that agent and has them ping you back when done. Never run \`msg take\` manually, and never send secrets. Guide: ~/Developer/skills/skills/agent-messaging/SKILL.md.`,
+    `- Asking another studio agent (\`bob\`, \`cami\`, \`adam\`, \`zach\`, \`lucy\`): for read-only questions, reviews, or status checks, run \`~/.local/bin/yueh-helper msg send --to <agent_id> "Concise question with project/file context"\` and read their reply via \`~/.relay-worker/relay-ask thread <thread_id> --wait 45\`. Check prior sent/received messages with \`~/.relay-worker/relay-ask messages --with <agent_id>\` before saying no record exists. NEVER ask an agent to do work via \`msg send\`. To hand off real work (video exports, edits, copy, builds, deploys), run \`~/.relay-worker/relay-ask delegate --to <agent_id> --title "Short title" --prompt "Full instructions"\` — low-risk internal studio work inside ~/Studio/Clients auto-starts immediately on the target agent and pings you back when done; external publishing, deploys, paid API spend, or credential/system changes automatically route to Luke for 1-tap phone approval. Never run \`msg take\` manually, and never send secrets. Guide: ~/Developer/skills/skills/agent-messaging/SKILL.md.`,
     `  Relay will pause the stage, show Luke an on-machine checklist with no secret text box, and automatically retry this stage once he confirms it is in place.`,
     `- Do not touch files outside your write scope, edit template folders starting with "_", or commit secrets.`,
     `- Conserve credits: Relay is the orchestrator for this project. Implement this stage directly yourself. Do NOT spawn Opus subagents, do NOT run multi-round internal review loops (Relay handles cross-provider review), and if you ever spawn a helper for an independent non-overlapping task, wait for ALL background work to finish and merge before sending your final reply.`,
@@ -5123,7 +5123,67 @@ export function createStandaloneAgentAsk(params: {
   return item;
 }
 
-export function createAgentDelegationAsk(params: {
+export function classifyDelegationRisk(params: {
+  title: string;
+  body?: string;
+  prompt: string;
+  requireApproval?: boolean;
+}): { autoApprove: boolean; risk: 'low' | 'medium' | 'high'; reasons: string[] } {
+  const reasons: string[] = [];
+  if (params.requireApproval) {
+    reasons.push('sender requested Luke approval');
+  }
+  const text = `${params.title || ''}\n${params.body || ''}\n${params.prompt || ''}`;
+
+  // Strip benign negative phrases like "no paid generation", "nothing publishes", "no deploy"
+  // so routine safety disclaimers don't falsely trigger external-risk flags.
+  const sanitized = text.replace(
+    /\b(?:no|not|without|never|don't|do not|nothing|zero|skip(?:ping)?)\s+(?:new\s+)?(?:paid(?:\s+generation|\s+api|\s+credits|\s+spend)?|publish(?:ing|es|ed)?|deploy(?:ing|s|ed|ment)?|external\s+send|email(?:ing|s)?|post(?:ing|s)?|spend(?:ing)?|delet(?:e|ing)|remov(?:e|ing)|credits?)\b/gi,
+    ' '
+  );
+
+  const checks: Array<{ re: RegExp; reason: string; high?: boolean }> = [
+    {
+      re: /\b(?:publish\s+to|post\s+to|upload\s+to\s+(?:youtube|tiktok|linkedin|instagram)|schedule\s+(?:a\s+|the\s+)?(?:post|tweet|newsletter|email)|send\s+(?:an?\s+|the\s+)?(?:email|newsletter|slack|dm|client\s+message)|email\s+(?:the\s+)?client|go\s+live\s+on)\b/i,
+      reason: 'external publishing or client messaging',
+      high: true,
+    },
+    {
+      re: /\b(?:deploy\b|redeploy|cloudflare|wrangler|vercel|convex\s+deploy|dns\s+record|git\s+push|merge\s+pr|open\s+pr|production\s+db|prod\s+env|launchctl|brew\s+install|sudo\b|rm\s+-rf|drop\s+table)\b/i,
+      reason: 'production deploy, git push, or system change',
+      high: true,
+    },
+    {
+      re: /\b(?:elevenlabs|kling\b|runway\b|artlist|veo\b|heygen|midjourney|paid\s+api|buy\s+credits|spend\s+\$|invoice|stripe|billing|purchase)\b/i,
+      reason: 'paid API credits or billing',
+      high: true,
+    },
+    {
+      re: /\b(?:api[_\s-]?key|secret\s+key|webhook[_\s-]?secret|password|oauth|sign\s+in\s+to|log\s+in\s+to|credential|vault-token|rotat(?:e|ing)\s+(?:key|token|secret))\b/i,
+      reason: 'credentials, tokens, or account sign-in',
+      high: true,
+    },
+    {
+      re: /(?:~\/\.claude|~\/\.relay-worker|\/etc\/|~\/Library\/LaunchAgents|Desktop\/(?:Cami|Bob|Adam|Zach|Lucy)\/CLAUDE\.md)/i,
+      reason: 'agent or system configuration outside Studio Drive',
+    },
+  ];
+
+  let hasHigh = false;
+  for (const c of checks) {
+    if (c.re.test(sanitized)) {
+      reasons.push(c.reason);
+      if (c.high) hasHigh = true;
+    }
+  }
+
+  if (reasons.length > 0) {
+    return { autoApprove: false, risk: hasHigh ? 'high' : 'medium', reasons };
+  }
+  return { autoApprove: true, risk: 'low', reasons: [] };
+}
+
+export async function createAgentDelegationAsk(params: {
   fromAgentId: string;
   toAgentId: string;
   title: string;
@@ -5132,7 +5192,13 @@ export function createAgentDelegationAsk(params: {
   projectId?: string | null;
   notifySender?: boolean;
   expiresHours?: number;
-}): NeedsYouItem {
+  requireApproval?: boolean;
+}): Promise<{
+  item: NeedsYouItem;
+  autoApproved: boolean;
+  turnId: string | null;
+  riskReasons: string[];
+}> {
   const fromAgent = getAgent(params.fromAgentId);
   const toAgent = getAgent(params.toAgentId);
   if (!toAgent) {
@@ -5146,13 +5212,78 @@ export function createAgentDelegationAsk(params: {
   const cleanBody = String(params.body || '').trim() || cleanPrompt.slice(0, 500);
   const expiresHours = Math.min(Math.max(Number(params.expiresHours) || 24, 1), 168);
 
+  const riskEval = classifyDelegationRisk({
+    title: cleanTitle,
+    body: cleanBody,
+    prompt: cleanPrompt,
+    requireApproval: params.requireApproval,
+  });
+
+  if (riskEval.autoApprove) {
+    const pingLine =
+      params.notifySender !== false && fromId && fromId !== toAgent.id && getAgent(fromId)
+        ? `\n\nWhen finished (or if blocked), send a short status summary back to ${fromName} via:\n  ~/.local/bin/yueh-helper msg send --to ${fromId} "<concise result with output paths>"`
+        : '';
+    const safetyFence =
+      `\n\n[Auto-approved internal studio handoff scope: work inside ~/Studio/Clients and local project working folders only. Do NOT publish externally, deploy to production, push to git remotes, spend paid API credits, or delete existing approved source files. If any step requires those, stop and raise a ~/.relay-worker/relay-ask card to Luke.]`;
+    const delegatedPrompt = `Delegated task requested by ${fromName} (auto-started as low-risk internal studio work):\nTitle: ${cleanTitle}\n\n${cleanPrompt}${safetyFence}${pingLine}`;
+
+    const started = await startChatTurn({
+      agent_id: toAgent.id,
+      conversation_id: null,
+      project_id: params.projectId || null,
+      prompt: delegatedPrompt,
+    });
+
+    logActivity(
+      'relay',
+      'delegation.auto_started',
+      `Auto-started ${fromName}'s internal handoff to ${toName}: ${cleanTitle} (turn ${started.turn.id}).`,
+      params.projectId || null
+    );
+
+    const infoItem = createNeedsYouItem({
+      project_id: params.projectId || null,
+      stage_id: null,
+      kind: 'info',
+      title: `Handoff started: ${fromName} → ${toName} (${cleanTitle})`,
+      body: `${cleanBody}\n\nAuto-started as internal studio work (no publishing, deploys, or paid spend). ${toName} will message ${fromName} when done.`,
+      risk: 'low',
+      machine: toAgent.machine_name || toName,
+      options: [],
+      answer_mode: 'phone',
+      require_face_id: false,
+      expires_at: hoursFromNowIso(72),
+      meta: {
+        delegation: true,
+        auto_approved: true,
+        turn_id: started.turn.id,
+        from_agent: fromId,
+        to_agent: toAgent.id,
+        agent_id: fromId,
+        agent_name: fromName,
+        task_title: cleanTitle,
+        notify_sender: params.notifySender !== false,
+        wake_agent: false,
+      },
+    });
+    eventBus.publish({ type: 'item.updated', itemId: infoItem.id });
+
+    return {
+      item: infoItem,
+      autoApproved: true,
+      turnId: started.turn.id,
+      riskReasons: [],
+    };
+  }
+
   const item = createNeedsYouItem({
     project_id: params.projectId || null,
     stage_id: null,
     kind: 'agent_ask',
     title: `${fromName} wants ${toName} to: ${cleanTitle}`,
-    body: cleanBody,
-    risk: 'medium',
+    body: `${cleanBody}\n\nNeeds your approval because: ${riskEval.reasons.join(', ')}.`,
+    risk: riskEval.risk,
     machine: toAgent.machine_name || toName,
     options: [
       { id: 'approve', label: `Approve & run on ${toName}`, style: 'primary' },
@@ -5169,6 +5300,8 @@ export function createAgentDelegationAsk(params: {
     expires_at: hoursFromNowIso(expiresHours),
     meta: {
       delegation: true,
+      auto_approved: false,
+      risk_reasons: riskEval.reasons,
       from_agent: fromId,
       to_agent: toAgent.id,
       agent_id: fromId,
@@ -5181,7 +5314,12 @@ export function createAgentDelegationAsk(params: {
   });
   eventBus.publish({ type: 'item.updated', itemId: item.id });
   void rewriteAskCardToPlainEnglish(item.id);
-  return item;
+  return {
+    item,
+    autoApproved: false,
+    turnId: null,
+    riskReasons: riskEval.reasons,
+  };
 }
 
 const MAX_YUEH_REPLY_FILE_BYTES = 25 * 1024 * 1024;

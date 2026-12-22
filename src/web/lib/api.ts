@@ -92,6 +92,34 @@ export interface DeliverableFile {
   downloadUrl: string;
 }
 
+export interface AgentMessageRecord {
+  seq: number;
+  msg_id: string;
+  from: { agent_id: string; computer_id: string };
+  to: { agent_id: string };
+  thread_id: string;
+  reply_to: string | null;
+  body: string;
+  created_at: string;
+  state: string;
+  state_at: string;
+  reason: string | null;
+}
+
+export interface AgentMessageThread {
+  thread_id: string;
+  participants: string[];
+  message_count: number;
+  last_message_at: string;
+  first_message_at: string;
+  latest_from: string;
+  latest_to: string;
+  latest_state: string;
+  preview: string;
+  paused: boolean;
+  messages: AgentMessageRecord[];
+}
+
 export interface ClientsDirListing {
   relPath: string;
   parentRelPath: string | null;
@@ -556,6 +584,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     }),
+
+  // Agent-to-agent messages (HelperHub)
+  listAgentMessages: (params?: { agent?: string; q?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.agent) qs.set('agent', params.agent);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return req<{ threads: AgentMessageThread[]; total_messages: number }>(`/api/agent-messages${suffix}`);
+  },
 
   // Chat
   listChatTurns: (agentId: string) =>

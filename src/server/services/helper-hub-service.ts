@@ -603,6 +603,214 @@ class HelperHubService {
     };
   }
 
+  listAgentMessages(params: {
+    agentId?: string;
+    peerId?: string;
+    limit?: number;
+    sinceDays?: number;
+  } = {}): Array<{
+    seq: number;
+    msg_id: string;
+    from: { agent_id: string; computer_id: string };
+    to: { agent_id: string };
+    thread_id: string;
+    reply_to: string | null;
+    body: string;
+    created_at: string;
+    state: string;
+    state_at: string;
+    reason: string | null;
+  }> {
+    if (!this.messageStore) return [];
+    const agent = params.agentId?.trim().toLowerCase() || '';
+    const peer = params.peerId?.trim().toLowerCase() || '';
+    const limit = Math.min(Math.max(Number(params.limit) || 30, 1), 200);
+    const sinceMs =
+      params.sinceDays && Number.isFinite(params.sinceDays) && params.sinceDays > 0
+        ? Date.now() - params.sinceDays * 86400 * 1000
+        : 0;
+
+    const all = Object.values(this.messageStore.data.messages)
+      .filter((raw) => {
+        const m = raw as {
+          created_at?: string;
+          from?: { agent_id?: string };
+          to?: { agent_id?: string };
+          seq: number;
+        };
+        if (sinceMs > 0) {
+          const ts = Date.parse(String(m.created_at || ''));
+          if (Number.isFinite(ts) && ts < sinceMs) return false;
+        }
+        const fromId = String(m.from?.agent_id || '').toLowerCase();
+        const toId = String(m.to?.agent_id || '').toLowerCase();
+        if (agent && peer) {
+          return (fromId === agent && toId === peer) || (fromId === peer && toId === agent);
+        }
+        if (agent) {
+          return fromId === agent || toId === agent;
+        }
+        return true;
+      })
+      .sort((a, b) => b.seq - a.seq)
+      .slice(0, limit);
+
+    return all.map((m) => ({
+      seq: m.seq,
+      ...(this.messageStore!.view(m) as {
+        msg_id: string;
+        from: { agent_id: string; computer_id: string };
+        to: { agent_id: string };
+        thread_id: string;
+        reply_to: string | null;
+        body: string;
+        created_at: string;
+        state: string;
+        state_at: string;
+        reason: string | null;
+      }),
+    }));
+  }
+
+  listThreads(params: {
+    agentId?: string;
+    search?: string;
+    limit?: number;
+  } = {}): Array<{
+    thread_id: string;
+    participants: string[];
+    message_count: number;
+    last_message_at: string;
+    first_message_at: string;
+    latest_from: string;
+    latest_to: string;
+    latest_state: string;
+    preview: string;
+    paused: boolean;
+    messages: Array<{
+      seq: number;
+      msg_id: string;
+      from: { agent_id: string; computer_id: string };
+      to: { agent_id: string };
+      thread_id: string;
+      reply_to: string | null;
+      body: string;
+      created_at: string;
+      state: string;
+      state_at: string;
+      reason: string | null;
+    }>;
+  }> {
+    if (!this.messageStore) return [];
+    const agent = params.agentId?.trim().toLowerCase() || '';
+    const q = params.search?.trim().toLowerCase() || '';
+    const limit = Math.min(Math.max(Number(params.limit) || 60, 1), 200);
+
+    const byThread = new Map<
+      string,
+      Array<{
+        seq: number;
+        msg_id: string;
+        from: { agent_id: string; computer_id: string };
+        to: { agent_id: string };
+        thread_id: string;
+        reply_to: string | null;
+        body: string;
+        created_at: string;
+        state: string;
+        state_at: string;
+        reason: string | null;
+      }>
+    >();
+
+    for (const raw of Object.values(this.messageStore.data.messages)) {
+      const view = {
+        seq: raw.seq,
+        ...(this.messageStore.view(raw) as {
+          msg_id: string;
+          from: { agent_id: string; computer_id: string };
+          to: { agent_id: string };
+          thread_id: string;
+          reply_to: string | null;
+          body: string;
+          created_at: string;
+          state: string;
+          state_at: string;
+          reason: string | null;
+        }),
+      };
+      const arr = byThread.get(view.thread_id) || [];
+      arr.push(view);
+      byThread.set(view.thread_id, arr);
+    }
+
+    const threads: Array<{
+      thread_id: string;
+      participants: string[];
+      message_count: number;
+      last_message_at: string;
+      first_message_at: string;
+      latest_from: string;
+      latest_to: string;
+      latest_state: string;
+      preview: string;
+      paused: boolean;
+      messages: Array<{
+        seq: number;
+        msg_id: string;
+        from: { agent_id: string; computer_id: string };
+        to: { agent_id: string };
+        thread_id: string;
+        reply_to: string | null;
+        body: string;
+        created_at: string;
+        state: string;
+        state_at: string;
+        reason: string | null;
+      }>;
+    }> = [];
+
+    for (const [threadId, msgs] of byThread.entries()) {
+      msgs.sort((a, b) => a.seq - b.seq);
+      const participants = Array.from(
+        new Set(
+          msgs.flatMap((m) => [
+            String(m.from?.agent_id || '').toLowerCase(),
+            String(m.to?.agent_id || '').toLowerCase(),
+          ]).filter(Boolean)
+        )
+      );
+      if (agent && !participants.includes(agent)) continue;
+      if (q) {
+        const hay = `${threadId} ${participants.join(' ')} ${msgs.map((m) => m.body).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      const first = msgs[0];
+      const latest = msgs[msgs.length - 1];
+      const th = this.messageStore.data.threads[threadId];
+      threads.push({
+        thread_id: threadId,
+        participants,
+        message_count: msgs.length,
+        last_message_at: latest.created_at,
+        first_message_at: first.created_at,
+        latest_from: String(latest.from?.agent_id || ''),
+        latest_to: String(latest.to?.agent_id || ''),
+        latest_state: latest.state,
+        preview: String(first.body || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+        paused: Boolean(th?.paused),
+        messages: msgs,
+      });
+    }
+
+    threads.sort((a, b) => {
+      const ta = Date.parse(a.last_message_at || '') || 0;
+      const tb = Date.parse(b.last_message_at || '') || 0;
+      return tb - ta;
+    });
+    return threads.slice(0, limit);
+  }
+
   getStatus(port: number): {
     ready: boolean;
     ws_url: string;
