@@ -3025,6 +3025,7 @@ function buildProjectDeliveryPackage(
   stages: StageRecord[]
 ): {
   body: string;
+  rawBody: string;
   folderPath: string | null;
   dropboxUrl: string | null;
   liveLinks: Array<{ label: string; url: string }>;
@@ -3036,11 +3037,31 @@ function buildProjectDeliveryPackage(
   const haceLinks: Array<{ email: string; url: string }> = [];
   const seenHace = new Set<string>();
   const verifiedExports: string[] = [];
+  const shortExportSpecs = new Map<string, string>();
+
+  const isStagingOrDeliverableHost = (url: string): boolean => {
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return /(vercel\.app|netlify\.app|webflow\.io|pages\.dev|figma\.com|docs\.google\.com|drive\.google\.com|loom\.com|github\.com|framer\.website)$/.test(
+        host
+      );
+    } catch {
+      return false;
+    }
+  };
 
   for (let i = stages.length - 1; i >= 0; i--) {
     const st = stages[i];
     if (st.export_check) {
       verifiedExports.push(formatExportCheckSummary(st.export_check));
+      const ec = st.export_check;
+      const specParts: string[] = [];
+      if (ec.width && ec.height) specParts.push(`${ec.width}×${ec.height}`);
+      if (ec.fps) specParts.push(`${Math.round(ec.fps)}fps`);
+      if (ec.duration_sec) specParts.push(`${Math.round(ec.duration_sec)}s`);
+      if (ec.file_name && specParts.length > 0 && !shortExportSpecs.has(ec.file_name)) {
+        shortExportSpecs.set(ec.file_name, specParts.join(' · '));
+      }
     }
     for (const f of resolveStageDeliverables(project, st)) {
       if (f.kind === 'folder') continue;
@@ -3058,8 +3079,9 @@ function buildProjectDeliveryPackage(
       const url = raw.replace(/[.,);:]+$/, '');
       if (
         !/localhost|127\.0\.0\.1|review\.hace\.cloud/i.test(url) &&
+        isStagingOrDeliverableHost(url) &&
         !seenUrls.has(url) &&
-        liveLinks.length < 8
+        liveLinks.length < 6
       ) {
         seenUrls.add(url);
         try {
@@ -3070,11 +3092,16 @@ function buildProjectDeliveryPackage(
         }
       }
     }
-    for (const rev of listHaceReviewsForStage(st.id)) {
-      for (const l of rev.links || []) {
-        if (l.url && !seenHace.has(l.url) && haceLinks.length < 3) {
-          seenHace.add(l.url);
-          haceLinks.push({ email: l.email || 'Hace', url: l.url });
+    // Keep only the latest stage that has a Hace review (most recent round first)
+    if (haceLinks.length === 0) {
+      const stageRevs = listHaceReviewsForStage(st.id);
+      const latestRev = stageRevs[0];
+      if (latestRev) {
+        for (const l of latestRev.links || []) {
+          if (l.url && !seenHace.has(l.url) && haceLinks.length < 2) {
+            seenHace.add(l.url);
+            haceLinks.push({ email: l.email || 'Hace', url: l.url });
+          }
         }
       }
     }
@@ -3083,66 +3110,110 @@ function buildProjectDeliveryPackage(
   const folderPath = project.folder_path || null;
   const usingStudioDrive = isRelayUsingStudioDrive();
   const dropboxUrl = usingStudioDrive ? null : buildDropboxFolderWebUrl(folderPath);
-  const driveLinks = listDeliveryLinksForProject(folderPath, 6);
-  const hasFinalVideo = driveLinks.some((d) => /\.(mp4|mov|webm)$/i.test(d.name));
+  const driveLinks = listDeliveryLinksForProject(folderPath, 8);
+  const hasFinalNonAnimaticVideo = driveLinks.some(
+    (d) => /\.(mp4|mov|webm)$/i.test(d.name) && !/animatic|rough|draft/i.test(d.name)
+  );
   const isIntermediateStageHtml = (name: string): boolean =>
     /^(?:stage|animatic-stage|styleframes|board|reference)\.html$/i.test(name);
   for (const dl of driveLinks) {
-    if (hasFinalVideo && isIntermediateStageHtml(dl.name)) continue;
-    if (!seenUrls.has(dl.url) && liveLinks.length < 10) {
+    if (hasFinalNonAnimaticVideo && isIntermediateStageHtml(dl.name)) continue;
+    if (hasFinalNonAnimaticVideo && /animatic|rough|draft/i.test(dl.name) && /\.(mp4|mov|webm)$/i.test(dl.name)) {
+      continue;
+    }
+    if (hasFinalNonAnimaticVideo && /^index\.html$/i.test(dl.name) && /\/0[1-3]-/i.test(dl.rel_path)) {
+      continue;
+    }
+    if (!seenUrls.has(dl.url) && liveLinks.length < 8) {
       seenUrls.add(dl.url);
       liveLinks.push({ label: dl.name, url: dl.url });
     }
   }
 
-  // Surface final media, HTML, PDFs, and key docs first
+  const isClientDeliverable = (relPath: string, name: string): boolean => {
+    const p = relPath.toLowerCase();
+    const base = name.toLowerCase();
+    if (/(^|\/)(qa|review-frames|frames|screenshots|source|_working|_archive|tmp)(\/|$)/.test(p)) {
+      return false;
+    }
+    if (
+      /^(hace\.json|status\.md|report\.md|direction\.md|brief\.md|asset-inventory\.md|beat-sheet\.md|storyboard\.md|stage\.html|animatic-stage\.html|styleframes\.html|board\.html|reference\.html|dense-strip\..*|sheet\.jpg|strip-.*\.jpg|frame-.*\.png)$/.test(
+        base
+      )
+    ) {
+      return false;
+    }
+    if (hasFinalNonAnimaticVideo && /animatic|rough|draft/.test(base) && /\.(mp4|mov|webm)$/.test(base)) {
+      return false;
+    }
+    if (hasFinalNonAnimaticVideo && /^index\.html$/.test(base) && /\/0[1-3]-/.test(p)) {
+      return false;
+    }
+    return true;
+  };
+
+  // Surface final media, copy, PDFs, and key docs first
   const priorityScore = (name: string): number => {
     const ext = path.extname(name).toLowerCase();
     if (['.mp4', '.mov', '.webm'].includes(ext)) return 0;
-    if (['.html', '.htm'].includes(ext)) return 1;
-    if (['.pdf', '.pptx', '.docx', '.xlsx'].includes(ext)) return 2;
-    if (['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext)) return 3;
-    if (/^(skill|status|readme)\.md$/i.test(name)) return 4;
-    return 5;
+    if (['.pdf', '.pptx', '.docx', '.xlsx'].includes(ext)) return 1;
+    if (ext === '.md' && /copy|caption|script|final|post/i.test(name)) return 2;
+    if (['.html', '.htm'].includes(ext)) return 3;
+    if (['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext)) return 4;
+    if (/^(skill|status|readme)\.md$/i.test(name)) return 5;
+    return 6;
   };
-  const topFiles = [...seenFiles.values()]
-    .sort((a, b) => priorityScore(a.name) - priorityScore(b.name))
-    .slice(0, 12);
+  const allRankedFiles = [...seenFiles.values()].sort((a, b) => priorityScore(a.name) - priorityScore(b.name));
+  const clientFiles = allRankedFiles
+    .filter((f) => isClientDeliverable(f.relPath, f.name))
+    .slice(0, 6);
 
-  const lines: string[] = [
-    `All ${stages.length} stage${stages.length === 1 ? '' : 's'} are approved and complete.`,
+  // Clean, human-first body (used by both Relay desktop and Yueh on phone)
+  const cleanLines: string[] = [
+    `All ${stages.length} stage${stages.length === 1 ? '' : 's'} are complete.`,
   ];
-
-  if (usingStudioDrive && folderPath) {
-    lines.push('', `Studio Drive folder: ~/Studio/Clients/${folderPath}`);
-  } else if (dropboxUrl && folderPath) {
-    lines.push('', `Dropbox folder: Clients/${folderPath}`, dropboxUrl);
-  } else if (folderPath) {
-    lines.push('', `Dropbox folder: Clients/${folderPath}`);
+  if (clientFiles.length > 0) {
+    cleanLines.push(
+      '',
+      'Final deliverables:',
+      ...clientFiles.map((f) => {
+        const spec = shortExportSpecs.get(f.name);
+        return spec ? `- ${f.name} (${spec})` : `- ${f.name}`;
+      })
+    );
   }
-
-  // Keep raw 400-char presigned R2 URLs out of the prose body; Relay and Yueh render them cleanly from meta.live_links.
   const shortPublicLinks = liveLinks.filter(
     (l) => !/r2\.cloudflarestorage\.com|X-Amz-Signature=/i.test(l.url)
   );
   if (shortPublicLinks.length > 0) {
-    lines.push('', 'Links:', ...shortPublicLinks.map((l) => `- ${l.label}: ${l.url}`));
+    cleanLines.push('', 'Links:', ...shortPublicLinks.map((l) => `- ${l.label}: ${l.url}`));
   }
 
+  // Full technical details tucked behind "View full technical details"
+  const rawLines: string[] = [
+    `All ${stages.length} stage${stages.length === 1 ? '' : 's'} are approved and complete.`,
+  ];
+  if (usingStudioDrive && folderPath) {
+    rawLines.push('', `Studio Drive folder: ~/Studio/Clients/${folderPath}`);
+  } else if (dropboxUrl && folderPath) {
+    rawLines.push('', `Dropbox folder: Clients/${folderPath}`, dropboxUrl);
+  } else if (folderPath) {
+    rawLines.push('', `Dropbox folder: Clients/${folderPath}`);
+  }
   if (verifiedExports.length > 0) {
-    lines.push('', 'Verified exports:', ...verifiedExports.slice(0, 3).map((x) => `- ${x}`));
+    rawLines.push('', 'Verified exports:', ...verifiedExports.slice(0, 4).map((x) => `- ${x}`));
   }
-
-  if (topFiles.length > 0) {
-    lines.push(
+  if (allRankedFiles.length > 0) {
+    rawLines.push(
       '',
-      `Final files (${seenFiles.size} total):`,
-      ...topFiles.map((f) => `- Clients/${f.relPath}`)
+      `All project files (${seenFiles.size} total):`,
+      ...allRankedFiles.slice(0, 20).map((f) => `- Clients/${f.relPath}`)
     );
   }
 
   return {
-    body: lines.join('\n'),
+    body: cleanLines.join('\n'),
+    rawBody: rawLines.join('\n'),
     folderPath,
     dropboxUrl,
     liveLinks,
@@ -3168,12 +3239,13 @@ export function completeProject(projectId: string): void {
     body: delivery.body,
     risk: 'low',
     machine: os.hostname(),
-    options: [{ id: 'dismiss', label: 'Got it', style: 'primary' }],
+    options: [{ id: 'dismiss', label: 'Done', style: 'primary' }],
     answer_mode: 'phone',
     expires_at: hoursFromNowIso(168),
     meta: {
       delivery_summary: true,
       wake_agent: false,
+      raw_body: delivery.rawBody,
       folder_path: delivery.folderPath,
       dropbox_url: delivery.dropboxUrl,
       live_links: delivery.liveLinks,

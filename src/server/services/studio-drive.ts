@@ -503,15 +503,35 @@ export function listDeliveryLinksForProject(
     files = listStudioDriveFiles({ prefix: sub, includeDeleted: false, limit: 200 });
   }
   if (files.length === 0) return [];
-  const score = (name: string) => {
-    const ext = path.extname(name).toLowerCase();
-    if (['.mp4', '.mov', '.webm'].includes(ext)) return 0;
-    if (['.html', '.htm'].includes(ext)) return 1;
-    if (['.pdf', '.pptx', '.docx', '.xlsx'].includes(ext)) return 2;
-    if (['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext)) return 3;
-    return 4;
+  const isInternalNoise = (relPath: string): boolean => {
+    const p = relPath.toLowerCase();
+    const base = path.basename(p);
+    if (/(^|\/)(qa|review-frames|frames|screenshots|source|_working|_archive|tmp)(\/|$)/.test(p)) {
+      return true;
+    }
+    if (
+      /^(hace\.json|status\.md|report\.md|direction\.md|brief\.md|asset-inventory\.md|beat-sheet\.md|storyboard\.md|stage\.html|animatic-stage\.html|styleframes\.html|board\.html|reference\.html|dense-strip\..*|sheet\.jpg|strip-.*\.jpg|frame-.*\.png)$/.test(
+        base
+      )
+    ) {
+      return true;
+    }
+    return false;
   };
-  const ranked = [...files].sort((a, b) => score(path.basename(a.rel_path)) - score(path.basename(b.rel_path)));
+  const filtered = files.filter((f) => !isInternalNoise(f.rel_path));
+  const pool = filtered.length > 0 ? filtered : files;
+  const score = (relPath: string) => {
+    const name = path.basename(relPath).toLowerCase();
+    const ext = path.extname(name);
+    const isDraft = /animatic|rough|draft|wip|preview/.test(name) || /\/0[1-3]-/.test(relPath.toLowerCase());
+    if (['.mp4', '.mov', '.webm'].includes(ext)) return isDraft ? 2 : 0;
+    if (['.pdf', '.pptx', '.docx', '.xlsx'].includes(ext)) return 1;
+    if (ext === '.md' && /copy|caption|script|final|post/.test(name)) return 1;
+    if (['.html', '.htm'].includes(ext)) return isDraft ? 4 : 2;
+    if (['.png', '.jpg', '.jpeg', '.webp', '.svg'].includes(ext)) return 3;
+    return 5;
+  };
+  const ranked = [...pool].sort((a, b) => score(a.rel_path) - score(b.rel_path));
   const out: Array<{ name: string; rel_path: string; url: string; size: number }> = [];
   for (const f of ranked.slice(0, maxLinks)) {
     const link = createPresignedShareLink({ relPath: f.rel_path, expiresHours: 168 });

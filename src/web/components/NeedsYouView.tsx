@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Copy, ExternalLink, FolderOpen, KeyRound } from 'lucide-react';
+import { Check, ChevronRight, Copy, Download, ExternalLink, FolderOpen, KeyRound } from 'lucide-react';
 import type { AgentRecord, NeedsYouItem, ProjectWithStages } from '@shared/types';
 import { api, type DeliverableFile } from '../lib/api';
 import { DeliverableIcon, FilePreviewModal } from './FilePreviewModal';
@@ -70,6 +70,7 @@ export function NeedsYouView({
   const [ruleReviewBy, setRuleReviewBy] = useState('');
   const [busyItemIds, setBusyItemIds] = useState<Set<string>>(() => new Set());
   const [showFullReport, setShowFullReport] = useState(false);
+  const [showAllDeliveryFiles, setShowAllDeliveryFiles] = useState(false);
   const [itemFiles, setItemFiles] = useState<DeliverableFile[]>([]);
   const [previewIdx, setPreviewIdx] = useState<number | null>(null);
 
@@ -110,6 +111,7 @@ export function NeedsYouView({
       setAskingBriefChanges(false);
       setBriefChangeText('');
       setShowFullReport(false);
+      setShowAllDeliveryFiles(false);
     }
   }, [selectedWaiting?.id]);
 
@@ -666,6 +668,540 @@ export function NeedsYouView({
                             </button>
                           </div>
                         </div>
+                      </div>
+                    );
+                  })()
+                ) : Boolean((selectedWaiting.meta as { delivery_summary?: boolean } | null)?.delivery_summary) ? (
+                  /* Clean human-first Delivery card */
+                  (() => {
+                    const meta = (selectedWaiting.meta || {}) as {
+                      delivery_summary?: boolean;
+                      raw_body?: string | null;
+                      dropbox_url?: string | null;
+                      live_links?: Array<{ label: string; url: string }>;
+                      hace_links?: Array<{ email: string; url: string }>;
+                    };
+                    const proj = selectedWaiting.project_id
+                      ? projectMap.get(selectedWaiting.project_id) || null
+                      : null;
+                    const cleanTitle = selectedWaiting.title.replace(/^Delivered:\s*/i, '').trim() || selectedWaiting.title;
+                    const stageCount = proj?.stages.length || selectedWaiting.stages?.length || 0;
+                    const haceLinks = Array.isArray(meta.hace_links)
+                      ? meta.hace_links.filter((l) => l && typeof l.url === 'string' && l.url.startsWith('http')).slice(0, 1)
+                      : [];
+                    const dropboxUrl =
+                      typeof meta.dropbox_url === 'string' && meta.dropbox_url.startsWith('http')
+                        ? meta.dropbox_url
+                        : null;
+                    const publicLinks = Array.isArray(meta.live_links)
+                      ? meta.live_links.filter(
+                          (l) =>
+                            l &&
+                            typeof l.url === 'string' &&
+                            l.url.startsWith('http') &&
+                            !/r2\.cloudflarestorage\.com|X-Amz-Signature=/i.test(l.url)
+                        )
+                      : [];
+
+                    const formatSize = (bytes: number | null | undefined): string => {
+                      if (bytes == null || bytes <= 0) return '';
+                      if (bytes < 1024) return `${bytes} B`;
+                      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+                      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+                    };
+
+                    const indexedFiles = itemFiles.map((f, idx) => ({ f, idx }));
+                    const hasFinalVideo = indexedFiles.some(
+                      ({ f }) => f.kind === 'video' && !/animatic|rough|draft/i.test(f.name)
+                    );
+                    const isCleanDeliverable = (f: DeliverableFile): boolean => {
+                      if (f.kind === 'folder') return false;
+                      const p = f.relPath.toLowerCase();
+                      const base = f.name.toLowerCase();
+                      if (/(^|\/)(qa|review-frames|frames|screenshots|source|_working|_archive|tmp)(\/|$)/.test(p)) {
+                        return false;
+                      }
+                      if (
+                        /^(hace\.json|status\.md|report\.md|direction\.md|brief\.md|asset-inventory\.md|beat-sheet\.md|storyboard\.md|stage\.html|animatic-stage\.html|styleframes\.html|board\.html|reference\.html|dense-strip\..*|sheet\.jpg|strip-.*\.jpg|frame-.*\.png)$/.test(
+                          base
+                        )
+                      ) {
+                        return false;
+                      }
+                      if (hasFinalVideo && f.kind === 'video' && /animatic|rough|draft/.test(base)) {
+                        return false;
+                      }
+                      if (hasFinalVideo && base === 'index.html' && /\/0[1-3]-/.test(p)) {
+                        return false;
+                      }
+                      return true;
+                    };
+
+                    const deliverableFiles = indexedFiles
+                      .filter(({ f }) => isCleanDeliverable(f))
+                      .sort((a, b) => {
+                        const rank = (k: DeliverableFile['kind'], name: string) => {
+                          if (k === 'video') return 0;
+                          if (k === 'image' || k === 'svg') return 1;
+                          if (k === 'markdown' && /copy|caption|script|post|final/i.test(name)) return 2;
+                          if (k === 'html') return 3;
+                          return 4;
+                        };
+                        return rank(a.f.kind, a.f.name) - rank(b.f.kind, b.f.name);
+                      });
+
+                    const primaryVideo = deliverableFiles.find(({ f }) => f.kind === 'video') || null;
+                    const primaryImages = !primaryVideo
+                      ? deliverableFiles.filter(({ f }) => f.kind === 'image' || f.kind === 'svg').slice(0, 4)
+                      : [];
+                    const listDeliverables = primaryVideo
+                      ? deliverableFiles.filter(({ f }) => f.relPath !== primaryVideo.f.relPath)
+                      : deliverableFiles;
+                    const technicalText =
+                      typeof meta.raw_body === 'string' && meta.raw_body.trim()
+                        ? meta.raw_body.trim()
+                        : selectedWaiting.body.includes('Verified exports:') || selectedWaiting.body.includes('Final files')
+                          ? selectedWaiting.body
+                              .split('\n')
+                              .filter((line) => !/r2\.cloudflarestorage\.com|X-Amz-Signature=/i.test(line))
+                              .join('\n')
+                              .trim()
+                          : '';
+                    const dismissOptionId = selectedWaiting.options[0]?.id || 'dismiss';
+
+                    return (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span
+                              className="r-mono"
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                color: 'var(--green, #4ade80)',
+                              }}
+                            >
+                              <Check size={12} strokeWidth={2.2} />
+                              <span className="lbl">
+                                DELIVERED{stageCount > 0 ? ` · ${stageCount} STAGES COMPLETE` : ''}
+                              </span>
+                            </span>
+                          </div>
+                          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 500, letterSpacing: '-0.01em' }}>
+                            {cleanTitle}
+                          </h2>
+                          <p style={{ margin: 0, fontSize: 14, lineHeight: 1.45, color: 'var(--muted)' }}>
+                            Ready in Studio Drive{proj?.client ? ` for ${proj.client}` : ''}.
+                          </p>
+                        </div>
+
+                        {primaryVideo && (
+                          <div
+                            style={{
+                              border: '1px solid var(--rule)',
+                              borderRadius: 18,
+                              overflow: 'hidden',
+                              background: '#09090B',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                background: '#050507',
+                                padding: 12,
+                              }}
+                            >
+                              <video
+                                key={primaryVideo.f.previewUrl}
+                                src={primaryVideo.f.previewUrl}
+                                controls
+                                playsInline
+                                preload="metadata"
+                                style={{
+                                  maxWidth: '100%',
+                                  maxHeight: 380,
+                                  borderRadius: 10,
+                                  display: 'block',
+                                }}
+                              />
+                            </div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 12,
+                                padding: '10px 14px',
+                                borderTop: '1px solid var(--rule)',
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div
+                                  style={{
+                                    fontSize: 14,
+                                    fontWeight: 500,
+                                    color: 'var(--text)',
+                                    lineHeight: 1.25,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {primaryVideo.f.name}
+                                </div>
+                                {primaryVideo.f.size != null && (
+                                  <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, lineHeight: 1.25 }}>
+                                    Final video · {formatSize(primaryVideo.f.size)}
+                                  </div>
+                                )}
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewIdx(primaryVideo.idx)}
+                                  className="r-btn-quiet"
+                                >
+                                  <span className="lbl">Expand</span>
+                                </button>
+                                <a
+                                  href={primaryVideo.f.downloadUrl}
+                                  download={primaryVideo.f.name}
+                                  className="r-btn-secondary"
+                                  style={{ textDecoration: 'none' }}
+                                >
+                                  <Download size={14} strokeWidth={1.7} />
+                                  <span className="lbl">Download</span>
+                                </a>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {primaryImages.length > 0 && (
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))',
+                              gap: 10,
+                            }}
+                          >
+                            {primaryImages.map(({ f, idx }) => (
+                              <button
+                                key={f.relPath}
+                                type="button"
+                                onClick={() => setPreviewIdx(idx)}
+                                style={{
+                                  border: '1px solid var(--rule)',
+                                  borderRadius: 14,
+                                  overflow: 'hidden',
+                                  background: '#0D0D10',
+                                  textAlign: 'left',
+                                  cursor: 'pointer',
+                                  padding: 0,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    height: 112,
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    padding: 8,
+                                    background: '#09090B',
+                                  }}
+                                >
+                                  <img
+                                    src={f.previewUrl}
+                                    alt={f.name}
+                                    loading="lazy"
+                                    style={{
+                                      maxWidth: '100%',
+                                      maxHeight: '100%',
+                                      objectFit: 'contain',
+                                      borderRadius: 4,
+                                    }}
+                                  />
+                                </div>
+                                <div
+                                  style={{
+                                    padding: '8px 10px',
+                                    borderTop: '1px solid var(--rule)',
+                                    fontSize: 12,
+                                    lineHeight: 1.25,
+                                    color: 'var(--text)',
+                                    whiteSpace: 'nowrap',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                  }}
+                                >
+                                  {f.name}
+                                </div>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {listDeliverables.length > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                            <span className="r-mono">
+                              {primaryVideo ? 'ALSO INCLUDED' : 'DELIVERABLES'}
+                            </span>
+                            <div
+                              style={{
+                                border: '1px solid var(--rule)',
+                                borderRadius: 16,
+                                overflow: 'hidden',
+                              }}
+                            >
+                              {listDeliverables.map(({ f, idx }, rowIdx) => {
+                                const folderHint = f.relPath.split('/').slice(-2, -1)[0] || '';
+                                const subParts = [
+                                  f.kind === 'video'
+                                    ? 'Video'
+                                    : f.kind === 'markdown'
+                                      ? 'Document'
+                                      : f.kind === 'image' || f.kind === 'svg'
+                                        ? 'Image'
+                                        : f.kind === 'html'
+                                          ? 'Preview'
+                                          : 'File',
+                                  formatSize(f.size),
+                                  folderHint && !/^output$/i.test(folderHint) ? folderHint : '',
+                                ].filter(Boolean);
+                                return (
+                                  <div
+                                    key={f.relPath}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      gap: 12,
+                                      padding: '10px 14px',
+                                      borderTop: rowIdx > 0 ? '1px solid var(--rule)' : 'none',
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewIdx(idx)}
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 10,
+                                        minWidth: 0,
+                                        flex: 1,
+                                        background: 'transparent',
+                                        border: 'none',
+                                        padding: 0,
+                                        textAlign: 'left',
+                                        cursor: 'pointer',
+                                        color: 'var(--text)',
+                                      }}
+                                    >
+                                      <span style={{ color: 'var(--muted)', flex: 'none', display: 'inline-flex' }}>
+                                        <DeliverableIcon kind={f.kind} size={15} />
+                                      </span>
+                                      <span style={{ minWidth: 0 }}>
+                                        <span
+                                          style={{
+                                            display: 'block',
+                                            fontSize: 14,
+                                            lineHeight: 1.25,
+                                            overflow: 'hidden',
+                                            textOverflow: 'ellipsis',
+                                            whiteSpace: 'nowrap',
+                                          }}
+                                        >
+                                          {f.name}
+                                        </span>
+                                        <span
+                                          style={{
+                                            display: 'block',
+                                            fontSize: 12,
+                                            lineHeight: 1.25,
+                                            color: 'var(--muted)',
+                                            marginTop: 3,
+                                          }}
+                                        >
+                                          {subParts.join(' · ')}
+                                        </span>
+                                      </span>
+                                    </button>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                                      <button
+                                        type="button"
+                                        onClick={() => setPreviewIdx(idx)}
+                                        className="r-btn-quiet"
+                                      >
+                                        <span className="lbl">View</span>
+                                      </button>
+                                      <a
+                                        href={f.downloadUrl}
+                                        download={f.name}
+                                        className="r-btn-quiet"
+                                        style={{ textDecoration: 'none' }}
+                                      >
+                                        <Download size={13} strokeWidth={1.7} />
+                                        <span className="lbl">Download</span>
+                                      </a>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void submitAnswer(selectedWaiting, dismissOptionId)}
+                            className={`r-btn-primary-lg${busy ? ' r-btn-working' : ''}`}
+                          >
+                            {busy && <RelayMark size={14} flip />}
+                            <span className="lbl">{busy ? 'Saving…' : 'Done'}</span>
+                          </button>
+
+                          {selectedWaiting.project_id && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void api
+                                  .openProjectFolder(selectedWaiting.project_id!)
+                                  .then(() => onNotify('Opened project folder in Finder'))
+                                  .catch((e) =>
+                                    onNotify(e instanceof Error ? e.message : 'Could not open folder')
+                                  );
+                              }}
+                              className="r-btn-secondary-lg"
+                            >
+                              <FolderOpen size={14} strokeWidth={1.7} />
+                              <span className="lbl">Open in Finder</span>
+                            </button>
+                          )}
+
+                          {dropboxUrl && (
+                            <a
+                              href={dropboxUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="r-btn-secondary-lg"
+                              style={{ textDecoration: 'none' }}
+                            >
+                              <ExternalLink size={14} strokeWidth={1.7} />
+                              <span className="lbl">Open in Dropbox</span>
+                            </a>
+                          )}
+
+                          {publicLinks.slice(0, 3).map((l) => (
+                            <a
+                              key={l.url}
+                              href={l.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="r-btn-secondary-lg"
+                              style={{ textDecoration: 'none' }}
+                            >
+                              <ExternalLink size={14} strokeWidth={1.7} />
+                              <span className="lbl">{l.label}</span>
+                            </a>
+                          ))}
+
+                          {haceLinks.map((l) => (
+                            <React.Fragment key={l.url}>
+                              <a
+                                href={l.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="r-btn-secondary-lg"
+                                style={{ textDecoration: 'none' }}
+                              >
+                                <ExternalLink size={14} strokeWidth={1.7} />
+                                <span className="lbl">Open in Hace</span>
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(l.url).then(() => {
+                                    onNotify('Hace review link copied');
+                                  });
+                                }}
+                                className="r-btn-quiet"
+                              >
+                                <Copy size={13} strokeWidth={1.7} />
+                                <span className="lbl">Copy link</span>
+                              </button>
+                            </React.Fragment>
+                          ))}
+                        </div>
+
+                        {(itemFiles.length > deliverableFiles.length || technicalText) && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+                              {itemFiles.length > deliverableFiles.length && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAllDeliveryFiles((v) => !v)}
+                                  className="r-btn-quiet"
+                                  style={{ padding: '4px 0', fontSize: 13 }}
+                                >
+                                  {showAllDeliveryFiles
+                                    ? 'Hide project files'
+                                    : `Show all ${itemFiles.length} project files`}
+                                </button>
+                              )}
+                              {technicalText && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowFullReport((v) => !v)}
+                                  className="r-btn-quiet"
+                                  style={{ padding: '4px 0', fontSize: 13 }}
+                                >
+                                  {showFullReport ? 'Hide technical details' : 'View technical details'}
+                                </button>
+                              )}
+                            </div>
+
+                            {showAllDeliveryFiles && (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                                {itemFiles.map((f, idx) => (
+                                  <button
+                                    key={f.relPath}
+                                    type="button"
+                                    onClick={() => setPreviewIdx(idx)}
+                                    className="r-chip hover:border-white/30 transition-colors"
+                                    style={{ cursor: 'pointer', background: 'transparent' }}
+                                    title={`Preview Clients/${f.relPath}`}
+                                  >
+                                    <DeliverableIcon kind={f.kind} size={14} />
+                                    <span>{f.name}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                            {showFullReport && technicalText && (
+                              <div
+                                style={{
+                                  border: '1px solid var(--rule)',
+                                  borderRadius: 16,
+                                  padding: '14px 16px',
+                                  maxHeight: 300,
+                                  overflowY: 'auto',
+                                  fontSize: 13,
+                                  lineHeight: 1.5,
+                                  color: 'var(--muted)',
+                                  whiteSpace: 'pre-wrap',
+                                }}
+                              >
+                                {technicalText}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })()
