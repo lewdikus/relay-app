@@ -86,6 +86,7 @@ import {
   startChatTurn,
   startProjectPipeline,
   stopStageExecution,
+  syncCloudGatewayNow,
 } from '../services/orchestrator.js';
 import { eventBus } from '../services/event-bus.js';
 import { detectCliProviders, testCliProvider } from '../services/ai.js';
@@ -109,6 +110,14 @@ import {
   getStudioBackupsStatus,
   runHubDatabaseBackup,
 } from '../services/studio-backups.js';
+import {
+  getCloudGatewayLocalStatus,
+  listGatewayAgencies,
+  listGatewayRequests,
+  saveCloudGatewayConfig,
+  testCloudGatewayHealth,
+  upsertGatewayAgency,
+} from '../services/cloud-gateway.js';
 import { listStudioDriveFiles } from '../db/index.js';
 import {
   ensureDownloadedIfNeeded,
@@ -1528,4 +1537,67 @@ apiRouter.get('/backups/hub-download', (_req, res) => {
     return;
   }
   res.json(out);
+});
+
+// ---------- Cloud Relay Gateway (/api/gateway/*) ----------
+
+apiRouter.get('/gateway/status', async (_req, res) => {
+  const local = getCloudGatewayLocalStatus();
+  if (!local.configured) {
+    res.json({ gateway: local, agencies: [], requests: [] });
+    return;
+  }
+  const [agRes, reqRes] = await Promise.all([listGatewayAgencies(), listGatewayRequests(50)]);
+  res.json({
+    gateway: local,
+    agencies: agRes.ok ? agRes.agencies : [],
+    requests: reqRes.ok ? reqRes.requests : [],
+    remote_error: agRes.error || reqRes.error || null,
+  });
+});
+
+apiRouter.post('/gateway/config', async (req, res) => {
+  try {
+    const saved = saveCloudGatewayConfig({
+      enabled: req.body?.enabled !== undefined ? Boolean(req.body.enabled) : undefined,
+      gateway_url: typeof req.body?.gateway_url === 'string' ? req.body.gateway_url : undefined,
+      hub_secret: typeof req.body?.hub_secret === 'string' ? req.body.hub_secret : undefined,
+      poll_interval_ms:
+        req.body?.poll_interval_ms !== undefined ? Number(req.body.poll_interval_ms) : undefined,
+    });
+    const probe = await testCloudGatewayHealth();
+    res.json({
+      gateway: { ...getCloudGatewayLocalStatus(), enabled: saved.enabled, gateway_url: saved.gateway_url },
+      connection: probe,
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message });
+  }
+});
+
+apiRouter.post('/gateway/agencies', async (req, res) => {
+  const id = String(req.body?.id || '').trim().toLowerCase();
+  const name = String(req.body?.name || id).trim();
+  if (!id) {
+    res.status(400).json({ error: 'Agency id is required (e.g. amply, apollo, native).' });
+    return;
+  }
+  const out = await upsertGatewayAgency({
+    id,
+    name,
+    webhook_url: req.body?.webhook_url !== undefined ? req.body.webhook_url : undefined,
+    rotate_key: Boolean(req.body?.rotate_key),
+    rotate_webhook_secret: Boolean(req.body?.rotate_webhook_secret),
+    active: req.body?.active !== undefined ? Boolean(req.body.active) : undefined,
+  });
+  if (!out.ok) {
+    res.status(400).json(out);
+    return;
+  }
+  res.json(out);
+});
+
+apiRouter.post('/gateway/poll', async (_req, res) => {
+  const result = await syncCloudGatewayNow();
+  res.json(result);
 });

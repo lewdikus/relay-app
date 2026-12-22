@@ -1,0 +1,12 @@
+name = "relay-cloud-gateway"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "relay-gateway"
+database_id = "430bc77e-7be4-4f11-ad0f-d0bb3fd9aa46"
+
+[triggers]
+crons = ["*/2 * * * *"]

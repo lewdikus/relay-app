@@ -664,4 +664,69 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ switches }),
     }),
+
+  // Cloud Relay Gateway (Amply OS / Apollo OS / Native OS)
+  getGatewayStatus: () =>
+    req<{
+      gateway: {
+        configured: boolean;
+        enabled: boolean;
+        gateway_url: string;
+        poll_interval_ms: number;
+        last_poll_at: string | null;
+        last_poll_error: string | null;
+        claimed_count: number;
+      };
+      agencies: Array<{
+        id: string;
+        name: string;
+        api_key_prefix: string;
+        webhook_url: string | null;
+        active: number | boolean;
+        created_at: string;
+        updated_at: string;
+      }>;
+      requests: Array<{
+        id: string;
+        agency_id: string;
+        external_ref: string | null;
+        kind: string;
+        task_type: string;
+        title: string;
+        client: string;
+        status: string;
+        relay_project_id: string | null;
+        progress_text: string | null;
+        hace_links: Array<{ label?: string; url: string; round?: number }>;
+        deliverables: Array<{ label: string; url?: string; rel_path?: string }>;
+        created_at: string;
+        updated_at: string;
+      }>;
+      remote_error?: string | null;
+    }>('/api/gateway/status'),
+
+  upsertGatewayAgency: (body: {
+    id: string;
+    name: string;
+    webhook_url?: string | null;
+    rotate_key?: boolean;
+    rotate_webhook_secret?: boolean;
+    active?: boolean;
+  }) =>
+    req<{
+      ok: boolean;
+      created?: boolean;
+      agency?: { id: string; name: string; api_key_prefix: string; webhook_url: string | null; active: boolean };
+      api_key?: string;
+      webhook_secret?: string;
+      error?: string;
+    }>('/api/gateway/agencies', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  pollGatewayNow: () =>
+    req<{ polled: boolean; claimed: number; events: number; error?: string }>('/api/gateway/poll', {
+      method: 'POST',
+    }),
 };

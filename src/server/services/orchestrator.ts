@@ -94,6 +94,13 @@ import {
 import { formatExportCheckSummary, verifyStageVideoExports } from './export-qa.js';
 import { isRelayUsingStudioDrive, listDeliveryLinksForProject } from './studio-drive.js';
 import {
+  extractGatewayRequestId,
+  pollCloudGatewayOnce,
+  publishGatewayProjectUpdate,
+  startCloudGatewayPoller,
+  type GatewayRequestRecord,
+} from './cloud-gateway.js';
+import {
   ensureDownloadedIfNeeded,
   extractStageArtifactsFromSummary,
   getMimeType,
@@ -274,6 +281,7 @@ export async function intakeProject(input: {
   idempotency_key?: string | null;
   skip_planning?: boolean;
   async_planning?: boolean;
+  skip_brief_approval?: boolean;
 }): Promise<{ project: ProjectWithStages; deduplicated: boolean }> {
   if (input.idempotency_key) {
     const existing = findProjectByIdempotencyKey(input.idempotency_key);
@@ -322,7 +330,9 @@ export async function intakeProject(input: {
       updateProject(project.id, { state: 'planning' });
       eventBus.publish({ type: 'project.updated', projectId: project.id });
       setImmediate(() => {
-        void planProject(project.id).catch((err) => {
+        void planProject(project.id, undefined, {
+          skipBriefApproval: Boolean(input.skip_brief_approval),
+        }).catch((err) => {
           const msg = (err as Error)?.message || String(err);
           console.error(`[orchestrator] async planProject failed for ${project.id}:`, err);
           logActivity(
@@ -336,7 +346,9 @@ export async function intakeProject(input: {
         });
       });
     } else {
-      await planProject(project.id);
+      await planProject(project.id, undefined, {
+        skipBriefApproval: Boolean(input.skip_brief_approval),
+      });
     }
   }
 
@@ -409,7 +421,11 @@ function normalizeStageWriteScope(
   return `${expectedPrefix}Output/${prefix}-${sub}/`;
 }
 
-export async function planProject(projectId: string, revisionNote?: string): Promise<ProjectWithStages> {
+export async function planProject(
+  projectId: string,
+  revisionNote?: string,
+  options?: { skipBriefApproval?: boolean }
+): Promise<ProjectWithStages> {
   const project = getProject(projectId);
   if (!project) throw new Error('Project not found');
 
@@ -603,7 +619,9 @@ Available Agents: ${eligibleIds.join(', ')}${
   const savedStages = replaceProjectStages(project.id, stagesWithHints);
 
   const settings = getSettings();
-  if (settings.require_brief_approval) {
+  const requireBriefApproval =
+    settings.require_brief_approval && !(options?.skipBriefApproval && projectTier <= 1);
+  if (requireBriefApproval) {
     updateProject(project.id, { state: 'brief_review' });
 
     const stageListText = savedStages
@@ -666,6 +684,11 @@ Available Agents: ${eligibleIds.join(', ')}${
       { project: getProjectWithStages(project.id), approval_item: item },
       project.callback_url
     );
+    notifyGatewayForProject(project, {
+      status: 'waiting_approval',
+      event_type: 'request.waiting_approval',
+      progress_text: `Waiting for Luke to approve and start (${savedStages.length} stages planned).`,
+    });
   } else {
     updateProject(project.id, { state: 'in_progress' });
     createProjectInfoItem(
@@ -1782,6 +1805,12 @@ export async function runStage(
     eventBus.publish({ type: 'item.updated', itemId: wid });
   }
   updateProject(project.id, { state: 'in_progress' });
+  notifyGatewayForProject(project, {
+    status: 'in_progress',
+    event_type: 'request.in_progress',
+    relay_stage_id: stage.id,
+    progress_text: `Running "${stage.title}" on ${agentDisplayName(stage.owner)}.`,
+  });
   updateStage(stage.id, {
     state: 'running',
     attempt_count: nextAttempt,
@@ -2906,6 +2935,13 @@ function failStageExecution(
     { project: getProjectWithStages(project.id), stage: getStage(stage.id), error: errMsg },
     project.callback_url
   );
+  notifyGatewayForProject(project, {
+    status: 'failed',
+    event_type: 'request.failed',
+    relay_stage_id: stage.id,
+    progress_text: `Blocked on "${stage.title}": ${errMsg}`,
+    error_message: errMsg,
+  });
   drainQueuedStagesForAgent(stage.owner);
 }
 
@@ -3131,6 +3167,22 @@ export function completeProject(projectId: string): void {
     { project: completedProject, delivery_item: deliveryItem },
     project.callback_url
   );
+  notifyGatewayForProject(project, {
+    status: 'completed',
+    event_type: 'request.completed',
+    progress_text: `Completed "${project.title}".`,
+    hace_links: delivery.haceLinks.map((h) => ({ email: h.email, url: h.url, status: 'approved' })),
+    deliverables: [
+      ...delivery.liveLinks.map((l) => ({
+        label: l.label,
+        kind: l.label.startsWith('R2:') ? 'download' : 'link',
+        url: l.url,
+      })),
+      ...(delivery.folderPath
+        ? [{ label: 'Studio Drive folder', kind: 'folder', rel_path: `Clients/${delivery.folderPath}` }]
+        : []),
+    ],
+  });
 }
 
 export function approveStageManually(projectId: string, stageId: string): ProjectWithStages {
@@ -3910,6 +3962,12 @@ export async function runStageAlternateProvider(
 
   const nextAttempt = stage.attempt_count + 1;
   updateProject(project.id, { state: 'in_progress' });
+  notifyGatewayForProject(project, {
+    status: 'in_progress',
+    event_type: 'request.in_progress',
+    relay_stage_id: stage.id,
+    progress_text: `Running "${stage.title}" on ${agentDisplayName(stage.owner)}.`,
+  });
   updateStage(stage.id, {
     state: 'running',
     attempt_count: nextAttempt,
@@ -5339,6 +5397,19 @@ export async function sendStageToHace(params: {
   );
   eventBus.publish({ type: 'item.updated', itemId: item.id });
   eventBus.publish({ type: 'project.updated', projectId: project.id });
+  notifyGatewayForProject(project, {
+    status: 'review_ready',
+    event_type: 'request.review_ready',
+    relay_stage_id: stage.id,
+    progress_text: `Round ${review.round_number} ready for review in Hace (${stage.title}).`,
+    hace_links: review.links.map((l) => ({
+      label: stage.title,
+      email: l.email,
+      url: l.url,
+      round: review.round_number,
+      status: review.status,
+    })),
+  });
 
   return { review: linkedReview, project: getProjectWithStages(project.id)! };
 }
@@ -6815,4 +6886,253 @@ export function startMetaReviewScheduler(intervalMs = 6 * 3600_000): void {
       console.error('[meta-review] Scheduler error:', (err as Error).message);
     });
   }, intervalMs);
+}
+
+// ============================================================================
+// CLOUD RELAY GATEWAY BRIDGE (Amply OS / Apollo OS / Native OS)
+// ============================================================================
+
+function notifyGatewayForProject(
+  project: { id: string; source_ref?: string | null } | null | undefined,
+  update: Omit<Parameters<typeof publishGatewayProjectUpdate>[0], 'requestId' | 'relay_project_id'>
+): void {
+  if (!project) return;
+  const reqId = extractGatewayRequestId(project.source_ref);
+  if (!reqId) return;
+  void publishGatewayProjectUpdate({
+    requestId: reqId,
+    relay_project_id: project.id,
+    ...update,
+  });
+}
+
+async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
+  relay_project_id: string;
+  relay_stage_id?: string | null;
+  status: 'accepted' | 'waiting_approval' | 'in_progress';
+  progress_text: string;
+}> {
+  const idemKey = `gateway:${gwReq.id}`;
+  const inputs = gwReq.inputs || {};
+  const inputLinks = Array.isArray(inputs.links) ? inputs.links.map(String).filter(Boolean) : [];
+  const siteUrl = typeof inputs.url === 'string' && inputs.url.trim() ? inputs.url.trim() : '';
+  const links = siteUrl ? Array.from(new Set([siteUrl, ...inputLinks])) : inputLinks;
+  const reviewerEmail =
+    typeof inputs.reviewer_email === 'string' && inputs.reviewer_email.trim()
+      ? inputs.reviewer_email.trim()
+      : '';
+  const clientName = gwReq.client.trim() || capitalize(gwReq.agency_id);
+
+  // Fast-track scoped task: website_launch_video (auto-starts on Adam using the website-launch-video skill)
+  if (gwReq.kind === 'task' && gwReq.task_type === 'website_launch_video') {
+    const format = String(inputs.format || '1:1').trim();
+    const platform = String(inputs.platform || 'LinkedIn').trim();
+    const plays = String(inputs.plays || 'plays once and ends on a held end card').trim();
+    const credit = String(inputs.studio_credit || capitalize(gwReq.agency_id)).trim();
+    const extraNotes = [gwReq.direction, typeof inputs.notes === 'string' ? inputs.notes : '']
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join('\n\n');
+
+    const { project, deduplicated } = await intakeProject({
+      title: gwReq.title,
+      direction: [
+        `Website launch video requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}).`,
+        siteUrl ? `Live URL: ${siteUrl}` : '',
+        `Format: ${format} for ${platform} (${plays}).`,
+        `Studio credit: ${credit}.`,
+        extraNotes ? `Notes:\n${extraNotes}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      client: clientName,
+      reviewer_email: reviewerEmail || undefined,
+      source: 'api',
+      source_ref: idemKey,
+      links,
+      assignees: ['adam'],
+      execution_mode: 'single',
+      single_agent_id: 'adam',
+      risk_tier: 1,
+      auto_advance: true,
+      idempotency_key: idemKey,
+      skip_planning: true,
+    });
+
+    if (deduplicated && project.stages.length > 0) {
+      return {
+        relay_project_id: project.id,
+        relay_stage_id: project.stages[0].id,
+        status: project.state === 'waiting_approval' ? 'waiting_approval' : 'in_progress',
+        progress_text: `Already active in Relay (${project.title}).`,
+      };
+    }
+
+    const stageSlug = 'Output/launch-video';
+    const brief: ProjectBrief = {
+      summary: `Create a 15 to 25 second silent website launch video for ${siteUrl || gwReq.title} (${format}, ${platform}) using the website-launch-video skill and shared renderer.`,
+      goals: [
+        `Produce a polished, brand-specific ${format} silent launch video from the live website ${siteUrl}.`,
+        'Deliver both the rendered MP4 and an interactive review package in Hace.',
+      ],
+      requirements: [
+        'Follow ~/Developer/skills/skills/website-launch-video/SKILL.md end to end.',
+        'Study the synced reference videos in ~/Studio/Taste Library/site-launch-videos/ (outside-references/ and finished-examples/) before planning shots.',
+        `Capture the real site from ${siteUrl} and use only real site copy, colors, fonts, and screens.`,
+        `Format: ${format} (${platform}), ${plays}, studio credit: ${credit}.`,
+        'Render to MP4 with the shared renderer (node ~/Developer/skills/skills/video-production/scripts/render.mjs) and run QA checks.',
+        `Save final MP4, preview page, and hace.json ({"type":"video","file":"<final.mp4>"}) in ${stageSlug}/.`,
+      ],
+      success_criteria: [
+        'MP4 passes export QA and website-launch-video QA checks with smooth motion and no dead pauses.',
+        'Hace review link opens directly to the rendered MP4 for approval.',
+      ],
+      deliverables: [`${stageSlug}/hace.json`, `${stageSlug}/launch-video.mp4`, `${stageSlug}/REPORT.md`],
+      out_of_scope: ['Adding voiceover or sound', 'Inventing copy not present on the live site'],
+      notes: `Triggered by ${gwReq.agency_id} OS (${gwReq.external_ref || gwReq.id}). Auto-started because website_launch_video is a lower-tier scoped task; pauses at Hace review before final delivery.`,
+    };
+
+    updateProject(project.id, { brief, state: 'in_progress', risk_tier: 1 });
+    const savedStages = replaceProjectStages(project.id, [
+      {
+        title: 'Create website launch video',
+        description: [
+          `Follow ~/Developer/skills/skills/website-launch-video/SKILL.md to produce a 15 to 25 second silent launch video for ${siteUrl || gwReq.title}.`,
+          '1. Study the synced reference videos in ~/Studio/Taste Library/site-launch-videos/ (outside-references/ and finished-examples/) and make frame sheets with scripts/ref-sheet.sh.',
+          `2. Capture the real live site (${siteUrl}), plan an original brand-specific concept (different from the finished examples), build the HTML + GSAP stage, and render to ${format} MP4 via node ~/Developer/skills/skills/video-production/scripts/render.mjs.`,
+          `3. Run website-launch-video QA checks and save the final MP4 (e.g. launch-video.mp4), preview assets, REPORT.md, and hace.json ({"type":"video","file":"launch-video.mp4"}) inside ${stageSlug}/ in the project folder so Relay publishes the MP4 cleanly to Hace.`,
+          extraNotes ? `Additional direction from ${gwReq.agency_id.toUpperCase()} OS:\n${extraNotes}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        owner: 'adam',
+        risk_tier: 1,
+        role: 'multimodal',
+        effort: 'high',
+        write_scope: `${stageSlug}/`,
+        deliverables: [`${stageSlug}/hace.json`, `${stageSlug}/launch-video.mp4`, `${stageSlug}/REPORT.md`],
+        requires_approval: true,
+      },
+    ]);
+
+    const firstStage = savedStages[0];
+    eventBus.publish({ type: 'project.updated', projectId: project.id });
+    if (firstStage) {
+      void runStage(project.id, firstStage.id);
+    }
+    return {
+      relay_project_id: project.id,
+      relay_stage_id: firstStage?.id || null,
+      status: 'in_progress',
+      progress_text: 'Auto-started website launch video on Adam.',
+    };
+  }
+
+  // General Cloud Gateway request:
+  // - Lower-tier scoped tasks (kind === 'task') auto-start (skip brief approval when risk_tier <= 1).
+  // - Whole projects or larger tasks (kind === 'project') wait for Luke's 1-tap approval in Yueh.
+  const isScopedTask = gwReq.kind === 'task';
+  const requestedAgent =
+    typeof inputs.agent === 'string' && inputs.agent.trim()
+      ? inputs.agent.trim().toLowerCase()
+      : null;
+
+  const { project } = await intakeProject({
+    title: gwReq.title,
+    direction: [
+      gwReq.direction || gwReq.title,
+      siteUrl ? `URL: ${siteUrl}` : '',
+      `Requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}, type: ${gwReq.task_type}).`,
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+    client: clientName,
+    reviewer_email: reviewerEmail || undefined,
+    source: 'api',
+    source_ref: idemKey,
+    links,
+    assignees: requestedAgent ? [requestedAgent] : undefined,
+    execution_mode: requestedAgent ? 'single' : 'team',
+    single_agent_id: requestedAgent,
+    risk_tier: isScopedTask ? 1 : 1,
+    auto_advance: true,
+    idempotency_key: idemKey,
+    async_planning: true,
+    skip_brief_approval: isScopedTask,
+  });
+
+  return {
+    relay_project_id: project.id,
+    relay_stage_id: null,
+    status: isScopedTask ? 'accepted' : 'waiting_approval',
+    progress_text: isScopedTask
+      ? 'Accepted by Relay — planning and auto-starting scoped task.'
+      : 'Accepted by Relay — drafting brief for Luke approval in Yueh.',
+  };
+}
+
+async function handleGatewayInboundFeedback(
+  reqId: string,
+  payload: { message: string; author?: string | null }
+): Promise<boolean> {
+  const project = findProjectByIdempotencyKey(`gateway:${reqId}`);
+  if (!project) return true;
+  const stages = listStages(project.id);
+  const target =
+    stages.find((s) => s.state === 'needs_approval') ||
+    stages.find((s) => s.state === 'running' || s.state === 'queued' || s.state === 'failed') ||
+    stages[stages.length - 1];
+  if (!target) return true;
+
+  const who = payload.author ? `${payload.author} via OS` : 'Agency OS';
+  const note = `Revision feedback from ${who}:\n${payload.message}`;
+  logActivity('api', 'gateway.feedback', `Received revision feedback from ${who} for "${target.title}".`, project.id, {
+    stageId: target.id,
+    reqId,
+  });
+  void runStage(project.id, target.id, note);
+  return true;
+}
+
+async function handleGatewayInboundCancel(reqId: string, reason?: string | null): Promise<boolean> {
+  const project = findProjectByIdempotencyKey(`gateway:${reqId}`);
+  if (!project) return true;
+  for (const s of listStages(project.id)) {
+    if (s.state === 'running' || s.state === 'queued') {
+      workerHub.cancelStageTasks(s.id);
+      updateStage(s.id, { state: 'ready' });
+    }
+  }
+  for (const wid of withdrawWaitingItemsForProject(project.id)) {
+    eventBus.publish({ type: 'item.updated', itemId: wid });
+  }
+  updateProject(project.id, { state: 'paused' });
+  logActivity(
+    'api',
+    'gateway.canceled',
+    `Canceled via Cloud Gateway${reason ? `: ${reason}` : '.'}`,
+    project.id,
+    { reqId }
+  );
+  eventBus.publish({ type: 'project.updated', projectId: project.id });
+  notifyGatewayForProject(project, {
+    status: 'canceled',
+    event_type: 'request.canceled',
+    progress_text: reason ? `Canceled: ${reason}` : 'Canceled by calling OS.',
+  });
+  return true;
+}
+
+const cloudGatewayHandlers = {
+  onClaimRequest: intakeGatewayRequest,
+  onInboundFeedback: handleGatewayInboundFeedback,
+  onInboundCancel: handleGatewayInboundCancel,
+};
+
+export function startCloudGatewayBridge(intervalMs?: number): void {
+  startCloudGatewayPoller(cloudGatewayHandlers, intervalMs);
+}
+
+export async function syncCloudGatewayNow() {
+  return pollCloudGatewayOnce(cloudGatewayHandlers);
 }

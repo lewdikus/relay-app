@@ -13,6 +13,7 @@ import { workerHub } from './services/worker-hub.js';
 import { helperHubService } from './services/helper-hub-service.js';
 import { startDailyHubBackupScheduler } from './services/studio-backups.js';
 import {
+  startCloudGatewayBridge,
   startHacePoller,
   startMetaReviewScheduler,
   startScheduleRunner,
@@ -39,6 +40,7 @@ initDb();
 await helperHubService.init();
 workerHub.startSocketLivenessSweep(30_000);
 startHacePoller(20_000);
+startCloudGatewayBridge(10_000);
 startStageWatchdog(120_000);
 startScheduleRunner(60_000);
 startMetaReviewScheduler(6 * 3600_000);

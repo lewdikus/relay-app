@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Globe,
   HardDrive,
   Layers,
   Play,
@@ -33,7 +34,7 @@ import type {
 } from '@shared/types';
 import { api } from '../lib/api';
 
-type StudioSubTab = 'digest' | 'rules' | 'templates' | 'usage' | 'drive';
+type StudioSubTab = 'digest' | 'rules' | 'templates' | 'usage' | 'drive' | 'gateway';
 
 interface StudioViewProps {
   projects: ProjectWithStages[];
@@ -106,6 +107,20 @@ export function StudioView({
   const [driveSecretKey, setDriveSecretKey] = useState('');
   const [driveRootDir, setDriveRootDir] = useState('~/Studio/Clients');
   const [driveMaxMb, setDriveMaxMb] = useState('2048');
+
+  // Cloud Gateway (Agency OS)
+  const [gwLoading, setGwLoading] = useState(false);
+  const [gwPolling, setGwPolling] = useState(false);
+  const [gwData, setGwData] = useState<Awaited<ReturnType<typeof api.getGatewayStatus>> | null>(null);
+  const [gwAgencyId, setGwAgencyId] = useState('');
+  const [gwAgencyName, setGwAgencyName] = useState('');
+  const [gwWebhookUrl, setGwWebhookUrl] = useState('');
+  const [gwSavingAgency, setGwSavingAgency] = useState(false);
+  const [gwFreshSecret, setGwFreshSecret] = useState<{
+    agencyId: string;
+    apiKey?: string;
+    webhookSecret?: string;
+  } | null>(null);
 
   // Rules form
   const [ruleFilter, setRuleFilter] = useState<'all' | 'studio' | 'client'>('all');
@@ -196,6 +211,22 @@ export function StudioView({
   useEffect(() => {
     if (subTab === 'usage') void loadUsage(usageWindow);
   }, [subTab, usageWindow, loadUsage]);
+
+  const loadGateway = useCallback(async () => {
+    setGwLoading(true);
+    try {
+      const res = await api.getGatewayStatus();
+      setGwData(res);
+    } catch (err) {
+      onNotify((err as Error).message);
+    } finally {
+      setGwLoading(false);
+    }
+  }, [onNotify]);
+
+  useEffect(() => {
+    if (subTab === 'gateway') void loadGateway();
+  }, [subTab, loadGateway]);
 
   const knownClients = Array.from(
     new Set(projects.map((p) => p.client?.trim()).filter(Boolean) as string[])
@@ -345,6 +376,7 @@ export function StudioView({
     { id: 'templates', label: 'Templates & Schedules', icon: Layers },
     { id: 'usage', label: 'Usage & Spend', icon: TrendingUp },
     { id: 'drive', label: 'Studio Drive (R2)', icon: HardDrive },
+    { id: 'gateway', label: 'Cloud Gateway', icon: Globe },
   ];
 
   return (
@@ -410,6 +442,7 @@ export function StudioView({
             onRefresh();
             if (subTab === 'digest') void loadDigest();
             if (subTab === 'usage') void loadUsage(usageWindow);
+            if (subTab === 'gateway') void loadGateway();
           }}
           className="r-btn-quiet"
           style={{ fontSize: 13 }}
@@ -1920,6 +1953,271 @@ export function StudioView({
                             >
                               <Copy size={12} />
                               <span className="lbl">Copy link</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {subTab === 'gateway' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+              <div className="r-card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                  <div>
+                    <div style={{ fontSize: 15, fontWeight: 500 }}>Cloud Relay Gateway</div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
+                      {gwData?.gateway.configured
+                        ? `${gwData.gateway.gateway_url} · ${gwData.gateway.enabled ? 'Polling every ' + Math.round(gwData.gateway.poll_interval_ms / 1000) + 's' : 'Paused'}`
+                        : 'Not configured'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="r-btn-secondary"
+                      disabled={gwPolling || !gwData?.gateway.configured}
+                      onClick={async () => {
+                        setGwPolling(true);
+                        try {
+                          const r = await api.pollGatewayNow();
+                          onNotify(r.error ? `Poll error: ${r.error}` : `Polled: ${r.claimed} claimed · ${r.events} events`);
+                          await loadGateway();
+                        } catch (err) {
+                          onNotify((err as Error).message);
+                        } finally {
+                          setGwPolling(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw size={13} />
+                      <span className="lbl">{gwPolling ? 'Polling…' : 'Poll now'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {gwData?.gateway.last_poll_error && (
+                  <div style={{ fontSize: 12, color: 'var(--danger, #dc2626)' }}>
+                    Last poll error: {gwData.gateway.last_poll_error}
+                  </div>
+                )}
+
+                {gwFreshSecret && (
+                  <div
+                    style={{
+                      padding: 14,
+                      borderRadius: 10,
+                      border: '1px solid var(--accent, #6366f1)',
+                      background: 'var(--bg-elevated, rgba(99,102,241,0.08))',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 13, fontWeight: 500 }}>
+                      New credentials for {gwFreshSecret.agencyId} (copy now — shown once)
+                    </div>
+                    {gwFreshSecret.apiKey && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <code style={{ fontSize: 12, wordBreak: 'break-all', flex: 1 }}>{gwFreshSecret.apiKey}</code>
+                        <button
+                          type="button"
+                          className="r-btn-quiet"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(gwFreshSecret.apiKey || '');
+                            onNotify('API key copied');
+                          }}
+                        >
+                          <Copy size={12} />
+                          <span className="lbl">Copy API key</span>
+                        </button>
+                      </div>
+                    )}
+                    {gwFreshSecret.webhookSecret && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <code style={{ fontSize: 12, wordBreak: 'break-all', flex: 1 }}>{gwFreshSecret.webhookSecret}</code>
+                        <button
+                          type="button"
+                          className="r-btn-quiet"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(gwFreshSecret.webhookSecret || '');
+                            onNotify('Webhook secret copied');
+                          }}
+                        >
+                          <Copy size={12} />
+                          <span className="lbl">Copy secret</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 2fr auto', gap: 8, alignItems: 'center' }}>
+                  <input
+                    className="r-input"
+                    value={gwAgencyId}
+                    onChange={(e) => setGwAgencyId(e.target.value)}
+                    placeholder="Agency id (e.g. apollo)"
+                  />
+                  <input
+                    className="r-input"
+                    value={gwAgencyName}
+                    onChange={(e) => setGwAgencyName(e.target.value)}
+                    placeholder="Display name (e.g. Apollo OS)"
+                  />
+                  <input
+                    className="r-input"
+                    value={gwWebhookUrl}
+                    onChange={(e) => setGwWebhookUrl(e.target.value)}
+                    placeholder="https://... callback webhook URL (optional)"
+                  />
+                  <button
+                    type="button"
+                    className="r-btn-primary"
+                    disabled={gwSavingAgency || !gwAgencyId.trim()}
+                    onClick={async () => {
+                      setGwSavingAgency(true);
+                      try {
+                        const res = await api.upsertGatewayAgency({
+                          id: gwAgencyId.trim().toLowerCase(),
+                          name: gwAgencyName.trim() || gwAgencyId.trim(),
+                          webhook_url: gwWebhookUrl.trim() || null,
+                        });
+                        if (res.api_key || res.webhook_secret) {
+                          setGwFreshSecret({
+                            agencyId: res.agency?.id || gwAgencyId.trim(),
+                            apiKey: res.api_key,
+                            webhookSecret: res.webhook_secret,
+                          });
+                        }
+                        setGwAgencyId('');
+                        setGwAgencyName('');
+                        setGwWebhookUrl('');
+                        onNotify(res.created ? 'Agency OS key created' : 'Agency OS updated');
+                        await loadGateway();
+                      } catch (err) {
+                        onNotify((err as Error).message);
+                      } finally {
+                        setGwSavingAgency(false);
+                      }
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span className="lbl">Save agency</span>
+                  </button>
+                </div>
+
+                {gwData?.agencies && gwData.agencies.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', borderTop: '1px solid var(--rule)' }}>
+                    {gwData.agencies.map((ag) => (
+                      <div
+                        key={ag.id}
+                        style={{
+                          padding: '10px 0',
+                          borderBottom: '1px solid var(--rule)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 12,
+                          lineHeight: 1.25,
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          <div style={{ fontSize: 13, fontWeight: 500 }}>
+                            {ag.name} <span style={{ color: 'var(--muted)', fontWeight: 400 }}>({ag.id})</span>
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                            {ag.api_key_prefix}… · {ag.webhook_url || 'No default webhook URL'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="r-btn-quiet"
+                          onClick={async () => {
+                            try {
+                              const res = await api.upsertGatewayAgency({
+                                id: ag.id,
+                                name: ag.name,
+                                rotate_key: true,
+                              });
+                              setGwFreshSecret({
+                                agencyId: ag.id,
+                                apiKey: res.api_key,
+                              });
+                              onNotify(`Rotated API key for ${ag.name}`);
+                              await loadGateway();
+                            } catch (err) {
+                              onNotify((err as Error).message);
+                            }
+                          }}
+                        >
+                          <RotateCcw size={12} />
+                          <span className="lbl">Rotate key</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="r-card" style={{ padding: 20 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, marginBottom: 10 }}>
+                  Recent OS requests ({gwData?.requests?.length || 0})
+                </div>
+                {gwLoading && !gwData ? (
+                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>Loading…</div>
+                ) : !gwData?.requests || gwData.requests.length === 0 ? (
+                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>No OS requests yet.</div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', borderTop: '1px solid var(--rule)' }}>
+                    {gwData.requests.map((r) => (
+                      <div
+                        key={r.id}
+                        style={{
+                          padding: '10px 0',
+                          borderBottom: '1px solid var(--rule)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 12,
+                          lineHeight: 1.25,
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                          <div style={{ fontSize: 13, fontWeight: 500 }}>
+                            {r.title}{' '}
+                            <span style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 400 }}>
+                              · {r.agency_id} · {r.task_type} ({r.kind})
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                            {r.status}
+                            {r.progress_text ? ` · ${r.progress_text}` : ''}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          {r.hace_links?.[0]?.url && (
+                            <a
+                              href={r.hace_links[0].url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="r-btn-quiet"
+                              style={{ textDecoration: 'none', fontSize: 12 }}
+                            >
+                              Hace
+                            </a>
+                          )}
+                          {r.relay_project_id && (
+                            <button
+                              type="button"
+                              className="r-btn-quiet"
+                              onClick={() => onOpenProject(r.relay_project_id!)}
+                            >
+                              <span className="lbl">Open</span>
                             </button>
                           )}
                         </div>
