@@ -2550,6 +2550,19 @@ async function finishStageExecutionAsync(
         roundNumber: openedHaceReview.round_number,
         links: openedHaceReview.links,
       });
+      notifyGatewayForProject(project, {
+        status: 'review_ready',
+        event_type: 'request.review_ready',
+        relay_stage_id: stage.id,
+        progress_text: `Round ${openedHaceReview.round_number} ready for review in Hace (${stage.title}).`,
+        hace_links: openedHaceReview.links.map((l) => ({
+          label: stage.title,
+          email: l.email,
+          url: l.url,
+          round: openedHaceReview!.round_number,
+          status: openedHaceReview!.status,
+        })),
+      });
       logActivity(
         'orchestrator',
         'hace.opened',
@@ -6143,6 +6156,19 @@ export async function sendStageToClientHace(params: {
     { stageId: stage.id, reviewId: review.id, email }
   );
   eventBus.publish({ type: 'project.updated', projectId: project.id });
+  notifyGatewayForProject(project, {
+    status: 'review_ready',
+    event_type: 'request.review_ready',
+    relay_stage_id: stage.id,
+    progress_text: `Client Hace review Round ${review.round_number} ready (${stage.title}).`,
+    hace_links: review.links.map((l) => ({
+      label: `${stage.title} (client)`,
+      email: l.email,
+      url: l.url,
+      round: review.round_number,
+      status: review.status,
+    })),
+  });
   return { review, project: getProjectWithStages(project.id) };
 }
 
