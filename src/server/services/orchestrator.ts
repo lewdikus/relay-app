@@ -703,9 +703,7 @@ Available Agents: ${eligibleIds.join(', ')}${
       project.id
     );
     eventBus.publish({ type: 'project.updated', projectId: project.id });
-    if (savedStages[0]) {
-      void runStage(project.id, savedStages[0].id);
-    }
+    advanceProjectPipeline(project.id);
   }
 
   return getProjectWithStages(project.id)!;
