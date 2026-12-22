@@ -2209,10 +2209,15 @@ async function runStudioDriveSyncPass(_reason) {
     let pullOk = false;
 
     // 1. PULL remote changes since lastSeq (paginated so >500-file initial syncs never skip files)
-    for (let page = 0; page < 50; page++) {
+    let hubActiveFiles = 0;
+    let pullEndedCleanly = false;
+    for (let page = 0; page < 100; page++) {
       const pullRes = await hubJsonRequest('GET', \`/worker/drive/changes?since=\${state.lastSeq}&agent=\${encodeURIComponent(config.agentId || 'worker')}\`);
       if (pullRes.status !== 200 || !pullRes.data || !pullRes.data.enabled) break;
       pullOk = true;
+      if (typeof pullRes.data.totalActiveFiles === 'number') {
+        hubActiveFiles = pullRes.data.totalActiveFiles;
+      }
       const changes = Array.isArray(pullRes.data.changes) ? pullRes.data.changes : [];
       for (const ch of changes) {
         if (isDriveExcludedRel(ch.relPath)) continue;
@@ -2291,7 +2296,17 @@ async function runStudioDriveSyncPass(_reason) {
         state.lastSeq = nextCursor;
       }
       saveDriveState(state);
-      if (!hasMore || changes.length === 0 || state.lastSeq <= prevSeq) break;
+      if (!hasMore || changes.length === 0 || state.lastSeq <= prevSeq) {
+        if (!hasMore) pullEndedCleanly = true;
+        break;
+      }
+    }
+
+    if (pullEndedCleanly && hubActiveFiles > 0 && state.lastSeq > 0 && Object.keys(state.files).length + 25 < hubActiveFiles) {
+      console.log(\`[worker:\${config.agentId}] Studio Drive local count (\${Object.keys(state.files).length}) trails hub (\${hubActiveFiles}); resetting cursor to backfill missing files\`);
+      state.lastSeq = 0;
+      saveDriveState(state);
+      driveSyncQueued = true;
     }
 
     if (!pullOk) {
@@ -2359,8 +2374,10 @@ async function runStudioDriveSyncPass(_reason) {
           mtimeMs: info.mtimeMs,
           version: commit.data.file.version,
         };
-        if (typeof commit.data.seq === 'number' && commit.data.seq > state.lastSeq) {
+        if (typeof commit.data.seq === 'number' && commit.data.seq === state.lastSeq + 1) {
           state.lastSeq = commit.data.seq;
+        } else if (typeof commit.data.seq === 'number' && commit.data.seq > state.lastSeq + 1) {
+          driveSyncQueued = true;
         }
       }
     }
@@ -2376,8 +2393,10 @@ async function runStudioDriveSyncPass(_reason) {
         });
         if (delRes.status === 200 && delRes.data && delRes.data.ok) {
           delete state.files[relPath];
-          if (typeof delRes.data.seq === 'number' && delRes.data.seq > state.lastSeq) {
+          if (typeof delRes.data.seq === 'number' && delRes.data.seq === state.lastSeq + 1) {
             state.lastSeq = delRes.data.seq;
+          } else if (typeof delRes.data.seq === 'number' && delRes.data.seq > state.lastSeq + 1) {
+            driveSyncQueued = true;
           }
         }
       }
@@ -4048,11 +4067,15 @@ def drive_sync_once():
         pull_ok = False
 
         # 1. PULL remote changes (paginated so >500-file initial syncs never skip files)
-        for _page in range(50):
+        hub_active_files = 0
+        pull_ended_cleanly = False
+        for _page in range(100):
             code, data = drive_hub_json("GET", f"/worker/drive/changes?since={state['lastSeq']}&agent={quote(agent_id)}")
             if code != 200 or not isinstance(data, dict) or not data.get("enabled"):
                 break
             pull_ok = True
+            if isinstance(data.get("totalActiveFiles"), int):
+                hub_active_files = int(data["totalActiveFiles"])
             changes = data.get("changes") or []
             for ch in changes:
                 rel = str(ch.get("relPath") or "")
@@ -4130,7 +4153,15 @@ def drive_sync_once():
                 state["lastSeq"] = next_cursor
             drive_save_state(state)
             if not has_more or not changes or state["lastSeq"] <= prev_seq:
+                if not has_more:
+                    pull_ended_cleanly = True
                 break
+
+        if pull_ended_cleanly and hub_active_files > 0 and state["lastSeq"] > 0 and len(state["files"]) + 25 < hub_active_files:
+            print(f"[worker:{agent_id}] Studio Drive local count ({len(state['files'])}) trails hub ({hub_active_files}); resetting cursor to backfill missing files", flush=True)
+            state["lastSeq"] = 0
+            drive_save_state(state)
+            DRIVE_WAKE.set()
 
         if not pull_ok:
             drive_save_state(state)
@@ -4195,8 +4226,10 @@ def drive_sync_once():
                     "mtimeMs": info["mtimeMs"],
                     "version": (cdata.get("file") or {}).get("version"),
                 }
-                if isinstance(cdata.get("seq"), int) and cdata["seq"] > state["lastSeq"]:
+                if isinstance(cdata.get("seq"), int) and cdata["seq"] == state["lastSeq"] + 1:
                     state["lastSeq"] = cdata["seq"]
+                elif isinstance(cdata.get("seq"), int) and cdata["seq"] > state["lastSeq"] + 1:
+                    DRIVE_WAKE.set()
 
         # 3. Soft-delete locally removed tracked files
         for rel in list(state["files"].keys()):
@@ -4209,8 +4242,10 @@ def drive_sync_once():
                 })
                 if dcode == 200 and isinstance(ddata, dict) and ddata.get("ok"):
                     state["files"].pop(rel, None)
-                    if isinstance(ddata.get("seq"), int) and ddata["seq"] > state["lastSeq"]:
+                    if isinstance(ddata.get("seq"), int) and ddata["seq"] == state["lastSeq"] + 1:
                         state["lastSeq"] = ddata["seq"]
+                    elif isinstance(ddata.get("seq"), int) and ddata["seq"] > state["lastSeq"] + 1:
+                        DRIVE_WAKE.set()
 
         drive_save_state(state)
         now_t = time.time()

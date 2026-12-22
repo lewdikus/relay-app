@@ -390,6 +390,7 @@ export function listWorkerDriveChanges(sinceSeq: number): {
   latestSeq: number;
   nextSeq: number;
   hasMore: boolean;
+  totalActiveFiles: number;
   maxAutoSyncMb: number;
   rootDir: string;
   changes: Array<{
@@ -412,6 +413,7 @@ export function listWorkerDriveChanges(sinceSeq: number): {
       latestSeq: 0,
       nextSeq: 0,
       hasMore: false,
+      totalActiveFiles: 0,
       maxAutoSyncMb: cfg?.max_auto_sync_mb || DEFAULT_MAX_AUTO_SYNC_MB,
       rootDir: cfg?.root_dir || DEFAULT_ROOT_DIR,
       changes: [],
@@ -443,11 +445,13 @@ export function listWorkerDriveChanges(sinceSeq: number): {
           })
         : null,
   }));
+  const stats = getStudioDriveStats();
   return {
     enabled: true,
     latestSeq: latest_seq,
     nextSeq,
     hasMore,
+    totalActiveFiles: stats.file_count,
     maxAutoSyncMb: cfg.max_auto_sync_mb,
     rootDir: cfg.root_dir,
     changes,
