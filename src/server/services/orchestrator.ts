@@ -6941,10 +6941,26 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
   const inputLinks = Array.isArray(inputs.links) ? inputs.links.map(String).filter(Boolean) : [];
   const siteUrl = typeof inputs.url === 'string' && inputs.url.trim() ? inputs.url.trim() : '';
   const links = siteUrl ? Array.from(new Set([siteUrl, ...inputLinks])) : inputLinks;
-  const reviewerEmail =
-    typeof inputs.reviewer_email === 'string' && inputs.reviewer_email.trim()
-      ? inputs.reviewer_email.trim()
-      : '';
+  const collectEmails = (raw: unknown): string[] => {
+    const arr = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[,\s;]+/) : [];
+    return arr
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+  };
+  const osReviewerEmails = [
+    ...collectEmails(inputs.reviewer_emails),
+    ...collectEmails(inputs.reviewer_email),
+    ...collectEmails(inputs.assigned_email),
+    ...collectEmails(inputs.assignee_email),
+    ...collectEmails(inputs.assignee_emails),
+  ];
+  const defaultReviewer = (getSettings().hace_default_reviewer_email || 'luke@joinamply.com')
+    .trim()
+    .toLowerCase();
+  const mergedReviewers = Array.from(
+    new Set([...osReviewerEmails, ...(osReviewerEmails.length > 0 && defaultReviewer ? [defaultReviewer] : [])])
+  ).slice(0, 20);
+  const reviewerEmail = mergedReviewers.join(', ');
   const clientName = gwReq.client.trim() || capitalize(gwReq.agency_id);
 
   // Fast-track scoped task: website_launch_video (auto-starts on Adam using the website-launch-video skill)
