@@ -695,13 +695,22 @@ export function NeedsYouView({
                           ? meta.dropbox_url
                           : null;
                       const isDelivery = Boolean(meta?.delivery_summary);
+                      const cleanedBody = isDelivery
+                        ? selectedWaiting.body
+                            .split('\n')
+                            .filter((line) => !/r2\.cloudflarestorage\.com|X-Amz-Signature=/i.test(line))
+                            .join('\n')
+                            .replace(/\nLinks:\n(?=\n|$)/g, '\n')
+                            .replace(/\n{3,}/g, '\n\n')
+                            .trim()
+                        : selectedWaiting.body;
                       const displayBody =
                         haceLinks.length > 0 && !isDelivery
-                          ? selectedWaiting.body
+                          ? cleanedBody
                               .replace(/\n*Review interactive preview in Hace:[\s\S]*$/i, '')
                               .replace(/\n*Review links \(private[^\n]*\):[\s\S]*?(?=\n\nOnce a reviewer|$)/i, '')
                               .trim()
-                          : selectedWaiting.body;
+                          : cleanedBody;
                       return (
                         <>
                           <p
@@ -747,7 +756,7 @@ export function NeedsYouView({
                                   <span className="lbl">Open in Dropbox</span>
                                 </a>
                               )}
-                              {liveLinks.slice(0, 4).map((l) => (
+                              {liveLinks.slice(0, 6).map((l) => (
                                 <a
                                   key={l.url}
                                   href={l.url}

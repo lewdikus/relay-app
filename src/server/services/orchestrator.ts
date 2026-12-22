@@ -3084,10 +3084,14 @@ function buildProjectDeliveryPackage(
   const usingStudioDrive = isRelayUsingStudioDrive();
   const dropboxUrl = usingStudioDrive ? null : buildDropboxFolderWebUrl(folderPath);
   const driveLinks = listDeliveryLinksForProject(folderPath, 6);
+  const hasFinalVideo = driveLinks.some((d) => /\.(mp4|mov|webm)$/i.test(d.name));
+  const isIntermediateStageHtml = (name: string): boolean =>
+    /^(?:stage|animatic-stage|styleframes|board|reference)\.html$/i.test(name);
   for (const dl of driveLinks) {
+    if (hasFinalVideo && isIntermediateStageHtml(dl.name)) continue;
     if (!seenUrls.has(dl.url) && liveLinks.length < 10) {
       seenUrls.add(dl.url);
-      liveLinks.push({ label: `R2: ${dl.name}`, url: dl.url });
+      liveLinks.push({ label: dl.name, url: dl.url });
     }
   }
 
@@ -3117,8 +3121,12 @@ function buildProjectDeliveryPackage(
     lines.push('', `Dropbox folder: Clients/${folderPath}`);
   }
 
-  if (liveLinks.length > 0) {
-    lines.push('', 'Links:', ...liveLinks.map((l) => `- ${l.label}: ${l.url}`));
+  // Keep raw 400-char presigned R2 URLs out of the prose body; Relay and Yueh render them cleanly from meta.live_links.
+  const shortPublicLinks = liveLinks.filter(
+    (l) => !/r2\.cloudflarestorage\.com|X-Amz-Signature=/i.test(l.url)
+  );
+  if (shortPublicLinks.length > 0) {
+    lines.push('', 'Links:', ...shortPublicLinks.map((l) => `- ${l.label}: ${l.url}`));
   }
 
   if (verifiedExports.length > 0) {
@@ -3198,7 +3206,7 @@ export function completeProject(projectId: string): void {
     deliverables: [
       ...delivery.liveLinks.map((l) => ({
         label: l.label,
-        kind: l.label.startsWith('R2:') ? 'download' : 'link',
+        kind: /r2\.cloudflarestorage\.com|X-Amz-Signature=/i.test(l.url) ? 'download' : 'link',
         url: l.url,
       })),
       ...(delivery.folderPath
