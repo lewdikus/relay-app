@@ -99,6 +99,7 @@ import {
   publishGatewayProjectUpdate,
   startCloudGatewayPoller,
   type GatewayRequestRecord,
+  type GatewayStageSnapshot,
 } from './cloud-gateway.js';
 import {
   ensureDownloadedIfNeeded,
@@ -703,6 +704,11 @@ Available Agents: ${eligibleIds.join(', ')}${
       project.id
     );
     eventBus.publish({ type: 'project.updated', projectId: project.id });
+    notifyGatewayForProject(project, {
+      status: 'in_progress',
+      event_type: 'request.in_progress',
+      progress_text: `Planned ${savedStages.length} stages; starting work.`,
+    });
     advanceProjectPipeline(project.id);
   }
 
@@ -2786,6 +2792,12 @@ async function finishStageExecutionAsync(
     { project: getProjectWithStages(project.id), stage: getStage(stage.id) },
     project.callback_url
   );
+  notifyGatewayForProject(project, {
+    status: 'in_progress',
+    event_type: 'request.in_progress',
+    relay_stage_id: stage.id,
+    progress_text: `Finished "${stage.title}" (${agentDisplayName(stage.owner)}).`,
+  });
 
   advanceProjectPipeline(project.id);
 }
@@ -3207,6 +3219,12 @@ export function approveStageManually(projectId: string, stageId: string): Projec
   createStageDecisionInfoItem(projectId, stage, 'approved', 'relay');
   logActivity('luke', 'stage.approved', `Approved ${stage.title.toLowerCase()}.`, projectId);
   eventBus.publish({ type: 'project.updated', projectId });
+  notifyGatewayForProject(getProject(projectId), {
+    status: 'in_progress',
+    event_type: 'request.in_progress',
+    relay_stage_id: stage.id,
+    progress_text: `Approved "${stage.title}".`,
+  });
   advanceProjectPipeline(projectId);
   return getProjectWithStages(projectId)!;
 }
@@ -6916,6 +6934,35 @@ export function startMetaReviewScheduler(intervalMs = 6 * 3600_000): void {
 // CLOUD RELAY GATEWAY BRIDGE (Amply OS / Apollo OS / Native OS)
 // ============================================================================
 
+function buildGatewayStagesSnapshot(projectId: string): GatewayStageSnapshot[] {
+  const stages = listStages(projectId);
+  const posById = new Map(stages.map((s) => [s.id, s.position]));
+  return stages.map((s) => {
+    const depPositions = Array.isArray(s.depends_on)
+      ? s.depends_on
+          .map((id) => posById.get(id))
+          .filter((p): p is number => typeof p === 'number')
+      : null;
+    const reviews = listHaceReviewsForStage(s.id)
+      .sort((a, b) => a.round_number - b.round_number)
+      .map((r) => ({
+        id: r.id,
+        round: r.round_number,
+        status: r.status,
+        links: Array.isArray(r.links) ? r.links : [],
+      }));
+    return {
+      id: s.id,
+      position: s.position,
+      title: s.title,
+      owner: agentDisplayName(s.owner),
+      state: s.state,
+      depends_on_positions: depPositions,
+      hace_reviews: reviews,
+    };
+  });
+}
+
 function notifyGatewayForProject(
   project: { id: string; source_ref?: string | null } | null | undefined,
   update: Omit<Parameters<typeof publishGatewayProjectUpdate>[0], 'requestId' | 'relay_project_id'>
@@ -6923,10 +6970,12 @@ function notifyGatewayForProject(
   if (!project) return;
   const reqId = extractGatewayRequestId(project.source_ref);
   if (!reqId) return;
+  const stages = update.stages || buildGatewayStagesSnapshot(project.id);
   void publishGatewayProjectUpdate({
     requestId: reqId,
     relay_project_id: project.id,
     ...update,
+    stages,
   });
 }
 

@@ -8,6 +8,21 @@ export interface CloudGatewayConfig {
   poll_interval_ms: number;
 }
 
+export interface GatewayStageSnapshot {
+  id: string;
+  position: number;
+  title: string;
+  owner: string;
+  state: string;
+  depends_on_positions: number[] | null;
+  hace_reviews: Array<{
+    id: string;
+    round: number;
+    status: string;
+    links: Array<{ email: string; url: string }>;
+  }>;
+}
+
 export interface GatewayRequestRecord {
   id: string;
   agency_id: string;
@@ -288,6 +303,7 @@ export async function publishGatewayProjectUpdate(params: {
     rel_path?: string;
     expires_at?: string;
   }>;
+  stages?: GatewayStageSnapshot[];
   error_message?: string | null;
   data?: Record<string, unknown>;
 }): Promise<boolean> {
@@ -303,6 +319,7 @@ export async function publishGatewayProjectUpdate(params: {
       progress_text: params.progress_text,
       hace_links: params.hace_links,
       deliverables: params.deliverables,
+      stages: params.stages,
       error_message: params.error_message,
       data: params.data,
     },

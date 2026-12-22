@@ -33,6 +33,7 @@ interface RequestRow {
   progress_text: string | null;
   hace_links_json: string;
   deliverables_json: string;
+  stages_json: string;
   error_message: string | null;
   claimed_at: string | null;
   completed_at: string | null;
@@ -186,6 +187,7 @@ function serializeRequest(row: RequestRow) {
     progress_text: row.progress_text,
     hace_links: safeJsonParse<unknown[]>(row.hace_links_json, []),
     deliverables: safeJsonParse<unknown[]>(row.deliverables_json, []),
+    stages: safeJsonParse<unknown[]>(row.stages_json, []),
     error_message: row.error_message,
     claimed_at: row.claimed_at,
     completed_at: row.completed_at,
@@ -757,6 +759,9 @@ export default {
         const deliverablesJson = Array.isArray(body.deliverables)
           ? JSON.stringify(body.deliverables)
           : existing.deliverables_json;
+        const stagesJson = Array.isArray(body.stages)
+          ? JSON.stringify(body.stages)
+          : existing.stages_json || '[]';
         const completedAt =
           nextStatus === 'completed' || nextStatus === 'failed' || nextStatus === 'canceled'
             ? existing.completed_at || ts
@@ -770,6 +775,7 @@ export default {
                progress_text = ?,
                hace_links_json = ?,
                deliverables_json = ?,
+               stages_json = ?,
                error_message = ?,
                completed_at = ?,
                updated_at = ?
@@ -782,6 +788,7 @@ export default {
             progressText,
             haceLinksJson,
             deliverablesJson,
+            stagesJson,
             errorMessage,
             completedAt,
             ts,

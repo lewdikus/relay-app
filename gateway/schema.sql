@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS requests (
   progress_text TEXT,
   hace_links_json TEXT NOT NULL DEFAULT '[]',
   deliverables_json TEXT NOT NULL DEFAULT '[]',
+  stages_json TEXT NOT NULL DEFAULT '[]',
   error_message TEXT,
   claimed_at TEXT,
   completed_at TEXT,
