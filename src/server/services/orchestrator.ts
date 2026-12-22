@@ -6006,9 +6006,17 @@ export async function checkSilentLiveStages(silentThresholdMs = 25 * 60 * 1000):
       const recentFiles = hasRecentProjectFileActivity(project.folder_path, 10 * 60_000);
       const cpuPct = probe?.cpuPct ?? null;
       const cmds = probe?.childCommands || [];
+      const tailLog = (stage.live_log || '').slice(-600);
+      const agyWaitingIdleBg =
+        /root agent idle;\s*waiting for \d+ background task/i.test(tailLog) &&
+        !recentFiles &&
+        (cpuPct === null || cpuPct < 15);
+      // An idle Chrome/Node child sits at 1-3% CPU; require >= 8% CPU (or actual recent file writes)
+      // to count as actively working when the stage has been silent.
       const activelyWorking =
         Boolean(probe?.state === 'running' && probe.alive) &&
-        ((cpuPct !== null && cpuPct >= 1.5) || recentFiles);
+        !agyWaitingIdleBg &&
+        ((cpuPct !== null && cpuPct >= 8.0) || recentFiles);
 
       if (activelyWorking) {
         const detail = [
