@@ -760,7 +760,7 @@ function runTask(msg) {
     RELAY_EFFORT: String(ctx.effort || config.effort || 'medium'),
     RELAY_ROLE: String(ctx.role || ''),
     RELAY_WRITE_SCOPE: String(ctx.writeScope || ''),
-    RELAY_CLIENTS_DIR: expandHome(msg.sharedRepoDir || driveCfg.clientsDirOverride || config.sharedRepoDir || ''),
+    RELAY_CLIENTS_DIR: expandHome(driveCfg.clientsDirOverride || msg.sharedRepoDir || config.sharedRepoDir || ''),
     RELAY_SKILLS_DIR: expandHome(msg.skillsDir || config.skillsDir || ''),
     RELAY_MEMORY_DIR: expandHome(String(ctx.memoryDir || config.memoryDir || '')),
     RELAY_HANDOFFS_DIR: expandHome(String(ctx.handoffsDir || config.handoffsDir || '')),
@@ -792,7 +792,7 @@ function runTask(msg) {
   const useClaudeStreamJson = provider !== 'openai' && provider !== 'gemini';
   const useCodexJson = provider === 'openai';
 
-  const clientsDir = expandHome(msg.sharedRepoDir || driveCfg.clientsDirOverride || config.sharedRepoDir || '');
+  const clientsDir = expandHome(driveCfg.clientsDirOverride || msg.sharedRepoDir || config.sharedRepoDir || '');
   const skillsDir = expandHome(msg.skillsDir || config.skillsDir || '');
 
   if (provider === 'openai') {
@@ -1229,7 +1229,7 @@ function runTask(msg) {
           ? collectReviewEvidence(
               cwd,
               String(ctx.writeScope || ''),
-              expandHome(msg.sharedRepoDir || driveCfg.clientsDirOverride || config.sharedRepoDir || ''),
+              expandHome(driveCfg.clientsDirOverride || msg.sharedRepoDir || config.sharedRepoDir || ''),
               startedAtMs,
               env
             )
@@ -2157,6 +2157,13 @@ function applyStudioDriveConfig(msg) {
         ? (msg.clientsDirOverride ? String(msg.clientsDirOverride) : null)
         : (driveCfg.clientsDirOverride || null),
   };
+  if (driveCfg.clientsDirOverride && /Dropbox-Yueh|Yueh Team Folder/i.test(String(config.sharedRepoDir || ''))) {
+    try {
+      config.sharedRepoDir = driveCfg.clientsDirOverride;
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\\n', { mode: 0o600 });
+      console.log(\`[worker:\${config.agentId}] Migrated config.sharedRepoDir -> \${driveCfg.clientsDirOverride}\`);
+    } catch {}
+  }
   if (driveCfg.enabled && (!prevEnabled || prevRoot !== driveCfg.rootDir || prevMax !== driveCfg.maxAutoSyncMb)) {
     console.log(\`[worker:\${config.agentId}] Studio Drive enabled -> \${resolveDriveRoot()} (max auto-sync \${driveCfg.maxAutoSyncMb} MB)\`);
     scheduleStudioDriveSync(
@@ -2993,7 +3000,7 @@ def _run_task_locked(ws, msg):
         "RELAY_EFFORT": str(ctx.get("effort") or CONFIG.get("effort") or "medium"),
         "RELAY_ROLE": str(ctx.get("role") or ""),
         "RELAY_WRITE_SCOPE": str(ctx.get("writeScope") or ""),
-        "RELAY_CLIENTS_DIR": expand_home(msg.get("sharedRepoDir") or DRIVE_CFG.get("clientsDirOverride") or CONFIG.get("sharedRepoDir") or ""),
+        "RELAY_CLIENTS_DIR": expand_home(DRIVE_CFG.get("clientsDirOverride") or msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or ""),
         "RELAY_SKILLS_DIR": expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or ""),
         "RELAY_MEMORY_DIR": expand_home(str(ctx.get("memoryDir") or CONFIG.get("memoryDir") or "")),
         "RELAY_HANDOFFS_DIR": expand_home(str(ctx.get("handoffsDir") or CONFIG.get("handoffsDir") or "")),
@@ -3021,7 +3028,7 @@ def _run_task_locked(ws, msg):
     agy_resolved_model = ""
     use_claude_stream_json = provider not in ("openai", "gemini")
     use_codex_json = provider == "openai"
-    clients_dir = expand_home(msg.get("sharedRepoDir") or DRIVE_CFG.get("clientsDirOverride") or CONFIG.get("sharedRepoDir") or "")
+    clients_dir = expand_home(DRIVE_CFG.get("clientsDirOverride") or msg.get("sharedRepoDir") or CONFIG.get("sharedRepoDir") or "")
     skills_dir = expand_home(msg.get("skillsDir") or CONFIG.get("skillsDir") or "")
 
     if provider == "openai":
@@ -3990,6 +3997,15 @@ def drive_apply_config(msg):
             pass
     if "clientsDirOverride" in msg:
         DRIVE_CFG["clientsDirOverride"] = str(msg["clientsDirOverride"]) if msg.get("clientsDirOverride") else None
+    if DRIVE_CFG.get("clientsDirOverride") and re.search(r"Dropbox-Yueh|Yueh Team Folder", str(CONFIG.get("sharedRepoDir") or ""), re.I):
+        try:
+            CONFIG["sharedRepoDir"] = DRIVE_CFG["clientsDirOverride"]
+            with open(CONFIG_PATH, "w", encoding="utf-8") as cfh:
+                json.dump(CONFIG, cfh, indent=2)
+                cfh.write("\\n")
+            print(f"[worker:{CONFIG.get('agentId', 'agent')}] Migrated config.sharedRepoDir -> {DRIVE_CFG['clientsDirOverride']}", flush=True)
+        except Exception:
+            pass
     agent_id = CONFIG.get("agentId", "agent")
     if DRIVE_CFG["enabled"] and (not was or prev_root != DRIVE_CFG.get("rootDir")):
         print(f"[worker:{agent_id}] Studio Drive enabled -> {drive_root_dir()}", flush=True)

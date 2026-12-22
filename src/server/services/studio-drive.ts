@@ -589,7 +589,7 @@ export async function seedStudioDriveFromFolder(params: {
   }
 
   const creds = toR2Creds(cfg);
-  const maxFiles = Math.max(1, Math.min(5000, Number(params.maxFiles ?? 2000)));
+  const maxFiles = Math.max(1, Math.min(200_000, Number(params.maxFiles ?? 50_000)));
   const maxFileBytes = cfg.max_auto_sync_mb * 1024 * 1024;
   const actor = params.actor || 'hub-seed';
 
@@ -602,9 +602,9 @@ export async function seedStudioDriveFromFolder(params: {
   const queue: string[] = [
     params.prefix ? path.join(absRoot, params.prefix.replace(/^\/+/, '')) : absRoot,
   ];
-  let visited = 0;
+  const candidates: Array<{ abs: string; rel: string }> = [];
 
-  while (queue.length > 0 && visited < maxFiles) {
+  while (queue.length > 0 && candidates.length < maxFiles) {
     const dir = queue.shift()!;
     let entries: fs.Dirent[];
     try {
@@ -613,7 +613,7 @@ export async function seedStudioDriveFromFolder(params: {
       continue;
     }
     for (const ent of entries) {
-      if (visited >= maxFiles) break;
+      if (candidates.length >= maxFiles) break;
       const abs = path.join(dir, ent.name);
       if (ent.isSymbolicLink()) continue;
       if (ent.isDirectory()) {
@@ -633,7 +633,17 @@ export async function seedStudioDriveFromFolder(params: {
         skippedExcluded++;
         continue;
       }
-      visited++;
+      candidates.push({ abs, rel });
+    }
+  }
+
+  let cursor = 0;
+  const workerCount = 12;
+  const runWorker = async () => {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= candidates.length) return;
+      const { abs, rel } = candidates[idx];
       try {
         ensureDownloadedIfNeeded(abs);
         const st = fs.statSync(abs);
@@ -641,8 +651,13 @@ export async function seedStudioDriveFromFolder(params: {
           skippedExcluded++;
           continue;
         }
-        const sha256 = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
         const existing = getStudioDriveFile(rel);
+        // Never clobber a newer version already in Studio Drive
+        if (existing && !existing.deleted_at && existing.mtime_ms >= st.mtimeMs - 60_000) {
+          skippedExisting++;
+          continue;
+        }
+        const sha256 = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
         if (existing && !existing.deleted_at && existing.sha256 === sha256) {
           skippedExisting++;
           continue;
@@ -679,7 +694,9 @@ export async function seedStudioDriveFromFolder(params: {
         }
       }
     }
-  }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(workerCount, Math.max(1, candidates.length)) }, () => runWorker()));
 
   return {
     ok: failed === 0,
