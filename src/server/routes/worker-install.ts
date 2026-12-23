@@ -26,6 +26,7 @@ import {
 } from '../services/studio-drive.js';
 import {
   commitAgentBackupFile,
+  createAgentRestoreManifest,
   presignAgentBackupUpload,
   recordAgentBackupStatus,
 } from '../services/studio-backups.js';
@@ -55,7 +56,8 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 
-const CONFIG_PATH = path.join(os.homedir(), '.relay-worker', 'config.json');
+const WORKER_DIR = process.env.RELAY_WORKER_DIR || path.join(os.homedir(), '.relay-worker');
+const CONFIG_PATH = path.join(WORKER_DIR, 'config.json');
 
 if (!fs.existsSync(CONFIG_PATH)) {
   console.error('[relay-worker] Missing config at', CONFIG_PATH);
@@ -1970,7 +1972,7 @@ async function startHelperMessagePump() {
 }
 
 // ---------- Studio Drive (R2 Synced Folder Daemon) ----------
-const DRIVE_STATE_FILE = path.join(os.homedir(), '.relay-worker', 'drive-state.json');
+const DRIVE_STATE_FILE = path.join(WORKER_DIR, 'drive-state.json');
 const DRIVE_EXCLUDED_SEGMENTS = new Set(['.git', 'node_modules', '.cache', '__pycache__', '.next', '.nuxt', '_working', '_scratch', '_cache', '_renders', '_proxies', 'Adam-Media', '.Trash']);
 const DRIVE_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const DRIVE_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.blend1', '.blend2', '.drp', '.wal', '.shm']);
@@ -2674,13 +2676,27 @@ async function runDesktopBackupPass(_reason) {
   }
 }
 
-setTimeout(() => void runDesktopBackupPass('startup'), 90_000);
-setInterval(() => void runDesktopBackupPass('interval'), 6 * 3600 * 1000);
+if (config.driveOnly) {
+  const pollDriveOnlyConfig = async () => {
+    try {
+      const res = await hubJsonRequest('GET', '/worker/drive/config');
+      if (res.status === 200 && res.data) {
+        applyStudioDriveConfig(res.data);
+      }
+    } catch {}
+  };
+  void pollDriveOnlyConfig();
+  setInterval(() => void pollDriveOnlyConfig(), 30_000);
+  console.log(\`[worker:\${config.agentId}] Running in drive-only sync mode (no agent registration).\`);
+} else {
+  setTimeout(() => void runDesktopBackupPass('startup'), 90_000);
+  setInterval(() => void runDesktopBackupPass('interval'), 6 * 3600 * 1000);
 
-syncSkillsRepo();
-setInterval(syncSkillsRepo, 30 * 60 * 1000);
-connect();
-void startHelperMessagePump();
+  syncSkillsRepo();
+  setInterval(syncSkillsRepo, 30 * 60 * 1000);
+  connect();
+  void startHelperMessagePump();
+}
 `;
 
 workerInstallRouter.get('/worker.mjs', (_req, res) => {
@@ -5856,4 +5872,17 @@ workerInstallRouter.post('/backup/status', (req, res) => {
     lastError: typeof req.body?.lastError === 'string' ? req.body.lastError : null,
   });
   res.json({ ok: true, status });
+});
+
+workerInstallRouter.get('/backup/restore-manifest', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token' });
+    return;
+  }
+  const out = createAgentRestoreManifest(String(req.query.agentId || ''));
+  if (!out.ok) {
+    res.status(400).json(out);
+    return;
+  }
+  res.json(out);
 });
