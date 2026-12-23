@@ -1931,24 +1931,42 @@ let driveCfg = { enabled: false, rootDir: '~/Studio', maxAutoSyncMb: 2048, clien
 let driveSyncRunning = false;
 let driveSyncQueued = false;
 let driveLastReportAt = 0;
+let driveStateCache = null;
+let driveLastSavedJson = null;
 
 function loadDriveState() {
+  if (driveStateCache) return driveStateCache;
   try {
-    const raw = JSON.parse(fs.readFileSync(DRIVE_STATE_FILE, 'utf8'));
+    const rawText = fs.readFileSync(DRIVE_STATE_FILE, 'utf8');
+    const raw = JSON.parse(rawText);
     if (raw && typeof raw === 'object') {
-      return { lastSeq: Number(raw.lastSeq || 0), files: raw.files && typeof raw.files === 'object' ? raw.files : {} };
+      driveStateCache = {
+        lastSeq: Number(raw.lastSeq || 0),
+        files: raw.files && typeof raw.files === 'object' ? raw.files : {},
+        ...(typeof raw.rootDir === 'string' && raw.rootDir ? { rootDir: raw.rootDir } : {}),
+      };
+      driveLastSavedJson = JSON.stringify(driveStateCache);
+      return driveStateCache;
     }
   } catch {}
-  return { lastSeq: 0, files: {} };
+  driveStateCache = { lastSeq: 0, files: {} };
+  driveLastSavedJson = null;
+  return driveStateCache;
 }
 
 function saveDriveState(st) {
   try {
+    const serialized = JSON.stringify(st);
+    if (serialized === driveLastSavedJson) return false;
     fs.mkdirSync(path.dirname(DRIVE_STATE_FILE), { recursive: true, mode: 0o700 });
     const tmp = DRIVE_STATE_FILE + '.tmp-' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(st), { mode: 0o600 });
+    fs.writeFileSync(tmp, serialized, { mode: 0o600 });
     fs.renameSync(tmp, DRIVE_STATE_FILE);
-  } catch {}
+    driveLastSavedJson = serialized;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function resolveDriveRoot() {
@@ -2192,6 +2210,7 @@ async function runStudioDriveSyncPass(_reason) {
     const rootDir = resolveDriveRoot();
     fs.mkdirSync(rootDir, { recursive: true });
     const state = loadDriveState();
+    let stateDirty = false;
     const prevTrackedKeys = Object.keys(state.files || {});
     const needsRootReset =
       (state.rootDir && state.rootDir !== rootDir) ||
@@ -2202,8 +2221,10 @@ async function runStudioDriveSyncPass(_reason) {
       state.files = {};
       state.rootDir = rootDir;
       saveDriveState(state);
+      stateDirty = false;
     } else if (!state.rootDir) {
       state.rootDir = rootDir;
+      stateDirty = true;
     }
     const maxBytes = driveCfg.maxAutoSyncMb * 1024 * 1024;
     let pullOk = false;
@@ -2244,7 +2265,10 @@ async function runStudioDriveSyncPass(_reason) {
               }
             } catch {}
           }
-          delete state.files[ch.relPath];
+          if (Object.prototype.hasOwnProperty.call(state.files, ch.relPath)) {
+            delete state.files[ch.relPath];
+            stateDirty = true;
+          }
         } else if (ch.syncMode === 'auto' && ch.downloadUrl) {
           let needDownload = true;
           if (fs.existsSync(abs)) {
@@ -2264,12 +2288,25 @@ async function runStudioDriveSyncPass(_reason) {
           }
           try {
             const st = fs.statSync(abs);
-            state.files[ch.relPath] = { sha256: ch.sha256, size: st.size, mtimeMs: Math.floor(st.mtimeMs), version: ch.version };
+            const nextEntry = { sha256: ch.sha256, size: st.size, mtimeMs: Math.floor(st.mtimeMs), version: ch.version };
+            if (
+              !tracked ||
+              tracked.sha256 !== nextEntry.sha256 ||
+              tracked.size !== nextEntry.size ||
+              tracked.mtimeMs !== nextEntry.mtimeMs ||
+              tracked.version !== nextEntry.version
+            ) {
+              state.files[ch.relPath] = nextEntry;
+              stateDirty = true;
+            }
           } catch {}
         }
         if (Date.now() - driveLastReportAt > 15_000) {
           driveLastReportAt = Date.now();
-          saveDriveState(state);
+          if (stateDirty) {
+            saveDriveState(state);
+            stateDirty = false;
+          }
           hubJsonRequest('POST', '/worker/drive/peer-status', {
             agentId: config.agentId || 'worker',
             syncDir: rootDir,
@@ -2294,8 +2331,12 @@ async function runStudioDriveSyncPass(_reason) {
       const prevSeq = state.lastSeq;
       if (nextCursor > state.lastSeq) {
         state.lastSeq = nextCursor;
+        stateDirty = true;
       }
-      saveDriveState(state);
+      if (stateDirty) {
+        saveDriveState(state);
+        stateDirty = false;
+      }
       if (!hasMore || changes.length === 0 || state.lastSeq <= prevSeq) {
         if (!hasMore) pullEndedCleanly = true;
         break;
@@ -2306,11 +2347,15 @@ async function runStudioDriveSyncPass(_reason) {
       console.log(\`[worker:\${config.agentId}] Studio Drive local count (\${Object.keys(state.files).length}) trails hub (\${hubActiveFiles}); resetting cursor to backfill missing files\`);
       state.lastSeq = 0;
       saveDriveState(state);
+      stateDirty = false;
       driveSyncQueued = true;
     }
 
     if (!pullOk) {
-      saveDriveState(state);
+      if (stateDirty) {
+        saveDriveState(state);
+        stateDirty = false;
+      }
       return;
     }
 
@@ -2324,6 +2369,7 @@ async function runStudioDriveSyncPass(_reason) {
       try { sha = sha256FileSync(info.abs); } catch { continue; }
       if (tracked && tracked.sha256 === sha) {
         tracked.mtimeMs = info.mtimeMs;
+        stateDirty = true;
         continue;
       }
       pendingUploads++;
@@ -2364,6 +2410,7 @@ async function runStudioDriveSyncPass(_reason) {
             mtimeMs: Math.floor(st.mtimeMs),
             version: commit.data.serverFile.version,
           };
+          stateDirty = true;
         }
         driveSyncQueued = true;
       } else if (commit.status === 200 && commit.data && commit.data.ok) {
@@ -2374,6 +2421,7 @@ async function runStudioDriveSyncPass(_reason) {
           mtimeMs: info.mtimeMs,
           version: commit.data.file.version,
         };
+        stateDirty = true;
         if (typeof commit.data.seq === 'number' && commit.data.seq === state.lastSeq + 1) {
           state.lastSeq = commit.data.seq;
         } else if (typeof commit.data.seq === 'number' && commit.data.seq > state.lastSeq + 1) {
@@ -2393,6 +2441,7 @@ async function runStudioDriveSyncPass(_reason) {
         });
         if (delRes.status === 200 && delRes.data && delRes.data.ok) {
           delete state.files[relPath];
+          stateDirty = true;
           if (typeof delRes.data.seq === 'number' && delRes.data.seq === state.lastSeq + 1) {
             state.lastSeq = delRes.data.seq;
           } else if (typeof delRes.data.seq === 'number' && delRes.data.seq > state.lastSeq + 1) {
@@ -2402,7 +2451,10 @@ async function runStudioDriveSyncPass(_reason) {
       }
     }
 
-    saveDriveState(state);
+    if (stateDirty) {
+      saveDriveState(state);
+      stateDirty = false;
+    }
     if (Date.now() - driveLastReportAt > 15_000 || lastError) {
       driveLastReportAt = Date.now();
       await hubJsonRequest('POST', '/worker/drive/peer-status', {
@@ -2437,12 +2489,15 @@ const BACKUP_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini'])
 const BACKUP_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.wal', '.shm', '.pyc']);
 const BACKUP_MAX_FILE_BYTES = 100 * 1024 * 1024;
 let backupRunning = false;
+let backupLastSavedJson = null;
 
 function loadBackupState() {
   try {
     if (!fs.existsSync(BACKUP_STATE_PATH)) return { files: {} };
     const parsed = JSON.parse(fs.readFileSync(BACKUP_STATE_PATH, 'utf8'));
-    return { files: parsed && typeof parsed.files === 'object' && parsed.files ? parsed.files : {} };
+    const st = { files: parsed && typeof parsed.files === 'object' && parsed.files ? parsed.files : {} };
+    backupLastSavedJson = JSON.stringify(st);
+    return st;
   } catch {
     return { files: {} };
   }
@@ -2450,11 +2505,17 @@ function loadBackupState() {
 
 function saveBackupState(st) {
   try {
+    const serialized = JSON.stringify(st);
+    if (serialized === backupLastSavedJson) return false;
     fs.mkdirSync(path.dirname(BACKUP_STATE_PATH), { recursive: true });
     const tmp = BACKUP_STATE_PATH + '.tmp.' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(st));
+    fs.writeFileSync(tmp, serialized);
     fs.renameSync(tmp, BACKUP_STATE_PATH);
-  } catch {}
+    backupLastSavedJson = serialized;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function walkDesktopBackupFiles(rootDir, errorsOut) {
@@ -3846,32 +3907,48 @@ DRIVE_CFG = {"enabled": False, "rootDir": "~/Studio", "maxAutoSyncMb": 2048, "cl
 DRIVE_WAKE = threading.Event()
 DRIVE_LOCK = threading.Lock()
 DRIVE_LAST_REPORT = [0.0]
+DRIVE_STATE_CACHE = [None]
+DRIVE_LAST_SAVED_JSON = [None]
 
 
 def drive_load_state():
+    if DRIVE_STATE_CACHE[0] is not None:
+        return DRIVE_STATE_CACHE[0]
     try:
         with open(DRIVE_STATE_FILE, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
         if isinstance(raw, dict):
-            return {
+            st = {
                 "lastSeq": int(raw.get("lastSeq") or 0),
                 "files": raw.get("files") if isinstance(raw.get("files"), dict) else {},
             }
+            if isinstance(raw.get("rootDir"), str) and raw.get("rootDir"):
+                st["rootDir"] = raw["rootDir"]
+            DRIVE_STATE_CACHE[0] = st
+            DRIVE_LAST_SAVED_JSON[0] = json.dumps(st, separators=(",", ":"))
+            return st
     except Exception:
         pass
-    return {"lastSeq": 0, "files": {}}
+    DRIVE_STATE_CACHE[0] = {"lastSeq": 0, "files": {}}
+    DRIVE_LAST_SAVED_JSON[0] = None
+    return DRIVE_STATE_CACHE[0]
 
 
 def drive_save_state(st):
     try:
+        serialized = json.dumps(st, separators=(",", ":"))
+        if serialized == DRIVE_LAST_SAVED_JSON[0]:
+            return False
         os.makedirs(os.path.dirname(DRIVE_STATE_FILE), mode=0o700, exist_ok=True)
         tmp = f"{DRIVE_STATE_FILE}.tmp-{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(st, fh)
+            fh.write(serialized)
         os.chmod(tmp, 0o600)
         os.replace(tmp, DRIVE_STATE_FILE)
+        DRIVE_LAST_SAVED_JSON[0] = serialized
+        return True
     except Exception:
-        pass
+        return False
 
 
 def drive_root_dir():
@@ -4063,6 +4140,9 @@ def drive_sync_once():
             drive_save_state(state)
         elif not state.get("rootDir"):
             state["rootDir"] = root_dir
+            state_dirty = True
+        else:
+            state_dirty = False
         max_bytes = int(DRIVE_CFG.get("maxAutoSyncMb") or 100) * 1024 * 1024
         pull_ok = False
 
@@ -4102,7 +4182,8 @@ def drive_sync_once():
                                         break
                         except Exception:
                             pass
-                    state["files"].pop(rel, None)
+                    if state["files"].pop(rel, None) is not None:
+                        state_dirty = True
                 elif ch.get("syncMode") == "auto" and ch.get("downloadUrl"):
                     need_dl = True
                     if os.path.isfile(abs_p):
@@ -4118,17 +4199,22 @@ def drive_sync_once():
                         drive_http_download_verified(ch["downloadUrl"], abs_p, ch.get("sha256"), ch.get("mtimeMs"))
                     try:
                         st = os.stat(abs_p)
-                        state["files"][rel] = {
+                        next_entry = {
                             "sha256": ch.get("sha256"),
                             "size": st.st_size,
                             "mtimeMs": int(st.st_mtime * 1000),
                             "version": ch.get("version"),
                         }
+                        if tracked != next_entry:
+                            state["files"][rel] = next_entry
+                            state_dirty = True
                     except Exception:
                         pass
                 if time.time() - DRIVE_LAST_REPORT[0] > 15.0:
                     DRIVE_LAST_REPORT[0] = time.time()
-                    drive_save_state(state)
+                    if state_dirty:
+                        drive_save_state(state)
+                        state_dirty = False
                     try:
                         drive_hub_json("POST", "/worker/drive/peer-status", {
                             "agentId": agent_id,
@@ -4151,7 +4237,10 @@ def drive_sync_once():
             prev_seq = state["lastSeq"]
             if next_cursor > state["lastSeq"]:
                 state["lastSeq"] = next_cursor
-            drive_save_state(state)
+                state_dirty = True
+            if state_dirty:
+                drive_save_state(state)
+                state_dirty = False
             if not has_more or not changes or state["lastSeq"] <= prev_seq:
                 if not has_more:
                     pull_ended_cleanly = True
@@ -4161,10 +4250,13 @@ def drive_sync_once():
             print(f"[worker:{agent_id}] Studio Drive local count ({len(state['files'])}) trails hub ({hub_active_files}); resetting cursor to backfill missing files", flush=True)
             state["lastSeq"] = 0
             drive_save_state(state)
+            state_dirty = False
             DRIVE_WAKE.set()
 
         if not pull_ok:
-            drive_save_state(state)
+            if state_dirty:
+                drive_save_state(state)
+                state_dirty = False
             return
 
         # 2. PUSH new/modified local files
@@ -4181,6 +4273,7 @@ def drive_sync_once():
                 continue
             if tracked and tracked.get("sha256") == sha:
                 tracked["mtimeMs"] = info["mtimeMs"]
+                state_dirty = True
                 continue
             pending_uploads += 1
             pcode, pdata = drive_hub_json("POST", "/worker/drive/presign-upload", {
@@ -4217,6 +4310,7 @@ def drive_sync_once():
                         "mtimeMs": int(st.st_mtime * 1000),
                         "version": sf.get("version"),
                     }
+                    state_dirty = True
                 DRIVE_WAKE.set()
             elif ccode == 200 and isinstance(cdata, dict) and cdata.get("ok"):
                 pending_uploads = max(0, pending_uploads - 1)
@@ -4226,6 +4320,7 @@ def drive_sync_once():
                     "mtimeMs": info["mtimeMs"],
                     "version": (cdata.get("file") or {}).get("version"),
                 }
+                state_dirty = True
                 if isinstance(cdata.get("seq"), int) and cdata["seq"] == state["lastSeq"] + 1:
                     state["lastSeq"] = cdata["seq"]
                 elif isinstance(cdata.get("seq"), int) and cdata["seq"] > state["lastSeq"] + 1:
@@ -4242,12 +4337,15 @@ def drive_sync_once():
                 })
                 if dcode == 200 and isinstance(ddata, dict) and ddata.get("ok"):
                     state["files"].pop(rel, None)
+                    state_dirty = True
                     if isinstance(ddata.get("seq"), int) and ddata["seq"] == state["lastSeq"] + 1:
                         state["lastSeq"] = ddata["seq"]
                     elif isinstance(ddata.get("seq"), int) and ddata["seq"] > state["lastSeq"] + 1:
                         DRIVE_WAKE.set()
 
-        drive_save_state(state)
+        if state_dirty:
+            drive_save_state(state)
+            state_dirty = False
         now_t = time.time()
         if now_t - DRIVE_LAST_REPORT[0] > 15.0 or last_error:
             DRIVE_LAST_REPORT[0] = now_t
@@ -4275,6 +4373,7 @@ BACKUP_EXCLUDED_EXTS = {".tmp", ".part", ".crdownload", ".wal", ".shm", ".pyc"}
 BACKUP_MAX_FILE_BYTES = 100 * 1024 * 1024
 BACKUP_WAKE = threading.Event()
 BACKUP_LOCK = threading.Lock()
+BACKUP_LAST_SAVED_JSON = [None]
 
 
 def backup_load_state():
@@ -4283,7 +4382,9 @@ def backup_load_state():
             with open(BACKUP_STATE_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    return {"files": data.get("files") if isinstance(data.get("files"), dict) else {}}
+                    st = {"files": data.get("files") if isinstance(data.get("files"), dict) else {}}
+                    BACKUP_LAST_SAVED_JSON[0] = json.dumps(st, separators=(",", ":"))
+                    return st
     except Exception:
         pass
     return {"files": {}}
@@ -4291,13 +4392,18 @@ def backup_load_state():
 
 def backup_save_state(st):
     try:
+        serialized = json.dumps(st, separators=(",", ":"))
+        if serialized == BACKUP_LAST_SAVED_JSON[0]:
+            return False
         os.makedirs(os.path.dirname(BACKUP_STATE_PATH), exist_ok=True)
         tmp = f"{BACKUP_STATE_PATH}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(st, f)
+            f.write(serialized)
         os.replace(tmp, BACKUP_STATE_PATH)
+        BACKUP_LAST_SAVED_JSON[0] = serialized
+        return True
     except Exception:
-        pass
+        return False
 
 
 def desktop_backup_once():
