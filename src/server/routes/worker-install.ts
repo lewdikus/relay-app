@@ -4837,10 +4837,26 @@ workerInstallRouter.get('/worker.py', (_req, res) => {
   res.send(WORKER_PY);
 });
 
+function resolvePublicHubUrl(req: express.Request): string {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1:4181')
+    .split(',')[0]
+    .trim();
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const inferredHttps = /\.ts\.net(?::\d+)?$/i.test(host) || /:(?:443|8443)$/.test(host);
+  const proto =
+    fwdProto === 'https' || fwdProto === 'http'
+      ? fwdProto
+      : inferredHttps
+        ? 'https'
+        : req.protocol || 'http';
+  return `${proto}://${host}`;
+}
+
 workerInstallRouter.get('/connect.sh', (req, res) => {
-  const host = req.headers.host || '127.0.0.1:4181';
-  const proto = req.protocol || 'http';
-  const hubUrl = `${proto}://${host}`;
+  const hubUrl = resolvePublicHubUrl(req);
 
   const script = `#!/usr/bin/env bash
 set -euo pipefail
@@ -5642,9 +5658,7 @@ workerInstallRouter.get('/relay-ask', (_req, res) => {
 });
 
 workerInstallRouter.get('/update.sh', (req, res) => {
-  const host = req.headers.host || '127.0.0.1:4181';
-  const proto = req.protocol || 'http';
-  const hubUrl = `${proto}://${host}`;
+  const hubUrl = resolvePublicHubUrl(req);
 
   const script = `#!/usr/bin/env bash
 set -euo pipefail
