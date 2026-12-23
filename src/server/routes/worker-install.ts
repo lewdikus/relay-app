@@ -596,6 +596,62 @@ function getDiskHealth() {
   return diskHealthCache;
 }
 
+let providerAccountsCache = null;
+let providerAccountsCheckedAt = 0;
+
+function getProviderAccounts() {
+  const now = Date.now();
+  if (providerAccountsCache && now - providerAccountsCheckedAt < 5 * 60_000) return providerAccountsCache;
+  const home = os.homedir();
+  let claude = null;
+  let codex = null;
+  let gemini = null;
+  try {
+    const p = path.join(home, '.claude.json');
+    if (fs.existsSync(p)) {
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const email = d && d.oauthAccount && typeof d.oauthAccount.emailAddress === 'string'
+        ? d.oauthAccount.emailAddress.trim()
+        : '';
+      if (email) claude = email;
+    }
+  } catch {}
+  try {
+    const p = path.join(home, '.codex', 'auth.json');
+    if (fs.existsSync(p)) {
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const idTok = d && d.tokens && typeof d.tokens.id_token === 'string' ? d.tokens.id_token : '';
+      if (idTok && idTok.includes('.')) {
+        const payload = JSON.parse(Buffer.from(idTok.split('.')[1], 'base64url').toString('utf8'));
+        const email = payload && typeof payload.email === 'string' ? payload.email.trim() : '';
+        if (email) codex = email;
+      }
+      if (!codex && d && (d.auth_mode === 'apikey' || d.OPENAI_API_KEY)) {
+        codex = 'API key';
+      }
+    }
+  } catch {}
+  try {
+    const p = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    if (fs.existsSync(p)) {
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const email = d && typeof d.id_token_email === 'string' ? d.id_token_email.trim() : '';
+      if (email) gemini = email;
+    }
+    if (!gemini) {
+      const p2 = path.join(home, '.gemini', 'google_accounts.json');
+      if (fs.existsSync(p2)) {
+        const d2 = JSON.parse(fs.readFileSync(p2, 'utf8'));
+        const active = d2 && typeof d2.active === 'string' ? d2.active.trim() : '';
+        if (active) gemini = active;
+      }
+    }
+  } catch {}
+  providerAccountsCheckedAt = now;
+  providerAccountsCache = { claude, codex, gemini };
+  return providerAccountsCache;
+}
+
 function getAvailableRamMb() {
   try {
     if (process.platform === 'darwin') {
@@ -1330,6 +1386,7 @@ function connect() {
       installedProviders: detectInstalledProviders(buildEnv()),
       planUsage: loadPlanUsage(),
       diskHealth: getDiskHealth(),
+      providerAccounts: getProviderAccounts(),
     });
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
@@ -1343,6 +1400,7 @@ function connect() {
         heldLocks: listActiveLocks(),
         planUsage: loadPlanUsage(),
         diskHealth: getDiskHealth(),
+        providerAccounts: getProviderAccounts(),
       });
     }, 10_000);
   });
@@ -3554,6 +3612,70 @@ def get_disk_health():
     return res
 
 
+PROVIDER_ACCOUNTS_CACHE = [None, 0.0]
+
+
+def get_provider_accounts():
+    now = time.time()
+    if PROVIDER_ACCOUNTS_CACHE[0] is not None and now - PROVIDER_ACCOUNTS_CACHE[1] < 300.0:
+        return PROVIDER_ACCOUNTS_CACHE[0]
+    home = os.path.expanduser("~")
+    claude = None
+    codex = None
+    gemini = None
+    try:
+        p = os.path.join(home, ".claude.json")
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            acct = d.get("oauthAccount") if isinstance(d, dict) else None
+            email = acct.get("emailAddress", "").strip() if isinstance(acct, dict) and isinstance(acct.get("emailAddress"), str) else ""
+            if email:
+                claude = email
+    except Exception:
+        pass
+    try:
+        p = os.path.join(home, ".codex", "auth.json")
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            toks = d.get("tokens") if isinstance(d, dict) else None
+            id_tok = toks.get("id_token") if isinstance(toks, dict) else None
+            if isinstance(id_tok, str) and "." in id_tok:
+                part = id_tok.split(".")[1]
+                part += "=" * (-len(part) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(part).decode("utf-8"))
+                email = payload.get("email", "").strip() if isinstance(payload, dict) and isinstance(payload.get("email"), str) else ""
+                if email:
+                    codex = email
+            if not codex and isinstance(d, dict) and (d.get("auth_mode") == "apikey" or d.get("OPENAI_API_KEY")):
+                codex = "API key"
+    except Exception:
+        pass
+    try:
+        p = os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            email = d.get("id_token_email", "").strip() if isinstance(d, dict) and isinstance(d.get("id_token_email"), str) else ""
+            if email:
+                gemini = email
+        if not gemini:
+            p2 = os.path.join(home, ".gemini", "google_accounts.json")
+            if os.path.isfile(p2):
+                with open(p2, "r", encoding="utf-8") as fh:
+                    d2 = json.load(fh)
+                active = d2.get("active", "").strip() if isinstance(d2, dict) and isinstance(d2.get("active"), str) else ""
+                if active:
+                    gemini = active
+    except Exception:
+        pass
+    res = {"claude": claude, "codex": codex, "gemini": gemini}
+    PROVIDER_ACCOUNTS_CACHE[0] = res
+    PROVIDER_ACCOUNTS_CACHE[1] = now
+    return res
+
+
 def available_ram_mb():
     try:
         if sys.platform == "darwin":
@@ -4651,6 +4773,7 @@ def main():
                 "installedProviders": detect_installed_providers(build_env()),
                 "planUsage": load_plan_usage(),
                 "diskHealth": get_disk_health(),
+                "providerAccounts": get_provider_accounts(),
             })
 
             def heartbeat():
@@ -4666,6 +4789,7 @@ def main():
                             "heldLocks": list_active_locks(),
                             "planUsage": load_plan_usage(),
                             "diskHealth": get_disk_health(),
+                            "providerAccounts": get_provider_accounts(),
                         })
                     except Exception:
                         break

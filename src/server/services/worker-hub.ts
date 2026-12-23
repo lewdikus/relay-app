@@ -86,6 +86,12 @@ export interface WorkerDiskHealth {
   tbw: number | null;
 }
 
+export interface WorkerProviderAccounts {
+  claude: string | null;
+  codex: string | null;
+  gemini: string | null;
+}
+
 export interface WorkerTelemetry {
   availableRamMb: number | null;
   activeStages: number;
@@ -94,6 +100,7 @@ export interface WorkerTelemetry {
   workerRuntime?: 'node' | 'python' | null;
   planUsage?: WorkerPlanUsage | null;
   diskHealth?: WorkerDiskHealth | null;
+  providerAccounts?: WorkerProviderAccounts | null;
   updatedAt: number;
 }
 
@@ -538,6 +545,19 @@ class WorkerHub {
               tbw: typeof rawDisk.tbw === 'number' ? rawDisk.tbw : null,
             }
           : prevTel?.diskHealth ?? null;
+        const rawAccts =
+          msg.providerAccounts && typeof msg.providerAccounts === 'object'
+            ? (msg.providerAccounts as Record<string, unknown>)
+            : null;
+        const cleanAcct = (v: unknown): string | null =>
+          typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null;
+        const parsedAccts: WorkerProviderAccounts | null = rawAccts
+          ? {
+              claude: cleanAcct(rawAccts.claude),
+              codex: cleanAcct(rawAccts.codex),
+              gemini: cleanAcct(rawAccts.gemini),
+            }
+          : prevTel?.providerAccounts ?? null;
         this.agentTelemetry.set(agentId.toLowerCase(), {
           availableRamMb: prevTel?.availableRamMb ?? null,
           activeStages: prevTel?.activeStages ?? 0,
@@ -546,6 +566,7 @@ class WorkerHub {
           workerRuntime: msg.workerRuntime === 'node' || msg.workerRuntime === 'python' ? msg.workerRuntime : prevTel?.workerRuntime ?? null,
           planUsage: parsedPlan,
           diskHealth: parsedDisk,
+          providerAccounts: parsedAccts,
           updatedAt: Date.now(),
         });
         const driveStatus = getStudioDriveStatus();
@@ -586,6 +607,7 @@ class WorkerHub {
           typeof msg.activeStages === 'number' ||
           (msg.planUsage && typeof msg.planUsage === 'object') ||
           (msg.diskHealth && typeof msg.diskHealth === 'object') ||
+          (msg.providerAccounts && typeof msg.providerAccounts === 'object') ||
           msg.workerRuntime === 'node' ||
           msg.workerRuntime === 'python'
         ) {
@@ -610,6 +632,19 @@ class WorkerHub {
                 tbw: typeof rawDisk.tbw === 'number' ? rawDisk.tbw : null,
               }
             : prevTel?.diskHealth ?? null;
+          const rawAccts =
+            msg.providerAccounts && typeof msg.providerAccounts === 'object'
+              ? (msg.providerAccounts as Record<string, unknown>)
+              : null;
+          const cleanAcct = (v: unknown): string | null =>
+            typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null;
+          const parsedAccts: WorkerProviderAccounts | null = rawAccts
+            ? {
+                claude: cleanAcct(rawAccts.claude),
+                codex: cleanAcct(rawAccts.codex),
+                gemini: cleanAcct(rawAccts.gemini),
+              }
+            : prevTel?.providerAccounts ?? null;
           this.agentTelemetry.set(boundAgentId.toLowerCase(), {
             availableRamMb: typeof msg.availableRamMb === 'number' ? msg.availableRamMb : prevTel?.availableRamMb ?? null,
             activeStages: typeof msg.activeStages === 'number' ? msg.activeStages : prevTel?.activeStages ?? 0,
@@ -634,6 +669,7 @@ class WorkerHub {
                 : prevTel?.workerRuntime ?? null,
             planUsage: parsedPlan,
             diskHealth: parsedDisk,
+            providerAccounts: parsedAccts,
             updatedAt: Date.now(),
           });
         }

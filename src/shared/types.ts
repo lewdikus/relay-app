@@ -797,6 +797,9 @@ export interface MacQuotaStatus {
   disk_free_pct: number | null;
   ssd_wear_pct: number | null;
   ssd_tbw: number | null;
+  claude_account?: string | null;
+  codex_account?: string | null;
+  gemini_account?: string | null;
 }
 
 export interface StudioDriveStatus {

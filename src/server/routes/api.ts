@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import multer from 'multer';
 import os from 'node:os';
 import path from 'node:path';
@@ -1243,6 +1244,68 @@ apiRouter.delete('/schedules/:id', (req, res) => {
 
 // ---------- Spend, Usage & Retry Analytics + Daily Digest ----------
 
+function readLocalProviderAccounts(): { claude: string | null; codex: string | null; gemini: string | null } {
+  const home = os.homedir();
+  let claude: string | null = null;
+  let codex: string | null = null;
+  let gemini: string | null = null;
+  try {
+    const p = path.join(home, '.claude.json');
+    if (fs.existsSync(p)) {
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const email = typeof d?.oauthAccount?.emailAddress === 'string' ? d.oauthAccount.emailAddress.trim() : '';
+      if (email) claude = email;
+    }
+  } catch {}
+  try {
+    const p = path.join(home, '.codex', 'auth.json');
+    if (fs.existsSync(p)) {
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const idTok = typeof d?.tokens?.id_token === 'string' ? d.tokens.id_token : '';
+      if (idTok.includes('.')) {
+        const payload = JSON.parse(Buffer.from(idTok.split('.')[1], 'base64url').toString('utf8'));
+        const email = typeof payload?.email === 'string' ? payload.email.trim() : '';
+        if (email) codex = email;
+      }
+      if (!codex && (d?.auth_mode === 'apikey' || d?.OPENAI_API_KEY)) codex = 'API key';
+    }
+  } catch {}
+  try {
+    const p = path.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    if (fs.existsSync(p)) {
+      const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const email = typeof d?.id_token_email === 'string' ? d.id_token_email.trim() : '';
+      if (email) gemini = email;
+    }
+    if (!gemini) {
+      const p2 = path.join(home, '.gemini', 'google_accounts.json');
+      if (fs.existsSync(p2)) {
+        const d2 = JSON.parse(fs.readFileSync(p2, 'utf8'));
+        const active = typeof d2?.active === 'string' ? d2.active.trim() : '';
+        if (active) gemini = active;
+      }
+    }
+  } catch {}
+  return { claude, codex, gemini };
+}
+
+function readLocalDiskHealth(): { freeGb: number | null; totalGb: number | null; freePct: number | null } {
+  try {
+    const s = fs.statfsSync('/');
+    const bsize = Number(s.bsize || 0);
+    const totalBytes = Number(s.blocks || 0) * bsize;
+    const availBytes = Number(s.bavail || 0) * bsize;
+    if (totalBytes > 0) {
+      return {
+        totalGb: Math.round(totalBytes / 1e9),
+        freeGb: Math.round(availBytes / 1e9),
+        freePct: Math.round((availBytes / totalBytes) * 100),
+      };
+    }
+  } catch {}
+  return { freeGb: null, totalGb: null, freePct: null };
+}
+
 apiRouter.get('/analytics/usage', (req, res) => {
   const raw = String(req.query.window || '30d');
   const win = raw === '7d' || raw === 'all' ? raw : '30d';
@@ -1267,7 +1330,34 @@ apiRouter.get('/analytics/usage', (req, res) => {
       disk_free_pct: tel?.diskHealth?.freePct ?? null,
       ssd_wear_pct: tel?.diskHealth?.wearPct ?? null,
       ssd_tbw: tel?.diskHealth?.tbw ?? null,
+      claude_account: tel?.providerAccounts?.claude ?? null,
+      codex_account: tel?.providerAccounts?.codex ?? null,
+      gemini_account: tel?.providerAccounts?.gemini ?? null,
     };
+  });
+  const hubDisk = readLocalDiskHealth();
+  const hubAccts = readLocalProviderAccounts();
+  mac_quotas.push({
+    agent_id: 'hub',
+    agent_name: 'M2 Pro (Hub)',
+    machine_name: 'M2 Pro (Hub)',
+    connected: true,
+    worker_runtime: 'node',
+    weekly_pct: null,
+    five_hour_pct: null,
+    resets_at: null,
+    status: null,
+    updated_at: null,
+    active_stages: 0,
+    max_concurrent_stages: 0,
+    disk_free_gb: hubDisk.freeGb,
+    disk_total_gb: hubDisk.totalGb,
+    disk_free_pct: hubDisk.freePct,
+    ssd_wear_pct: null,
+    ssd_tbw: null,
+    claude_account: hubAccts.claude,
+    codex_account: hubAccts.codex,
+    gemini_account: hubAccts.gemini,
   });
   res.json({
     analytics: buildUsageAnalytics(win),
