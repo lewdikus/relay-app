@@ -61,9 +61,21 @@ export const IGNORED_DIALOG_APPS = new Set([
   'spotlight',
 ]);
 
+export const BROWSER_BUNDLES = new Set([
+  'com.google.chrome',
+  'com.google.chrome.canary',
+  'com.apple.safari',
+  'company.thebrowser.browser',
+  'org.mozilla.firefox',
+  'com.brave.browser',
+  'com.microsoft.edgemac',
+]);
+
 /**
- * True when a dialog record is macOS desktop chrome or a non-actionable status HUD
- * (such as Wispr Flow's floating "Status" pill with zero buttons, or MenuBarAgent with blank buttons).
+ * True when a dialog record is macOS desktop chrome, a non-actionable status HUD
+ * (such as Wispr Flow's floating "Status" pill with zero buttons, or MenuBarAgent with blank buttons),
+ * a normal browser navigation/tab-close alert ("Leave site? Changes you made may not be saved."),
+ * a scraped browser window toolbar (Back/Forward/Reload/New Tab), or a standard macOS file picker sheet.
  * Real `blocked` system prompts (e.g. UserNotificationCenter or Keychain) stay visible as long as
  * they carry a title, body text, or labeled buttons.
  */
@@ -79,10 +91,45 @@ export function isNonActionableDialog(d) {
   const labeledButtons = Array.isArray(d.buttons)
     ? d.buttons.filter((b) => String(typeof b === 'string' ? b : (b?.title ?? '')).trim().length > 0)
     : [];
+  const buttonTitles = new Set(
+    labeledButtons.map((b) => String(typeof b === 'string' ? b : (b?.title ?? '')).trim().toLowerCase())
+  );
   // Restricted dialogs exist solely so Luke can press a labeled button with Face ID.
   if (d.class === 'restricted' && labeledButtons.length === 0) return true;
   // Ignore completely blank ghost windows for any class.
   if (!title && texts.length === 0 && labeledButtons.length === 0) return true;
+
+  const combinedText = `${title}\n${texts.join('\n')}`.toLowerCase();
+  const isBrowser = (bundleId && BROWSER_BUNDLES.has(bundleId)) || /\b(chrome|safari|firefox|arc|brave|edge)\b/i.test(appName);
+
+  // Ignore benign browser tab-close / beforeunload alerts ("Leave site? Changes you made may not be saved.")
+  if (
+    isBrowser &&
+    (/\b(leave site\?|reload site\?|changes you made may not be saved|are you sure you want to leave this page)\b/i.test(combinedText) ||
+      (buttonTitles.has('leave') && buttonTitles.has('cancel') && combinedText.includes('leave')))
+  ) {
+    return true;
+  }
+
+  // Ignore full browser window chrome mistakenly scraped by Accessibility (Back / Forward / Reload / New Tab)
+  if (
+    isBrowser &&
+    ((buttonTitles.has('back') && buttonTitles.has('forward') && (buttonTitles.has('reload') || buttonTitles.has('new tab'))) ||
+      (d.reason === 'truncated' && buttonTitles.has('new tab')))
+  ) {
+    return true;
+  }
+
+  // Ignore standard macOS Open/Save file picker sidebar scrapes (Recents + Favorites / Shared)
+  const textSet = new Set(texts.map((t) => t.toLowerCase()));
+  if (
+    d.reason === 'truncated' &&
+    textSet.has('recents') &&
+    (textSet.has('favorites') || textSet.has('shared'))
+  ) {
+    return true;
+  }
+
   return false;
 }
 

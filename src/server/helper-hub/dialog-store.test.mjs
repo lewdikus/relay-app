@@ -197,3 +197,49 @@ test('keeps real restricted dialogs and real blocked system prompts', () => {
   assert.equal(events.filter((e) => e.kind === 'dialog_needs_you').length, 3);
   assert.equal(isNonActionableDialog({ class: 'blocked', title: '', texts: [], buttons: [], app: { bundle_id: 'com.example.empty', name: 'Empty' } }), true);
 });
+
+test('ignores benign Chrome Leave site? alerts, scraped browser toolbars, and macOS file picker sheets', () => {
+  const events = [];
+  const hub = makeHub(events);
+  const store = new DialogStore();
+  const broker = makeBroker(store, hub);
+  const c = { id: 'cmp_01M9KQC8JT7KKMF1QQ7R27PD31' };
+
+  store.onSeen(hub, {}, c, makeFrame({
+    dialog_id: 'dlg_01MAGNRBGT980PJS384S9V8VJ2',
+    app: { bundle_id: 'com.google.Chrome', name: 'Google Chrome', pid: 21131, platform_binary: false, team_id: 'EQHXZ8M8AV' },
+    title: '',
+    texts: ['Leave site?', 'Changes you made may not be saved.'],
+    buttons: [
+      { index: 0, title: 'Cancel', default: false, cancel: true },
+      { index: 1, title: 'Leave', default: true, cancel: false },
+    ],
+    reason: 'no_rule',
+  }));
+
+  store.onSeen(hub, {}, c, makeFrame({
+    dialog_id: 'dlg_01MAGNRBGXFXY43WTRX2PK9K5P',
+    app: { bundle_id: 'com.google.Chrome', name: 'Google Chrome', pid: 21131, platform_binary: false, team_id: 'EQHXZ8M8AV' },
+    title: 'Inbox - Gmail - Google Chrome',
+    texts: [],
+    buttons: [
+      { index: 0, title: 'Back', default: false, cancel: false },
+      { index: 1, title: 'Forward', default: false, cancel: false },
+      { index: 2, title: 'Reload', default: false, cancel: false },
+      { index: 3, title: 'New Tab', default: false, cancel: false },
+    ],
+    reason: 'truncated',
+  }));
+
+  store.onSeen(hub, {}, c, makeFrame({
+    dialog_id: 'dlg_01MAFMVH6JRBQCRY7JSJT41048',
+    app: { bundle_id: 'com.google.Chrome', name: 'Google Chrome', pid: 21131, platform_binary: false, team_id: 'EQHXZ8M8AV' },
+    title: '',
+    texts: ['Recents', 'Shared', 'Favorites', 'Studio', 'Clients'],
+    buttons: [{ index: 0, title: 'Previous Page', default: false, cancel: false }],
+    reason: 'truncated',
+  }));
+
+  assert.equal(broker.state().dialogs.length, 0);
+  assert.equal(events.filter((e) => e.kind === 'dialog_needs_you').length, 0);
+});

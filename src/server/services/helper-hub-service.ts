@@ -387,6 +387,7 @@ class HelperHubService {
             title: rawTitle,
             texts,
             buttons,
+            reason: String(detail.reason || ''),
             app: { name: appName, bundle_id: bundleId },
           })
         : dialogClass === 'restricted' && buttons.length === 0;
@@ -396,6 +397,26 @@ class HelperHubService {
       }
 
       const compName = this.getComputer(computerId)?.name || computerId;
+      // On Luke's personal Hub Mac, suppress routine interactive desktop app/browser prompts so browsing doesn't page Face ID.
+      const isPersonalHubMac = /\(hub\)/i.test(compName);
+      const isPersonalDesktopApp =
+        /^(com\.google\.chrome|com\.apple\.safari|company\.thebrowser\.browser|org\.mozilla\.firefox|com\.brave\.browser|com\.microsoft\.edgemac|com\.tinyspeck\.slackmacgap|com\.figma\.desktop|com\.electron\.wispr-flow)/i.test(
+          bundleId
+        );
+      if (isPersonalHubMac && isPersonalDesktopApp && dialogClass === 'restricted') {
+        eventBus.publish({ type: 'computer.updated', computerId });
+        return;
+      }
+
+      // Deduplicate rapid back-to-back dialog.seen events for the same computer + app + prompt
+      const dedupeKey = `${computerId}:${bundleId || appName}:${rawTitle}:${texts.join('|')}`;
+      if (dialogId && this.dialogCardIds.has(dialogId)) {
+        return;
+      }
+      if (this.dialogCardIds.has(dedupeKey)) {
+        if (dialogId) this.dialogCardIds.set(dialogId, this.dialogCardIds.get(dedupeKey)!);
+        return;
+      }
       const approvalUrl = this.approvalOrigin || (this.tailscaleHost ? `https://${this.tailscaleHost}:8445` : null);
       const isRestricted = dialogClass === 'restricted';
 
@@ -433,6 +454,7 @@ class HelperHubService {
         },
       });
       if (dialogId) this.dialogCardIds.set(dialogId, item.id);
+      this.dialogCardIds.set(dedupeKey, item.id);
       eventBus.publish({ type: 'item.updated', itemId: item.id });
     }
 
@@ -442,7 +464,9 @@ class HelperHubService {
     ) {
       const cardId = this.dialogCardIds.get(detail.dialog_id);
       if (cardId) {
-        this.dialogCardIds.delete(detail.dialog_id);
+        for (const [k, v] of this.dialogCardIds.entries()) {
+          if (v === cardId) this.dialogCardIds.delete(k);
+        }
         const withdrawn = withdrawItem(cardId);
         if (withdrawn) eventBus.publish({ type: 'item.updated', itemId: withdrawn.id });
       }
