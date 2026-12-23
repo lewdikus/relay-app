@@ -104,6 +104,7 @@ class WorkerHub {
   private aliveSockets = new WeakMap<WebSocket, boolean>();
   private activeTasks = new Map<string, ActiveTask>();
   private agentTelemetry = new Map<string, WorkerTelemetry>();
+  private lastHeartbeatDbWrite = new Map<string, number>();
   private pendingProbes = new Map<string, { resolve: (res: TaskProbeResult | null) => void; timer: NodeJS.Timeout }>();
   private simulatedAgents = new Set<string>();
   private agentConnectedListeners = new Set<(agentId: string) => void>();
@@ -599,13 +600,19 @@ class WorkerHub {
             updatedAt: Date.now(),
           });
         }
-        const patch: Partial<AgentRecord> = { last_seen_at: nowIso() };
-        if (cur && cur.status === 'offline') {
-          patch.status = hasActive ? 'busy' : 'online';
-        }
-        updateAgent(boundAgentId, patch);
-        if (patch.status) {
-          eventBus.publish({ type: 'agent.updated', agentId: boundAgentId });
+        const nowMs = Date.now();
+        const prevWriteMs = this.lastHeartbeatDbWrite.get(boundAgentId) || 0;
+        const statusChanged = Boolean(cur && cur.status === 'offline');
+        if (statusChanged || nowMs - prevWriteMs >= 5 * 60_000) {
+          const patch: Partial<AgentRecord> = { last_seen_at: nowIso() };
+          if (statusChanged) {
+            patch.status = hasActive ? 'busy' : 'online';
+          }
+          updateAgent(boundAgentId, patch);
+          this.lastHeartbeatDbWrite.set(boundAgentId, nowMs);
+          if (patch.status) {
+            eventBus.publish({ type: 'agent.updated', agentId: boundAgentId });
+          }
         }
         return;
       }

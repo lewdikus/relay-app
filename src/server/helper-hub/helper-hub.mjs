@@ -432,12 +432,24 @@ export class HelperHub {
     if (!c || c.state !== 'active') return this._error(s, c?.state === 'revoked' ? 'revoked' : 'unknown_computer', f.id);
     this._touch(s);
     switch (f.type) {
-      case 'health.report': c.health = { ...f, at: iso(this.now()) }; delete c.health.type; break;
-      case 'inventory.report':
-        c.inventory = { ...f }; delete c.inventory.type;
-        if (f.helper?.version) c.helper_version = String(f.helper.version);
+      case 'health.report':
+        // Health telemetry is transient and arrives every few seconds across the fleet; keep it in memory
+        // rather than rewriting the full hub.json file on every ping.
+        c.health = { ...f, at: iso(this.now()) };
+        delete c.health.type;
+        return;
+      case 'inventory.report': {
+        const nextInv = { ...f };
+        delete nextInv.type;
+        const nextVer = f.helper?.version ? String(f.helper.version) : c.helper_version;
+        const unchanged =
+          c.helper_version === nextVer && JSON.stringify(c.inventory || null) === JSON.stringify(nextInv);
+        c.inventory = nextInv;
+        if (f.helper?.version) c.helper_version = nextVer;
         for (const pl of this.plugins) pl.inventory?.(this, s, c, f);
+        if (unchanged) return;
         break;
+      }
       case 'policy.applied': {
         const offs = Array.isArray(f.offs) ? f.offs.filter((o) => o && isStr(o.off_id, 40) && SWITCHES.includes(o.switch)).slice(0, 200) : [];
         const sw = Object.fromEntries(SWITCHES.map((x) => [x, f.switches?.[x] === true]));

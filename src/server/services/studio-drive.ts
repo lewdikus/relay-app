@@ -478,6 +478,11 @@ export function restoreDriveFile(relPath: string, actor = 'luke') {
   return restoreStudioDriveFile(clean, actor);
 }
 
+const lastPeerStatusCache = new Map<
+  string,
+  { key: string; savedAt: number; peer: ReturnType<typeof upsertStudioDrivePeer> }
+>();
+
 export function recordWorkerPeerStatus(input: {
   agentId: string;
   syncDir: string;
@@ -486,14 +491,24 @@ export function recordWorkerPeerStatus(input: {
   pendingUploads: number;
   lastError?: string | null;
 }) {
-  return upsertStudioDrivePeer({
+  const errVal = input.lastError ?? null;
+  const sig = `${input.syncDir}|${input.lastSeq}|${input.fileCount}|${input.pendingUploads}|${errVal ?? ''}`;
+  const now = Date.now();
+  const prev = lastPeerStatusCache.get(input.agentId);
+  // Skip rewriting SQLite every 15s when the peer's sync state is completely unchanged (refresh at most every 5m).
+  if (prev && prev.key === sig && now - prev.savedAt < 5 * 60_000) {
+    return prev.peer;
+  }
+  const peer = upsertStudioDrivePeer({
     agent_id: input.agentId,
     sync_dir: input.syncDir,
     last_seq: input.lastSeq,
     file_count: input.fileCount,
     pending_uploads: input.pendingUploads,
-    last_error: input.lastError ?? null,
+    last_error: errVal,
   });
+  lastPeerStatusCache.set(input.agentId, { key: sig, savedAt: now, peer });
+  return peer;
 }
 
 export function listDeliveryLinksForProject(
