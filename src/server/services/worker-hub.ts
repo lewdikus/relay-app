@@ -78,6 +78,14 @@ export interface WorkerPlanUsage {
   updatedAt: string | null;
 }
 
+export interface WorkerDiskHealth {
+  freeGb: number | null;
+  totalGb: number | null;
+  freePct: number | null;
+  wearPct: number | null;
+  tbw: number | null;
+}
+
 export interface WorkerTelemetry {
   availableRamMb: number | null;
   activeStages: number;
@@ -85,6 +93,7 @@ export interface WorkerTelemetry {
   heldLocks: string[];
   workerRuntime?: 'node' | 'python' | null;
   planUsage?: WorkerPlanUsage | null;
+  diskHealth?: WorkerDiskHealth | null;
   updatedAt: number;
 }
 
@@ -519,6 +528,16 @@ class WorkerHub {
               updatedAt: typeof rawPlan.updatedAt === 'string' ? rawPlan.updatedAt : null,
             }
           : prevTel?.planUsage ?? null;
+        const rawDisk = msg.diskHealth && typeof msg.diskHealth === 'object' ? (msg.diskHealth as Record<string, unknown>) : null;
+        const parsedDisk: WorkerDiskHealth | null = rawDisk
+          ? {
+              freeGb: typeof rawDisk.freeGb === 'number' ? rawDisk.freeGb : null,
+              totalGb: typeof rawDisk.totalGb === 'number' ? rawDisk.totalGb : null,
+              freePct: typeof rawDisk.freePct === 'number' ? rawDisk.freePct : null,
+              wearPct: typeof rawDisk.wearPct === 'number' ? rawDisk.wearPct : null,
+              tbw: typeof rawDisk.tbw === 'number' ? rawDisk.tbw : null,
+            }
+          : prevTel?.diskHealth ?? null;
         this.agentTelemetry.set(agentId.toLowerCase(), {
           availableRamMb: prevTel?.availableRamMb ?? null,
           activeStages: prevTel?.activeStages ?? 0,
@@ -526,6 +545,7 @@ class WorkerHub {
           heldLocks: prevTel?.heldLocks ?? [],
           workerRuntime: msg.workerRuntime === 'node' || msg.workerRuntime === 'python' ? msg.workerRuntime : prevTel?.workerRuntime ?? null,
           planUsage: parsedPlan,
+          diskHealth: parsedDisk,
           updatedAt: Date.now(),
         });
         const driveStatus = getStudioDriveStatus();
@@ -565,6 +585,7 @@ class WorkerHub {
           Array.isArray(msg.heldLocks) ||
           typeof msg.activeStages === 'number' ||
           (msg.planUsage && typeof msg.planUsage === 'object') ||
+          (msg.diskHealth && typeof msg.diskHealth === 'object') ||
           msg.workerRuntime === 'node' ||
           msg.workerRuntime === 'python'
         ) {
@@ -579,6 +600,16 @@ class WorkerHub {
                 updatedAt: typeof rawPlan.updatedAt === 'string' ? rawPlan.updatedAt : null,
               }
             : prevTel?.planUsage ?? null;
+          const rawDisk = msg.diskHealth && typeof msg.diskHealth === 'object' ? (msg.diskHealth as Record<string, unknown>) : null;
+          const parsedDisk: WorkerDiskHealth | null = rawDisk
+            ? {
+                freeGb: typeof rawDisk.freeGb === 'number' ? rawDisk.freeGb : null,
+                totalGb: typeof rawDisk.totalGb === 'number' ? rawDisk.totalGb : null,
+                freePct: typeof rawDisk.freePct === 'number' ? rawDisk.freePct : null,
+                wearPct: typeof rawDisk.wearPct === 'number' ? rawDisk.wearPct : null,
+                tbw: typeof rawDisk.tbw === 'number' ? rawDisk.tbw : null,
+              }
+            : prevTel?.diskHealth ?? null;
           this.agentTelemetry.set(boundAgentId.toLowerCase(), {
             availableRamMb: typeof msg.availableRamMb === 'number' ? msg.availableRamMb : prevTel?.availableRamMb ?? null,
             activeStages: typeof msg.activeStages === 'number' ? msg.activeStages : prevTel?.activeStages ?? 0,
@@ -602,6 +633,7 @@ class WorkerHub {
                 ? msg.workerRuntime
                 : prevTel?.workerRuntime ?? null,
             planUsage: parsedPlan,
+            diskHealth: parsedDisk,
             updatedAt: Date.now(),
           });
         }

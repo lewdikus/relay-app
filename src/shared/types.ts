@@ -792,6 +792,11 @@ export interface MacQuotaStatus {
   updated_at: string | null;
   active_stages: number;
   max_concurrent_stages: number;
+  disk_free_gb: number | null;
+  disk_total_gb: number | null;
+  disk_free_pct: number | null;
+  ssd_wear_pct: number | null;
+  ssd_tbw: number | null;
 }
 
 export interface StudioDriveStatus {

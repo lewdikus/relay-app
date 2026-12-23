@@ -1344,6 +1344,42 @@ export function StudioView({
                                 <span>{pct !== null ? `Weekly ${pct}%` : 'No rate-limit data yet'}</span>
                                 {m.five_hour_pct !== null && <span>5h {m.five_hour_pct}%</span>}
                               </div>
+                              {m.disk_free_gb !== null && m.disk_total_gb !== null && (
+                                <div
+                                  className="r-mono"
+                                  style={{
+                                    display: 'flex',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    fontSize: 10.5,
+                                    paddingTop: 4,
+                                    borderTop: '1px solid var(--rule)',
+                                    color:
+                                      m.disk_free_pct !== null && m.disk_free_pct < 15
+                                        ? '#ef4444'
+                                        : m.disk_free_pct !== null && m.disk_free_pct < 20
+                                          ? '#f59e0b'
+                                          : 'var(--muted)',
+                                  }}
+                                >
+                                  <span>
+                                    SSD {m.disk_free_gb}/{m.disk_total_gb} GB free
+                                    {m.disk_free_pct !== null ? ` (${m.disk_free_pct}%)` : ''}
+                                  </span>
+                                  <span>
+                                    {m.ssd_wear_pct !== null || m.ssd_tbw !== null
+                                      ? [
+                                          m.ssd_wear_pct !== null ? `${m.ssd_wear_pct}% worn` : null,
+                                          m.ssd_tbw !== null ? `${m.ssd_tbw} TBW` : null,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')
+                                      : m.disk_free_pct !== null && m.disk_free_pct < 15
+                                        ? 'LOW'
+                                        : ''}
+                                  </span>
+                                </div>
+                              )}
                             </div>
                           );
                         })}

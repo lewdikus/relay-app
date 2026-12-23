@@ -1262,6 +1262,11 @@ apiRouter.get('/analytics/usage', (req, res) => {
       updated_at: tel?.planUsage?.updatedAt ?? null,
       active_stages: tel?.activeStages ?? workerHub.getActiveStageCountForAgent(a.id),
       max_concurrent_stages: Math.max(1, Number(a.max_concurrent_stages ?? 1) || 1),
+      disk_free_gb: tel?.diskHealth?.freeGb ?? null,
+      disk_total_gb: tel?.diskHealth?.totalGb ?? null,
+      disk_free_pct: tel?.diskHealth?.freePct ?? null,
+      ssd_wear_pct: tel?.diskHealth?.wearPct ?? null,
+      ssd_tbw: tel?.diskHealth?.tbw ?? null,
     };
   });
   res.json({

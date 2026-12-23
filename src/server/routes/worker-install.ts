@@ -548,6 +548,52 @@ function listActiveLocks() {
   return Array.from(out);
 }
 
+let diskHealthCache = null;
+let diskHealthCheckedAt = 0;
+let smartCheckedAt = 0;
+let smartCache = { wearPct: null, tbw: null };
+
+function getDiskHealth() {
+  const now = Date.now();
+  if (diskHealthCache && now - diskHealthCheckedAt < 5 * 60_000) return diskHealthCache;
+  let freeGb = null;
+  let totalGb = null;
+  let freePct = null;
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const s = fs.statfsSync('/');
+      const bsize = Number(s.bsize || 0);
+      const totalBytes = Number(s.blocks || 0) * bsize;
+      const availBytes = Number(s.bavail || 0) * bsize;
+      if (totalBytes > 0) {
+        totalGb = Math.round(totalBytes / 1e9);
+        freeGb = Math.round(availBytes / 1e9);
+        freePct = Math.round((availBytes / totalBytes) * 100);
+      }
+    }
+  } catch {}
+  if (now - smartCheckedAt >= 6 * 3600_000) {
+    smartCheckedAt = now;
+    try {
+      const smartBin = ['/opt/homebrew/bin/smartctl', '/usr/local/bin/smartctl'].find((p) => fs.existsSync(p));
+      if (smartBin) {
+        const out = execFileSync(smartBin, ['-j', '-a', 'disk0'], { encoding: 'utf8', timeout: 4000 });
+        const parsed = JSON.parse(out);
+        const log = parsed && parsed.nvme_smart_health_information_log;
+        if (log && typeof log === 'object') {
+          const wear = typeof log.percentage_used === 'number' ? log.percentage_used : null;
+          const duw = typeof log.data_units_written === 'number' ? log.data_units_written : null;
+          const tbw = duw !== null ? Math.round(((duw * 512000) / 1e12) * 10) / 10 : null;
+          smartCache = { wearPct: wear, tbw };
+        }
+      }
+    } catch {}
+  }
+  diskHealthCheckedAt = now;
+  diskHealthCache = { freeGb, totalGb, freePct, wearPct: smartCache.wearPct, tbw: smartCache.tbw };
+  return diskHealthCache;
+}
+
 function getAvailableRamMb() {
   try {
     if (process.platform === 'darwin') {
@@ -1281,6 +1327,7 @@ function connect() {
       workerRuntime: 'node',
       installedProviders: detectInstalledProviders(buildEnv()),
       planUsage: loadPlanUsage(),
+      diskHealth: getDiskHealth(),
     });
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
@@ -1293,6 +1340,7 @@ function connect() {
         availableRamMb: getAvailableRamMb(),
         heldLocks: listActiveLocks(),
         planUsage: loadPlanUsage(),
+        diskHealth: getDiskHealth(),
       });
     }, 10_000);
   });
@@ -3442,6 +3490,54 @@ HELD_LOCKS_GUARD = threading.Lock()
 MSG_STATE_FILE = os.path.join(os.path.expanduser("~"), ".relay-worker", ".msg-in-flight")
 
 
+DISK_HEALTH_CACHE = [None, 0.0]
+SMART_CACHE = [None, None, 0.0]
+
+
+def get_disk_health():
+    now = time.time()
+    if DISK_HEALTH_CACHE[0] is not None and now - DISK_HEALTH_CACHE[1] < 300.0:
+        return DISK_HEALTH_CACHE[0]
+    free_gb = None
+    total_gb = None
+    free_pct = None
+    try:
+        st = os.statvfs("/")
+        total_b = st.f_blocks * st.f_frsize
+        avail_b = st.f_bavail * st.f_frsize
+        if total_b > 0:
+            total_gb = round(total_b / 1e9)
+            free_gb = round(avail_b / 1e9)
+            free_pct = round((avail_b / total_b) * 100)
+    except Exception:
+        pass
+    if now - SMART_CACHE[2] >= 21600.0:
+        SMART_CACHE[2] = now
+        for smart_bin in ("/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl"):
+            if os.path.isfile(smart_bin):
+                try:
+                    out = subprocess.check_output([smart_bin, "-j", "-a", "disk0"], text=True, timeout=4)
+                    parsed = json.loads(out)
+                    log = parsed.get("nvme_smart_health_information_log") or {}
+                    wear = log.get("percentage_used")
+                    duw = log.get("data_units_written")
+                    SMART_CACHE[0] = int(wear) if isinstance(wear, (int, float)) else None
+                    SMART_CACHE[1] = round((float(duw) * 512000.0) / 1e12, 1) if isinstance(duw, (int, float)) else None
+                except Exception:
+                    pass
+                break
+    res = {
+        "freeGb": free_gb,
+        "totalGb": total_gb,
+        "freePct": free_pct,
+        "wearPct": SMART_CACHE[0],
+        "tbw": SMART_CACHE[1],
+    }
+    DISK_HEALTH_CACHE[0] = res
+    DISK_HEALTH_CACHE[1] = now
+    return res
+
+
 def available_ram_mb():
     try:
         if sys.platform == "darwin":
@@ -4538,6 +4634,7 @@ def main():
                 "workerRuntime": "python",
                 "installedProviders": detect_installed_providers(build_env()),
                 "planUsage": load_plan_usage(),
+                "diskHealth": get_disk_health(),
             })
 
             def heartbeat():
@@ -4552,6 +4649,7 @@ def main():
                             "availableRamMb": available_ram_mb(),
                             "heldLocks": list_active_locks(),
                             "planUsage": load_plan_usage(),
+                            "diskHealth": get_disk_health(),
                         })
                     except Exception:
                         break
