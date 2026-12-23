@@ -26,6 +26,7 @@ export interface GatewayStageSnapshot {
 export interface GatewayRequestRecord {
   id: string;
   agency_id: string;
+  agency_name?: string | null;
   external_ref: string | null;
   idempotency_key: string | null;
   kind: 'task' | 'project' | string;
@@ -91,12 +92,63 @@ export interface CloudGatewayHandlers {
 }
 
 const DEFAULT_POLL_MS = 10_000;
+const AGENCY_CACHE_TTL_MS = 10 * 60_000;
 
 let pollTimer: NodeJS.Timeout | null = null;
 let pollBusy = false;
 let lastPollAt: string | null = null;
 let lastPollError: string | null = null;
 let claimedCount = 0;
+let agencyNameCache = new Map<string, string>();
+let agencyCacheFetchedAt = 0;
+
+function formatFallbackAgencyFolderName(agencyId: string): string {
+  const words = String(agencyId || '')
+    .trim()
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((w) => (w.toLowerCase() === 'os' ? 'OS' : w.charAt(0).toUpperCase() + w.slice(1)));
+  if (words.length === 0) return 'External OS';
+  const joined = words.join(' ');
+  return /\bOS$/i.test(joined) ? joined : `${joined} OS`;
+}
+
+export async function resolveGatewayAgencyFolderName(
+  agencyId: string,
+  agencyName?: string | null
+): Promise<string> {
+  const explicit = String(agencyName || '').trim();
+  if (explicit) return explicit;
+
+  const key = String(agencyId || '').trim().toLowerCase();
+  if (!key) return 'External OS';
+
+  const now = Date.now();
+  const cached = agencyNameCache.get(key);
+  if (cached && now - agencyCacheFetchedAt < AGENCY_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  try {
+    const res = await listGatewayAgencies();
+    if (res.ok) {
+      const next = new Map<string, string>();
+      for (const a of res.agencies) {
+        const id = String(a.id || '').trim().toLowerCase();
+        const name = String(a.name || '').trim();
+        if (id && name) next.set(id, name);
+      }
+      agencyNameCache = next;
+      agencyCacheFetchedAt = now;
+      const fresh = agencyNameCache.get(key);
+      if (fresh) return fresh;
+    }
+  } catch {
+    // Fall back to formatted agency id below
+  }
+
+  return cached || formatFallbackAgencyFolderName(agencyId);
+}
 
 function getGatewayConfigPath(): string {
   const dataDir = process.env.RELAY_DATA_DIR || path.resolve(process.cwd(), 'data');

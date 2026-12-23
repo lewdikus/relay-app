@@ -86,7 +86,11 @@ import { eventBus } from './event-bus.js';
 import { dispatchWebhookEvent } from './webhooks.js';
 import { workerHub, type WorkerUploadedFile } from './worker-hub.js';
 import { helperHubService } from './helper-hub-service.js';
-import { ensureClientAndProjectWorkspace, resolveClientsRoot } from './clients-sync.js';
+import {
+  ensureClientAndProjectWorkspace,
+  extractClientFolderFromProjectPath,
+  resolveClientsRoot,
+} from './clients-sync.js';
 import {
   mirrorRelayRulesToSkillsRepo,
   writeProjectCloseoutToRecord,
@@ -97,6 +101,7 @@ import {
   extractGatewayRequestId,
   pollCloudGatewayOnce,
   publishGatewayProjectUpdate,
+  resolveGatewayAgencyFolderName,
   startCloudGatewayPoller,
   type GatewayRequestRecord,
   type GatewayStageSnapshot,
@@ -266,6 +271,7 @@ export async function intakeProject(input: {
   title: string;
   direction: string;
   client?: string;
+  client_parent_folder?: string | null;
   reviewer_email?: string;
   source?: ProjectRecord['source'];
   source_ref?: string | null;
@@ -303,6 +309,7 @@ export async function intakeProject(input: {
   if (project.client?.trim()) {
     const ws = ensureClientAndProjectWorkspace({
       client: project.client,
+      parentFolder: input.client_parent_folder,
       projectTitle: project.title,
       projectId: project.id,
       initiativeType: project.initiative_type === 'ongoing' ? 'ongoing' : 'project',
@@ -3795,10 +3802,11 @@ function buildStageHandoffPrompt(
   ];
 
   if (project.folder_path || project.client) {
+    const clientFolderRel = extractClientFolderFromProjectPath(project.folder_path, project.client);
     parts.push(
       ``,
       `## Shared Clients Workspace`,
-      `- Client folder: ${project.client || 'Internal'} (read Context/Client-Brief.md before starting)`,
+      `- Client folder: ${clientFolderRel} (read Clients/${clientFolderRel}/Context/Client-Brief.md before starting)`,
       ...(project.folder_path
         ? [`- Initiative path: ${project.folder_path}/ (read STATUS.md and dated notes in Context/)`]
         : []),
@@ -7486,6 +7494,7 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
   ).slice(0, 20);
   const reviewerEmail = mergedReviewers.join(', ');
   const clientName = gwReq.client.trim() || capitalize(gwReq.agency_id);
+  const agencyParentFolder = await resolveGatewayAgencyFolderName(gwReq.agency_id, gwReq.agency_name);
 
   // Fast-track scoped task: website_launch_video (auto-starts on Adam using the website-launch-video skill)
   if (gwReq.kind === 'task' && gwReq.task_type === 'website_launch_video') {
@@ -7501,7 +7510,7 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
     const { project, deduplicated } = await intakeProject({
       title: gwReq.title,
       direction: [
-        `Website launch video requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}).`,
+        `Website launch video requested via ${agencyParentFolder} (${gwReq.external_ref || gwReq.id}).`,
         siteUrl ? `Live URL: ${siteUrl}` : '',
         `Format: ${format} for ${platform} (${plays}).`,
         `Studio credit: ${credit}.`,
@@ -7510,6 +7519,7 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
         .filter(Boolean)
         .join('\n'),
       client: clientName,
+      client_parent_folder: agencyParentFolder,
       reviewer_email: reviewerEmail || undefined,
       source: 'api',
       source_ref: idemKey,
@@ -7647,8 +7657,8 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
 
   const baseDirectionParts = [
     gwReq.direction || gwReq.title,
-    structuredLines.length > 0 ? `Task details from ${gwReq.agency_id.toUpperCase()} OS:\n${structuredLines.join('\n')}` : '',
-    `Requested via ${gwReq.agency_id.toUpperCase()} OS (${gwReq.external_ref || gwReq.id}).`,
+    structuredLines.length > 0 ? `Task details from ${agencyParentFolder}:\n${structuredLines.join('\n')}` : '',
+    `Requested via ${agencyParentFolder} (${gwReq.external_ref || gwReq.id}).`,
   ].filter(Boolean);
 
   const { project, deduplicated } = await intakeProject({
@@ -7657,6 +7667,7 @@ async function intakeGatewayRequest(gwReq: GatewayRequestRecord): Promise<{
       ? [...baseDirectionParts, summarizeDesignSystemForPrompt(rawDesignSystem, null)].join('\n\n')
       : baseDirectionParts.join('\n\n'),
     client: clientName,
+    client_parent_folder: agencyParentFolder,
     reviewer_email: reviewerEmail || undefined,
     source: 'api',
     source_ref: idemKey,

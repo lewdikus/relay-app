@@ -173,49 +173,105 @@ function scanContextHandoffNotes(initiativeDir: string, relativeInitiative: stri
   return notes.sort((a, b) => b.date.localeCompare(a.date));
 }
 
+export function extractClientFolderFromProjectPath(
+  folderPath: string | null | undefined,
+  fallbackClient?: string | null
+): string {
+  const norm = String(folderPath || '')
+    .replace(/^clients\//i, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (norm) {
+    const idx = norm.search(/\/(Projects|Ongoing)(\/|$)/i);
+    if (idx > 0) return norm.slice(0, idx);
+  }
+  return (fallbackClient || '').trim() || 'Internal';
+}
+
+function isDirectClientDir(dirPath: string): boolean {
+  return (
+    fs.existsSync(path.join(dirPath, 'Projects')) ||
+    fs.existsSync(path.join(dirPath, 'Ongoing')) ||
+    fs.existsSync(path.join(dirPath, 'Context'))
+  );
+}
+
+function scanClientInitiatives(
+  clientName: string,
+  clientDir: string,
+  relClientPrefix: string,
+  initiatives: DiscoveredInitiative[]
+): void {
+  const hasClientBrief = fs.existsSync(path.join(clientDir, 'Context', 'Client-Brief.md'));
+
+  for (const [subFolder, kind] of [
+    ['Projects', 'project'],
+    ['Ongoing', 'ongoing'],
+  ] as const) {
+    const parent = path.join(clientDir, subFolder);
+    for (const name of listNonTemplateDirs(parent)) {
+      const abs = path.join(parent, name);
+      const rel = `${relClientPrefix}/${subFolder}/${name}`;
+      const statusFile = path.join(abs, 'STATUS.md');
+      let status: StatusDocSnapshot | null = null;
+      if (fs.existsSync(statusFile)) {
+        try {
+          status = parseStatusMarkdown(fs.readFileSync(statusFile, 'utf8'), kind, name);
+        } catch {
+          status = null;
+        }
+      }
+      const handoffNotes = scanContextHandoffNotes(abs, rel);
+      initiatives.push({
+        client: clientName,
+        name,
+        kind,
+        relativePath: rel,
+        absolutePath: abs,
+        hasClientBrief,
+        status,
+        handoffNotes,
+      });
+    }
+  }
+}
+
 export function scanClientsFolder(): ClientsScanResult {
   const root = resolveClientsRoot();
   if (!fs.existsSync(root)) {
     return { root, exists: false, clients: [], initiatives: [] };
   }
 
-  const clients = listNonTemplateDirs(root);
+  const topDirs = listNonTemplateDirs(root);
+  const clients: string[] = [];
   const initiatives: DiscoveredInitiative[] = [];
 
-  for (const client of clients) {
-    const clientDir = path.join(root, client);
-    const hasClientBrief = fs.existsSync(path.join(clientDir, 'Context', 'Client-Brief.md'));
-
-    for (const [subFolder, kind] of [
-      ['Projects', 'project'],
-      ['Ongoing', 'ongoing'],
-    ] as const) {
-      const parent = path.join(clientDir, subFolder);
-      for (const name of listNonTemplateDirs(parent)) {
-        const abs = path.join(parent, name);
-        const rel = `${client}/${subFolder}/${name}`;
-        const statusFile = path.join(abs, 'STATUS.md');
-        let status: StatusDocSnapshot | null = null;
-        if (fs.existsSync(statusFile)) {
-          try {
-            status = parseStatusMarkdown(fs.readFileSync(statusFile, 'utf8'), kind, name);
-          } catch {
-            status = null;
-          }
-        }
-        const handoffNotes = scanContextHandoffNotes(abs, rel);
-        initiatives.push({
-          client,
-          name,
-          kind,
-          relativePath: rel,
-          absolutePath: abs,
-          hasClientBrief,
-          status,
-          handoffNotes,
-        });
-      }
+  for (const dirName of topDirs) {
+    const dirPath = path.join(root, dirName);
+    if (isDirectClientDir(dirPath)) {
+      clients.push(dirName);
+      scanClientInitiatives(dirName, dirPath, dirName, initiatives);
+      continue;
     }
+
+    // Check for OS / parent container folders (e.g. "Amply OS", "Apollo OS", "Native OS")
+    // that group external-system clients one level below Clients/.
+    const childDirs = listNonTemplateDirs(dirPath);
+    const nestedClients = childDirs.filter((child) => isDirectClientDir(path.join(dirPath, child)));
+    const looksLikeOsContainer = nestedClients.length > 0 || /\bOS$/i.test(dirName.trim());
+
+    if (looksLikeOsContainer) {
+      for (const childName of nestedClients) {
+        scanClientInitiatives(
+          childName,
+          path.join(dirPath, childName),
+          `${dirName}/${childName}`,
+          initiatives
+        );
+      }
+      continue;
+    }
+
+    clients.push(dirName);
   }
 
   return { root, exists: true, clients, initiatives };
@@ -417,12 +473,14 @@ function slugSegment(raw: string): string {
 }
 
 /**
- * Ensures a client folder exists in the shared Clients directory (duplicating `_Client-Template`
+ * Ensures a client folder exists in the shared Clients directory (optionally nested under
+ * an OS parent folder such as `Amply OS` or `Apollo OS`, duplicating `_Client-Template`
  * when a brand-new client name is entered), creates the project's folder under `Projects/<slug>`
  * from `_Project-Template`, and copies any uploaded project attachments into its `Context/` folder.
  */
 export function ensureClientAndProjectWorkspace(params: {
   client: string;
+  parentFolder?: string | null;
   projectTitle: string;
   projectId: string;
   initiativeType?: 'project' | 'ongoing';
@@ -444,11 +502,34 @@ export function ensureClientAndProjectWorkspace(params: {
     };
   }
 
+  // Optional parent container folder (e.g. "Amply OS", "Apollo OS") for external OS clients
+  const cleanParent = sanitizeFolderSegment(params.parentFolder || '');
+  let clientBaseDir = root;
+  let folderPrefix = '';
+  if (cleanParent) {
+    const existingTop = listNonTemplateDirs(root);
+    const matchedParent = existingTop.find((d) => d.toLowerCase() === cleanParent.toLowerCase());
+    const parentName = matchedParent || cleanParent;
+    clientBaseDir = path.join(root, parentName);
+    try {
+      fs.mkdirSync(clientBaseDir, { recursive: true });
+    } catch (err) {
+      console.warn(`[clients-sync] Failed to create parent folder Clients/${parentName}:`, err);
+      return {
+        clientName: cleanClient,
+        createdClientFolder: false,
+        folderPath: null,
+        copiedAttachments: [],
+      };
+    }
+    folderPrefix = `${parentName}/`;
+  }
+
   // Match existing client folder case-insensitively before creating a new one
-  const existingClients = listNonTemplateDirs(root);
+  const existingClients = listNonTemplateDirs(clientBaseDir);
   const matched = existingClients.find((c) => c.toLowerCase() === cleanClient.toLowerCase());
   const clientName = matched || cleanClient;
-  const clientDir = path.join(root, clientName);
+  const clientDir = path.join(clientBaseDir, clientName);
   let createdClientFolder = false;
 
   if (!matched && !fs.existsSync(clientDir)) {
@@ -476,11 +557,11 @@ export function ensureClientAndProjectWorkspace(params: {
       logActivity(
         'orchestrator',
         'client.created',
-        `Created client folder Clients/${clientName} from _Client-Template.`,
+        `Created client folder Clients/${folderPrefix}${clientName} from _Client-Template.`,
         params.projectId
       );
     } catch (err) {
-      console.warn(`[clients-sync] Failed to scaffold Clients/${clientName}:`, err);
+      console.warn(`[clients-sync] Failed to scaffold Clients/${folderPrefix}${clientName}:`, err);
       return {
         clientName,
         createdClientFolder: false,
@@ -497,7 +578,7 @@ export function ensureClientAndProjectWorkspace(params: {
   const projSlug = slugSegment(params.projectTitle);
   const bucketDir = path.join(clientDir, bucket);
   const projectDir = path.join(bucketDir, projSlug);
-  const folderPath = `${clientName}/${bucket}/${projSlug}`;
+  const folderPath = `${folderPrefix}${clientName}/${bucket}/${projSlug}`;
 
   try {
     if (!fs.existsSync(projectDir)) {
