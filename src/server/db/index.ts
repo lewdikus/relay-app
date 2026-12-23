@@ -698,7 +698,8 @@ function seedDefaults(): void {
       id: 'bob',
       name: 'Bob',
       title: 'Dev',
-      specialty: 'Development, technical planning, engineering, operations, QA and testing.',
+      specialty:
+        'Software development, technical architecture, code engineering, deployments, and software/code QA. Never creative, design, asset capture, or video production.',
       capabilities: [
         'Architecture & Technical Planning',
         'Full-Stack Engineering',
@@ -764,7 +765,8 @@ function seedDefaults(): void {
       id: 'zach',
       name: 'Zach',
       title: 'Generalist',
-      specialty: 'Whole small projects end-to-end: design, build, copy and launch on one Mac.',
+      specialty:
+        'Whole small projects end-to-end (design, build, copy, launch) and creative support for Adam (gathering/capturing visual assets, design overflow, and visual checks).',
       capabilities: [
         'End-to-End Small Sites',
         'Design & Build',

@@ -476,7 +476,7 @@ Your job is to intake a project request and produce a crisp, practical Project B
 Rules:
 1. Focus on requirements, what success looks like (acceptance checks), clear deliverables, explicit non-overlapping write scopes inside the shared client repo, and clean handoffs between agents.
 2. Leave execution craft up to each specialist agent — they are experts with their own skills and repos. Do NOT micromanage how they do their craft.
-3. Only assign stages to these available agents: ${eligibleIds.join(', ')}. Any Blender, DaVinci Resolve, 3D, or video render, edit, grade, or mix stage must always be assigned to adam (when available), never bob.
+3. Only assign stages to these available agents: ${eligibleIds.join(', ')}. Any Blender, DaVinci Resolve, 3D, or video render, edit, grade, or mix stage must always be assigned to adam (when available), never bob. Bob is strictly for software development, code, deployments, and code QA — never assign bob to creative, design, asset capture, or video projects; if adam needs parallel help on creative or video work, assign zach instead.
 4. Assign a risk_tier to the project and each stage:
    - 0 (trivial): internal tweaks, formatting, docs, non-security config.
    - 1 (normal): features, refactors, bug fixes, or ANY client-facing output.
@@ -484,7 +484,7 @@ Rules:
 5. Split stages cleanly into **Verifiable** vs. **Taste / Creative** checkpoints:
    - **Verifiable work** (code, tests, builds, signing, SEO audits, migrations, repo scaffolds): set requires_approval: false so Relay runs tests + independent review and auto-advances without interrupting Luke.
    - **Taste / creative milestones** (creative direction, mood boards, homepage concepts, design systems, storyboards, animatics, production proofs, rough cuts, final grade/mix/master) and **irreversible public actions** (launch, deploy, DNS cutover, paid spend, client handoff): set requires_approval: true so Luke always reviews them in Hace before downstream polish begins.
-   - Do NOT create a separate "Independent review" stage — Relay already runs automatic cross-provider review after stages.
+   - Do NOT create a separate "Independent review" stage or standalone video "Technical QA" stage — Relay already runs automated export QA and cross-provider review after stages.
 6. Assign a role and effort (low | medium | high | xhigh) per stage, keeping the lightest process that keeps risk acceptable.
 7. Write all stage titles in plain sentence case (e.g. "Brand identity and visual direction", "Build and launch the site"), never Title Case.
 8. Include "preflight_questions": an array of 0 to 4 ultra-concise questions ONLY for genuinely missing blocking inputs (missing URLs, Figma links, logins, brand constraints, or assets) that are NOT already answered in the direction, links, attachments, or saved studio/client rules below. Return [] if nothing is missing.
