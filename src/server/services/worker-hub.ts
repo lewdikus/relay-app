@@ -416,7 +416,12 @@ class WorkerHub {
     ws.on('pong', () => {
       this.aliveSockets.set(ws, true);
       if (boundAgentId) {
-        updateAgent(boundAgentId, { last_seen_at: nowIso() });
+        const nowMs = Date.now();
+        const prevWriteMs = this.lastHeartbeatDbWrite.get(boundAgentId) || 0;
+        if (nowMs - prevWriteMs >= 5 * 60_000) {
+          updateAgent(boundAgentId, { last_seen_at: nowIso() });
+          this.lastHeartbeatDbWrite.set(boundAgentId, nowMs);
+        }
       }
     });
 
