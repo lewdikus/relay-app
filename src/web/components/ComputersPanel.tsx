@@ -138,7 +138,7 @@ export function ComputersPanel({ onNotify }: Props) {
         }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <span className="r-mono">HELPER ENDPOINT</span>
+          <span className="r-mono">BRIDGE ENDPOINT</span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <code style={{ fontSize: 13, color: 'var(--text)' }}>
               {wsUrl || 'wss://127.0.0.1:4181/ws/helper'}
@@ -146,7 +146,7 @@ export function ComputersPanel({ onNotify }: Props) {
             {wsUrl && (
               <button
                 type="button"
-                onClick={() => copyText('ws-url', wsUrl, 'Helper URL')}
+                onClick={() => copyText('ws-url', wsUrl, 'Bridge URL')}
                 className="r-btn-quiet"
                 style={{ padding: '4px 8px' }}
               >
@@ -236,7 +236,7 @@ export function ComputersPanel({ onNotify }: Props) {
             </button>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-            Run on the agent Mac (or enter in the Helper app Overview). Once it connects, compare its fingerprint here or in Needs you to approve.
+            Run on the agent Mac (or enter in the Bridge app Overview). Once it connects, compare its fingerprint here or in Needs you to approve.
           </div>
         </div>
       )}
@@ -254,7 +254,7 @@ export function ComputersPanel({ onNotify }: Props) {
           }}
         >
           <p style={{ margin: 0, fontSize: 14, color: 'var(--muted)' }}>
-            No agent computers enrolled with Relay yet. Click <strong>Enroll computer</strong> to generate a 10-minute code, or point the Helper app at <code>{wsUrl || '/ws/helper'}</code>.
+            No agent computers enrolled with Relay yet. Click <strong>Enroll computer</strong> to generate a 10-minute code, or point the Bridge app at <code>{wsUrl || '/ws/helper'}</code>.
           </p>
         </div>
       ) : (
@@ -336,7 +336,7 @@ export function ComputersPanel({ onNotify }: Props) {
                         {[
                           c.model,
                           c.os_version ? `macOS ${c.os_version}` : null,
-                          c.helper_version ? `Helper v${c.helper_version}` : null,
+                          c.helper_version ? `Bridge v${c.helper_version}` : null,
                         ]
                           .filter(Boolean)
                           .join(' · ') || c.id}

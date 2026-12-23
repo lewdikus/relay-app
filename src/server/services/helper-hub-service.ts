@@ -305,12 +305,12 @@ class HelperHubService {
     if (kind === 'online' || kind === 'offline' || kind === 'enrolled' || kind === 'revoked') {
       const label = computerId ? this.getComputer(computerId)?.name || computerId : 'Computer';
       const verbs: Record<string, string> = {
-        online: `${label} helper connected.`,
-        offline: `${label} helper disconnected.`,
+        online: `${label} Bridge connected.`,
+        offline: `${label} Bridge disconnected.`,
         enrolled: `${label} enrolled with Relay.`,
-        revoked: `${label} helper revoked.`,
+        revoked: `${label} Bridge revoked.`,
       };
-      logActivity('orchestrator', `helper.${kind}`, verbs[kind] || `Helper event: ${kind}`, null, detail);
+      logActivity('orchestrator', `helper.${kind}`, verbs[kind] || `Bridge event: ${kind}`, null, detail);
     }
 
     if (kind === 'enroll_pending' && computerId) {
@@ -321,7 +321,7 @@ class HelperHubService {
         stage_id: null,
         kind: 'agent_ask',
         title: `Approve computer: ${name}`,
-        body: `A Mac helper is requesting to enroll with Relay.\n\nCompare this fingerprint on ${name}'s screen before approving:\n${fp}`,
+        body: `Bridge on ${name} is requesting to enroll with Relay.\n\nCompare this fingerprint on ${name}'s screen before approving:\n${fp}`,
         risk: 'medium',
         machine: name,
         options: [
