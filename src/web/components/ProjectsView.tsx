@@ -3,6 +3,7 @@ import {
   Check,
   ChevronLeft,
   Copy,
+  Cpu,
   Edit3,
   ExternalLink,
   FileText,
@@ -31,6 +32,7 @@ import type {
 import { api, type DeliverableFile } from '../lib/api';
 import { getReadableStageSteps } from '../utils/steps';
 import { DeliverableIcon, FilePreviewModal } from './FilePreviewModal';
+import { STAGE_MODEL_OPTIONS, formatFriendlyModel } from './AgentDialogs';
 import {
   agentDisplayName,
   ConfirmDialog,
@@ -117,7 +119,7 @@ export function ProjectsView({
 
   // Menus & confirm dialogs
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const [stageMenuMode, setStageMenuMode] = useState<'closed' | 'main' | 'agent'>('closed');
+  const [stageMenuMode, setStageMenuMode] = useState<'closed' | 'main' | 'agent' | 'model'>('closed');
   const [showRawLog, setShowRawLog] = useState(false);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
   const [confirmRemoveStage, setConfirmRemoveStage] = useState<StageRecord | null>(null);
@@ -480,6 +482,46 @@ export function ProjectsView({
         });
       },
     });
+  };
+
+  const handleChangeStageModel = async (
+    stage: StageRecord,
+    provider: 'anthropic' | 'gemini' | 'openai' | null,
+    model: string | null,
+    label: string
+  ) => {
+    if (!selected) return;
+    setStageMenuMode('closed');
+    const prevProvider = stage.provider_hint ?? null;
+    const prevModel = stage.model_hint ?? null;
+    if (prevProvider === provider && prevModel === model) return;
+    await api.updateStage(selected.id, stage.id, {
+      provider_hint: provider,
+      model_hint: model,
+    });
+    onRefresh();
+    onNotify(
+      provider && model
+        ? `Stage ${stage.position} model set to ${label}`
+        : `Stage ${stage.position} model reset to Auto`,
+      {
+        onUndo: () => {
+          void api
+            .updateStage(selected.id, stage.id, {
+              provider_hint: prevProvider,
+              model_hint: prevModel,
+            })
+            .then(() => {
+              onRefresh();
+              onNotify(
+                prevProvider && prevModel
+                  ? `Stage ${stage.position} model restored to ${formatFriendlyModel(prevProvider, prevModel)}`
+                  : `Stage ${stage.position} model restored to Auto`
+              );
+            });
+        },
+      }
+    );
   };
 
   const handleRemoveStage = async () => {
@@ -1738,6 +1780,22 @@ export function ProjectsView({
                       </button>
                       <button
                         type="button"
+                        onClick={() => setStageMenuMode('model')}
+                        className="m-row text-left"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          padding: '9px 12px',
+                          borderRadius: 12,
+                          fontSize: 14,
+                        }}
+                      >
+                        <Cpu size={15} strokeWidth={1.6} />
+                        Change model
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
                           setStageMenuMode('closed');
                           setShowRawLog((v) => !v);
@@ -1795,6 +1853,63 @@ export function ProjectsView({
                         <Trash2 size={15} strokeWidth={1.6} />
                         Remove stage…
                       </button>
+                    </>
+                  ) : stageMenuMode === 'model' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setStageMenuMode('main')}
+                        className="m-row text-left"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: '8px 10px',
+                          borderRadius: 12,
+                          fontSize: 13,
+                          color: 'var(--muted)',
+                          borderBottom: '1px solid var(--rule)',
+                          marginBottom: 4,
+                        }}
+                      >
+                        <ChevronLeft size={14} strokeWidth={1.7} />
+                        Change model
+                      </button>
+                      {STAGE_MODEL_OPTIONS.map((opt) => {
+                        const isCurrent =
+                          opt.provider === null
+                            ? !openStage.provider_hint && !openStage.model_hint
+                            : openStage.provider_hint === opt.provider &&
+                              openStage.model_hint === opt.model;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() =>
+                              handleChangeStageModel(openStage, opt.provider, opt.model, opt.label)
+                            }
+                            className="m-row text-left"
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '9px 12px',
+                              borderRadius: 12,
+                              fontSize: 14,
+                            }}
+                          >
+                            <span>
+                              {opt.label}
+                              {opt.sublabel && (
+                                <span style={{ color: 'var(--muted)', fontSize: 13 }}>
+                                  {' '}· {opt.sublabel}
+                                </span>
+                              )}
+                            </span>
+                            {isCurrent && <Check size={15} strokeWidth={1.8} />}
+                          </button>
+                        );
+                      })}
                     </>
                   ) : (
                     <>

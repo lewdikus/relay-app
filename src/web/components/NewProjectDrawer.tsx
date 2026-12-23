@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, FileText, Link2, Paperclip, X } from 'lucide-react';
 import { api } from '../lib/api';
+import { CREATIVE_MODEL_PRESETS } from './AgentDialogs';
 import { RelayMark } from './RelayPrimitives';
 import type { AgentRecord, ProjectAttachment, ProjectTemplate, ProjectWithStages } from '@shared/types';
 
@@ -33,6 +34,7 @@ export function NewProjectDrawer({
   const [executionMode, setExecutionMode] = useState<'team' | 'single'>('team');
   const [singleAgent, setSingleAgent] = useState<string>(firstAvailableAgent);
   const [riskTier, setRiskTier] = useState<0 | 1 | 2>(1);
+  const [creativeModel, setCreativeModel] = useState<string>('');
   const [attachments, setAttachments] = useState<ProjectAttachment[]>([]);
   const [links, setLinks] = useState<Array<{ label: string; url: string }>>([]);
   const [showAttachPicker, setShowAttachPicker] = useState(false);
@@ -158,6 +160,7 @@ export function NewProjectDrawer({
         single_agent_id: executionMode === 'single' ? singleAgent : null,
         assignees: executionMode === 'single' ? [singleAgent] : agents.map((a) => a.id),
         risk_tier: riskTier,
+        ...(creativeModel ? { team_overrides: creativeModel } : {}),
       });
       setTitle('');
       setClient('');
@@ -166,6 +169,7 @@ export function NewProjectDrawer({
       setExecutionMode('team');
       setSingleAgent(firstAvailableAgent);
       setRiskTier(1);
+      setCreativeModel('');
       setAttachments([]);
       setLinks([]);
       setLinkUrl('');
@@ -448,6 +452,33 @@ export function NewProjectDrawer({
                   </div>
                 </button>
               ))}
+            </div>
+          </div>
+
+          {/* Creative model override for A/B testing or flagship taste runs */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <label style={{ fontSize: 13, color: 'var(--muted)' }}>Creative model</label>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {CREATIVE_MODEL_PRESETS.map((preset) => {
+                const active = creativeModel === preset.value;
+                return (
+                  <button
+                    key={preset.value || 'auto'}
+                    type="button"
+                    onClick={() => setCreativeModel(preset.value)}
+                    className="r-choice"
+                    data-checked={active}
+                    style={{
+                      padding: '7px 12px',
+                      borderRadius: 999,
+                      fontSize: 13,
+                      lineHeight: 1.2,
+                    }}
+                  >
+                    <span className="lbl">{preset.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

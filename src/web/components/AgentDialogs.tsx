@@ -16,6 +16,7 @@ export const MODEL_OPTIONS: ModelOption[] = [
   { key: 'anthropic::opus', label: 'Claude Opus', provider: 'anthropic', model: 'opus' },
   { key: 'anthropic::sonnet', label: 'Claude Sonnet', provider: 'anthropic', model: 'sonnet' },
   { key: 'anthropic::haiku', label: 'Claude Haiku', provider: 'anthropic', model: 'haiku' },
+  { key: 'openai::gpt-6.3-astra', label: 'Codex Astra 6.3', provider: 'openai', model: 'gpt-6.3-astra' },
   { key: 'openai::default', label: 'Codex default', provider: 'openai', model: 'default' },
   { key: 'openai::gpt-6-astra', label: 'Codex GPT-6 Astra', provider: 'openai', model: 'gpt-6-astra' },
   { key: 'openai::gpt-6.2-sol', label: 'Codex GPT-6.2 Sol', provider: 'openai', model: 'gpt-6.2-sol' },
@@ -24,6 +25,33 @@ export const MODEL_OPTIONS: ModelOption[] = [
   { key: 'gemini::gemini-2.5-pro', label: 'Gemini Pro', provider: 'gemini', model: 'gemini-2.5-pro' },
   { key: 'gemini::gemini-2.5-flash', label: 'Gemini Flash', provider: 'gemini', model: 'gemini-2.5-flash' },
 ];
+
+export interface StageModelOption {
+  key: string;
+  label: string;
+  sublabel?: string;
+  provider: 'anthropic' | 'gemini' | 'openai' | null;
+  model: string | null;
+}
+
+export const STAGE_MODEL_OPTIONS: StageModelOption[] = [
+  { key: 'auto', label: 'Auto', sublabel: 'Relay picks', provider: null, model: null },
+  { key: 'anthropic::opus', label: 'Claude Opus', sublabel: 'Anthropic', provider: 'anthropic', model: 'opus' },
+  { key: 'anthropic::fable', label: 'Claude Fable', sublabel: 'Anthropic', provider: 'anthropic', model: 'fable' },
+  { key: 'anthropic::sonnet', label: 'Claude Sonnet', sublabel: 'Anthropic', provider: 'anthropic', model: 'sonnet' },
+  { key: 'openai::gpt-6.3-astra', label: 'Astra 6.3', sublabel: 'Codex', provider: 'openai', model: 'gpt-6.3-astra' },
+  { key: 'openai::gpt-6.2-sol', label: 'Sol 6.2', sublabel: 'Codex', provider: 'openai', model: 'gpt-6.2-sol' },
+  { key: 'gemini::gemini-4-neon-medium', label: 'Gemini Neon', sublabel: 'agy', provider: 'gemini', model: 'gemini-4-neon-medium' },
+  { key: 'gemini::gemini-4-carbon-low', label: 'Gemini Carbon Fast', sublabel: 'agy', provider: 'gemini', model: 'gemini-4-carbon-low' },
+];
+
+export const CREATIVE_MODEL_PRESETS = [
+  { value: '', label: 'Auto' },
+  { value: 'creative:opus', label: 'Claude Opus' },
+  { value: 'creative:fable', label: 'Claude Fable' },
+  { value: 'creative:astra', label: 'Astra 6.3' },
+  { value: 'creative:gemini', label: 'Gemini Neon' },
+] as const;
 
 export const MODELS_BY_PROVIDER: Record<'anthropic' | 'gemini' | 'openai', Array<{ model: string; label: string }>> = {
   anthropic: [
@@ -40,6 +68,7 @@ export const MODELS_BY_PROVIDER: Record<'anthropic' | 'gemini' | 'openai', Array
     { model: 'default', label: 'Default' },
   ],
   openai: [
+    { model: 'gpt-6.3-astra', label: 'Astra 6.3' },
     { model: 'default', label: 'Default' },
     { model: 'gpt-6-astra', label: 'GPT-6 Astra' },
     { model: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
@@ -55,6 +84,7 @@ export function formatFriendlyModel(provider: string, model: string): string {
   if (m.includes('haiku')) return 'Claude Haiku';
   if (provider === 'openai') {
     if (!m || m === 'default' || m === 'codex-default') return 'Codex default';
+    if (m === 'gpt-6.3-astra') return 'Astra 6.3 (Codex)';
     if (m === 'gpt-6-astra') return 'Codex GPT-6 Astra';
     if (m === 'gpt-6.2-sol') return 'Codex GPT-6.2 Sol';
     return `Codex ${model}`;

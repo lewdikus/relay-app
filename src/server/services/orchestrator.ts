@@ -143,9 +143,15 @@ export function pickStageRoute(params: {
   const overrides = (params.teamOverrides || '').toLowerCase();
   const tier = params.riskTier;
 
-  // 1. Flagship Fable opt-in: ONLY for explicitly flagged flagship / Tier 2 architecture or creative direction
-  const wantsFable =
-    /\b(use\s+fable|fable\s+for\s+direction|flagship\s+fable)\b/.test(overrides);
+  // 1. Project-level creative model overrides (New Project picker or Team Overrides)
+  const wantsCreativeAstra =
+    /\b(creative:astra|use\s+astra(?:\s*6\.3)?|astra\s*6\.3\s+for\s+(?:creative|taste|direction))\b/.test(overrides);
+  const wantsAllAstra = /\ball:astra\b/.test(overrides);
+  const wantsCreativeFable =
+    /\b(creative:fable|use\s+fable|fable\s+for\s+direction|flagship\s+fable)\b/.test(overrides);
+  const wantsCreativeOpus = /\bcreative:opus\b/.test(overrides);
+  const wantsCreativeGemini =
+    /\b(creative:gemini|use\s+gemini\s+neon)\b/.test(overrides);
   const isNativeVideoOrVisualQa =
     /(animatic|blind\s+story|video\s+qa|visual\s+qa|motion\s+graphics|character\s+animation|watch\s+the\s+video|render\s+the\s+reel)/.test(
       title
@@ -156,6 +162,12 @@ export function pickStageRoute(params: {
       /(creative\s+direction|brand\s+identity|visual\s+direction|design\s+system|architecture|positioning|strategy|storyboard\s+direction)/.test(
         title
       ));
+  const isCreativeStage =
+    isStrategyOrTaste ||
+    role === 'multimodal' ||
+    /(creative|storyboard|animatic|motion|design|brand|visual|grade|stinger|video|styleframe|mood\s*board|concept|layout|illustration|artwork)/.test(
+      title
+    );
   const isCopyOrRoutine =
     role === 'writing_for_people' ||
     /(copy|wording|setup\s+guide|docs|documentation|readme|messaging|retrospective|skill\b|microcopy)/.test(
@@ -171,15 +183,23 @@ export function pickStageRoute(params: {
     /(website|landing\s+page|frontend|ui\b|qa\b|accessibility|integration\s+test|smoke\s+test)/.test(title);
 
   // Studio 6-lane delineation:
-  // - Claude Fable (fable): Opt-in flagship Tier 2 creative direction / hardest multi-system architecture ONLY
-  // - Claude Opus (opus): Tier 2 strategy, brand/creative direction, architecture & taste
+  // - Claude Fable (fable): Opt-in flagship creative direction / hardest multi-system architecture
+  // - Claude Opus (opus): Strategy, brand/creative direction, architecture & taste
   // - Claude Sonnet (sonnet): Tier 1 client copy, docs, specs, retrospectives, routine writing
   // - Claude Haiku (haiku): Short single-shot Tier 0 mechanical tasks (never long loops)
   // - Gemini via agy (gemini-4-neon-* / gemini-4-carbon-*): Native video+audio watching, visual QA, web/UI builds, broad-context dev
-  // - Codex / OpenAI (default): Hard backend/systems builds, render pipelines, deploys, security, unit tests
+  // - Codex / OpenAI (gpt-6.3-astra / default): Hard backend/systems builds, render pipelines, deploys, security, unit tests, or opt-in Astra 6.3 creative runs
   let preferred: { provider: 'anthropic' | 'gemini' | 'openai'; model: string; effort: StageRecord['effort'] };
-  if (isStrategyOrTaste && wantsFable && tier === 2) {
+  if (wantsAllAstra && !isSingleShotMechanical) {
+    preferred = { provider: 'openai', model: 'gpt-6.3-astra', effort: 'high' };
+  } else if (isCreativeStage && wantsCreativeAstra) {
+    preferred = { provider: 'openai', model: 'gpt-6.3-astra', effort: 'high' };
+  } else if (isCreativeStage && wantsCreativeFable) {
     preferred = { provider: 'anthropic', model: 'fable', effort: 'high' };
+  } else if (isCreativeStage && wantsCreativeOpus) {
+    preferred = { provider: 'anthropic', model: 'opus', effort: 'high' };
+  } else if (isCreativeStage && wantsCreativeGemini) {
+    preferred = { provider: 'gemini', model: 'gemini-4-neon-medium', effort: 'high' };
   } else if (isStrategyOrTaste) {
     preferred = { provider: 'anthropic', model: 'opus', effort: 'high' };
   } else if (isSingleShotMechanical) {
