@@ -24,6 +24,7 @@ import {
   getProjectWithStages,
   getSettings,
   getStage,
+  insertStageAfter,
   listActiveHaceReviews,
   listActiveRulesForProject,
   listAgents,
@@ -120,6 +121,7 @@ import {
   hasVisualHaceDeliverables,
   isHaceConfigured,
   openHaceReviewForStage,
+  stageHasOwnOutputFiles,
   type HaceMode,
 } from './hace.js';
 import type { HaceReviewRecord } from '../../shared/types.js';
@@ -738,6 +740,15 @@ interface PendingPlanSyncResult {
     deliverables?: string[];
     write_scope?: string;
   }>;
+  insert_after?: Array<{
+    after_stage_id: string;
+    title: string;
+    description: string;
+    owner?: string;
+    deliverables?: string[];
+    write_scope?: string;
+    requires_approval?: boolean;
+  }>;
 }
 
 export async function syncPendingPlanFromFeedback(
@@ -791,7 +802,7 @@ Luke just gave direction or feedback on an in-flight project. Your job is to kee
 Rules:
 1. Only update fields that are actually affected by Luke's direction (scope, target system/app, naming, architecture, constraints, or deliverables).
 2. If Luke's reply is a routine approval or small note that does NOT change the brief or any remaining stage titles/descriptions, return {"changed":false}.
-3. NEVER invent new stages, drop stages, or touch stages not listed in "Editable stages".
+3. NEVER drop stages or touch stages not listed in "Editable stages". Only insert a follow-up stage (via "insert_after", max 1) when Luke's direction narrows an editable stage to a proof or test pass (for example "2 hero proof shots first" or "half-res draft first") so the remaining full production runs as its own stage before final grade, mix, or master.
 4. Write any updated stage titles in plain sentence case (not Title Case). Keep descriptions concise and clear.
 5. Return ONLY valid JSON (no markdown fences) matching:
 {
@@ -811,9 +822,20 @@ Rules:
       "deliverables": ["string"],
       "write_scope": "optional updated write scope"
     }
+  ],
+  "insert_after": [
+    {
+      "after_stage_id": "existing editable stage id narrowed to a proof/test pass",
+      "title": "follow-up full production stage title in sentence case",
+      "description": "what full production does once the proof passes",
+      "owner": "same agent id",
+      "deliverables": ["string"],
+      "write_scope": "distinct write scope folder for full production",
+      "requires_approval": true
+    }
   ]
 }
-Omit "brief" (or set null) if the brief does not need changes. Include in "stage_updates" ONLY stages that actually changed.`;
+Omit "brief" (or set null) if the brief does not need changes. Omit "insert_after" unless a stage is being split into proof + full production. Include in "stage_updates" ONLY stages that actually changed.`;
 
   const userPrompt = `Project: ${project.title} (Client: ${project.client || 'Internal'})
 Decision / Review card: ${sourceTitle}
@@ -927,11 +949,56 @@ ${JSON.stringify(editablePayload, null, 2)}`;
       }
     }
 
-    if (briefUpdated || updatedStageCount > 0) {
+    let insertedStageCount = 0;
+    if (Array.isArray(parsed.insert_after) && parsed.insert_after.length > 0) {
+      const existingTitles = new Set(
+        listStages(project.id).map((s) => s.title.trim().toLowerCase())
+      );
+      for (const ins of parsed.insert_after.slice(0, 1)) {
+        if (!ins || typeof ins.after_stage_id !== 'string' || !editableIds.has(ins.after_stage_id)) {
+          continue;
+        }
+        const anchor = getStage(ins.after_stage_id);
+        const title = toSentenceCase(String(ins.title || '').trim());
+        const description = String(ins.description || '').trim();
+        if (!anchor || !title || !description || existingTitles.has(title.toLowerCase())) continue;
+        const owner =
+          typeof ins.owner === 'string' && ins.owner.trim()
+            ? ins.owner.trim().toLowerCase()
+            : anchor.owner;
+        const inserted = insertStageAfter(project.id, anchor.id, {
+          title,
+          description,
+          owner,
+          deliverables: Array.isArray(ins.deliverables)
+            ? ins.deliverables.map((d) => String(d).trim()).filter(Boolean)
+            : [],
+          write_scope: normalizeStageWriteScope(
+            project,
+            typeof ins.write_scope === 'string' ? ins.write_scope : '',
+            anchor.position + 1,
+            slugify(title)
+          ),
+          requires_approval: ins.requires_approval !== false,
+          risk_tier: anchor.risk_tier,
+          role: anchor.role,
+          effort: anchor.effort,
+        });
+        if (inserted) {
+          insertedStageCount += 1;
+          existingTitles.add(title.toLowerCase());
+        }
+      }
+    }
+
+    if (briefUpdated || updatedStageCount > 0 || insertedStageCount > 0) {
       const parts: string[] = [];
       if (briefUpdated) parts.push('brief');
       if (updatedStageCount > 0) {
         parts.push(`${updatedStageCount} pending stage${updatedStageCount === 1 ? '' : 's'}`);
+      }
+      if (insertedStageCount > 0) {
+        parts.push(`inserted ${insertedStageCount} follow-up stage`);
       }
       const note =
         typeof parsed.change_summary === 'string' && parsed.change_summary.trim()
@@ -942,10 +1009,10 @@ ${JSON.stringify(editablePayload, null, 2)}`;
         'plan.synced',
         `Updated ${parts.join(' and ')} from Luke's direction${note}`,
         project.id,
-        { updatedStageCount, briefUpdated }
+        { updatedStageCount, insertedStageCount, briefUpdated }
       );
       eventBus.publish({ type: 'project.updated', projectId: project.id });
-      return { changed: true, updatedStageCount, briefUpdated };
+      return { changed: true, updatedStageCount: updatedStageCount + insertedStageCount, briefUpdated };
     }
     return { changed: false, updatedStageCount: 0, briefUpdated: false };
   } catch (err) {
@@ -984,6 +1051,12 @@ function parsePlanJson(
         hay
       );
     };
+    const requiresCreativeMilestoneApproval = (title: string, desc: string): boolean => {
+      const hay = `${title}\n${desc}`;
+      return /\b(creative\s+direction|mood\s*board|styleframe|storyboard|animatic|look\s+proof|production\s+proof|visual\s+proof|hero\s+proof|rough\s+cut|final\s+grade|color\s+grade|final\s+mix|audio\s+mix|final\s+master|design\s+system|homepage\s+concept|page\s+designs)\b/i.test(
+        hay
+      );
+    };
 
     const stages = parsed.stages.map((s, idx) => {
       const title = toSentenceCase(String(s.title || 'Project stage'));
@@ -1005,7 +1078,8 @@ function parsePlanJson(
         effort: clampEffort(s.effort),
         write_scope: s.write_scope ? String(s.write_scope) : undefined,
         deliverables,
-        requires_approval: Boolean(s.requires_approval),
+        requires_approval:
+          Boolean(s.requires_approval) || requiresCreativeMilestoneApproval(title, description),
         depends_on: Array.isArray(s.depends_on)
           ? Array.from(
               new Set(
@@ -1357,7 +1431,43 @@ export async function startProjectPipeline(projectId: string): Promise<ProjectWi
 }
 
 const queuedStageFeedback = new Map<string, string>();
-const transientStageRetryCounts = new Map<string, { busy75: number; resume130: number }>();
+const transientStageRetryCounts = new Map<
+  string,
+  { busy75: number; resume130: number; runnerError: number; reconnect: number }
+>();
+
+export function isAgentPreWorkBlocker(summary: string | null | undefined): boolean {
+  const text = String(summary || '');
+  return /\bstage\s+\d+\s+is\s+blocked\b|\bblocked\s+(?:and\s+paused\s+)?(?:on|for)\s+luke\b|\bcannot\s+start\b|\bno\s+files\s+were\s+written\b|\bawaiting\s+approval\s+before\b/i.test(
+    text
+  );
+}
+
+export function isMultiChoiceAskItem(item: NeedsYouItem | null | undefined): boolean {
+  if (!item || item.kind !== 'agent_ask') return false;
+  const nonDecisionIds = new Set([
+    'revise',
+    'changes',
+    'ask_changes',
+    'cancel',
+    'pause',
+    'dismiss',
+    'decline',
+    'other',
+    'something_else',
+    'retry',
+  ]);
+  const substantiveChoices = (item.options || []).filter((opt) => {
+    const id = String(opt.id || '').trim().toLowerCase();
+    const label = String(opt.label || '').trim().toLowerCase();
+    if (nonDecisionIds.has(id)) return false;
+    if (/^(ask for changes|request changes|something else|pause|cancel|decline|dismiss)\b/i.test(label)) {
+      return false;
+    }
+    return true;
+  });
+  return substantiveChoices.length >= 2;
+}
 const stageAutoFixCycleCounts = new Map<string, number>();
 
 const inFlightOrchestratorStages = new Set<string>();
@@ -2420,13 +2530,20 @@ async function finishStageExecutionAsync(
     completed_at: nowIso(),
   });
 
-  // Item #5: Run automatic review after each stage according to Settings review_policy
+  // Item #5: Run automatic review after each stage according to Settings review_policy,
+  // skipping wasted reviews when the agent intentionally stopped at a pre-work blocker or missing credential.
+  const hasBlockingCredentialAsk = pendingAsksToCreate.some(
+    (a) => a.kind === 'secret' || a.kind === 'account'
+  );
+  const agentReportedPreWorkBlocker = isAgentPreWorkBlocker(summary);
   const settings = getSettings();
   const policy = settings.review_policy || 'normal_and_high';
   const shouldAutoReview =
-    policy === 'all' ||
-    (policy === 'normal_and_high' && stage.risk_tier >= 1) ||
-    (policy === 'high_only' && stage.risk_tier === 2);
+    !hasBlockingCredentialAsk &&
+    !agentReportedPreWorkBlocker &&
+    (policy === 'all' ||
+      (policy === 'normal_and_high' && stage.risk_tier >= 1) ||
+      (policy === 'high_only' && stage.risk_tier === 2));
 
   if (shouldAutoReview) {
     try {
@@ -2447,11 +2564,6 @@ async function finishStageExecutionAsync(
   const usedAutoFixesEarly = stageAutoFixCycleCounts.get(stage.id) || 0;
   const hardAttemptCeilingEarly = Math.max(reviewedStage.max_attempts || 3, 10);
   const paidStageEarly = isPaidGenerationStage(reviewedStage);
-  const hasBlockingCredentialAsk = pendingAsksToCreate.some(
-    (a) => a.kind === 'secret' || a.kind === 'account'
-  );
-  const agentReportedPreWorkBlocker =
-    /\bstage\s+\d+\s+is\s+blocked\b|\bblocked\s+on\s+luke\b|\bcannot\s+start\b/i.test(summary);
   if (
     reviewNeedsChangesEarly &&
     !missingSecondProviderEarly &&
@@ -2499,6 +2611,8 @@ async function finishStageExecutionAsync(
   let openedHaceReview: HaceReviewRecord | null = null;
   if (
     willHaveAgentAsk &&
+    !agentReportedPreWorkBlocker &&
+    !hasBlockingCredentialAsk &&
     isHaceConfigured('real') &&
     hasVisualHaceDeliverables(project, reviewedStage)
   ) {
@@ -2825,9 +2939,49 @@ function failStageExecution(
   const isStopped130 =
     exitCode === 130 ||
     /\bexit(?:ed with)?\s+code\s+130\b|Stopped\.\s*Run the same command again to continue/i.test(errMsg);
+  const isTransientRunnerStartupError =
+    /backend returned an empty conversation id|failed to start conversation|ECONNRESET|ETIMEDOUT|socket hang up|worker disconnected/i.test(
+      errMsg
+    );
 
-  if (project.state !== 'paused' && (isBusy75 || (isStopped130 && !isPaidGenerationStage(stage)))) {
-    const counts = transientStageRetryCounts.get(stage.id) || { busy75: 0, resume130: 0 };
+  if (
+    project.state !== 'paused' &&
+    (isBusy75 ||
+      (isStopped130 && !isPaidGenerationStage(stage)) ||
+      (isTransientRunnerStartupError && !stageHasOwnOutputFiles(project, stage)))
+  ) {
+    const counts = transientStageRetryCounts.get(stage.id) || {
+      busy75: 0,
+      resume130: 0,
+      runnerError: 0,
+      reconnect: 0,
+    };
+    if (isTransientRunnerStartupError && counts.runnerError < 2) {
+      counts.runnerError += 1;
+      transientStageRetryCounts.set(stage.id, counts);
+      const note = `Transient runner startup error (retry ${counts.runnerError}/2) — retrying in 10s without using an attempt`;
+      appendStageLog(stage.id, `\n[hub] ${note}: ${errMsg}\n`);
+      updateStage(stage.id, {
+        state: 'queued',
+        error_message: null,
+        attempt_count: Math.max(0, stage.attempt_count - 1),
+        steps: [...(stage.steps || []), { time: shortClock(), text: note }].slice(-20),
+      });
+      logActivity('orchestrator', 'stage.retry_later', note, project.id, {
+        stageId: stage.id,
+        retry: counts.runnerError,
+        transient: true,
+      });
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      setTimeout(() => {
+        const curProj = getProject(project.id);
+        const curStage = getStage(stage.id);
+        if (curProj && curProj.state !== 'paused' && curStage?.state === 'queued') {
+          drainQueuedStagesForAgent(curStage.owner);
+        }
+      }, 10_000);
+      return;
+    }
     if (isBusy75 && counts.busy75 < 5) {
       counts.busy75 += 1;
       transientStageRetryCounts.set(stage.id, counts);
@@ -5805,6 +5959,31 @@ export async function applyHaceReviewPoll(reviewId: string): Promise<{
   }
 
   if (record.status === 'completed' && record.decision === 'approved' && !treatAsRevision) {
+    const linkedItem = record.needs_you_item_id ? getNeedsYouItem(record.needs_you_item_id) : null;
+    const isBlockedWithoutOutput =
+      isAgentPreWorkBlocker(stage.output_summary) && !stageHasOwnOutputFiles(project, stage);
+    const needsExplicitChoice =
+      Boolean(linkedItem && linkedItem.state === 'waiting' && isMultiChoiceAskItem(linkedItem));
+
+    if (isBlockedWithoutOutput || needsExplicitChoice) {
+      const who = record.reviewer_email || 'Reviewer';
+      if (linkedItem && linkedItem.state === 'waiting') {
+        updateNeedsYouBody(linkedItem.id, linkedItem.body, { hace_preview_approved: true });
+        eventBus.publish({ type: 'item.updated', itemId: linkedItem.id });
+      }
+      logActivity(
+        'orchestrator',
+        'hace.approved_needs_choice',
+        needsExplicitChoice
+          ? `Approved preview in Hace (Round ${record.round_number}, ${who}) — keeping "${linkedItem!.title}" open in Needs you so Luke can pick an option.`
+          : `Approved preview in Hace (Round ${record.round_number}, ${who}), but ${stage.title.toLowerCase()} is blocked with no stage deliverables — keeping stage open for Luke.`,
+        project.id,
+        { stageId: stage.id, reviewId: record.id, itemId: linkedItem?.id || null }
+      );
+      eventBus.publish({ type: 'project.updated', projectId: project.id });
+      return { review: record, changed: true, project: getProjectWithStages(project.id) };
+    }
+
     updateStage(stage.id, { state: 'completed', completed_at: stage.completed_at || nowIso() });
     updateProject(project.id, { state: 'in_progress' });
     const who = record.reviewer_email || 'Reviewer';
@@ -6073,11 +6252,27 @@ export async function reconcileOrphanedStages(params?: {
           `\n[hub] Detected orphaned running stage (${reason}; no live task on ${stage.owner}).\n`
         );
 
-        if (stage.attempt_count >= stage.max_attempts) {
+        // Reconnect / hub-startup interruptions shouldn't burn an agent's stage attempt budget (up to 2 free recoveries).
+        const isReconnectInterruption = /reconnected|hub startup/i.test(reason);
+        const counts = transientStageRetryCounts.get(stage.id) || {
+          busy75: 0,
+          resume130: 0,
+          runnerError: 0,
+          reconnect: 0,
+        };
+        let effectiveAttemptCount = stage.attempt_count;
+        if (isReconnectInterruption && counts.reconnect < 2 && stage.attempt_count > 0) {
+          counts.reconnect += 1;
+          transientStageRetryCounts.set(stage.id, counts);
+          effectiveAttemptCount = Math.max(0, stage.attempt_count - 1);
+          updateStage(stage.id, { attempt_count: effectiveAttemptCount });
+        }
+
+        if (effectiveAttemptCount >= stage.max_attempts) {
           failStageExecution(
             project.id,
             stage.id,
-            `Stage was interrupted (${reason}) after ${stage.attempt_count}/${stage.max_attempts} attempts. Retry or pause.`
+            `Stage was interrupted (${reason}) after ${effectiveAttemptCount}/${stage.max_attempts} attempts. Retry or pause.`
           );
           failed.push(stage.id);
           continue;
@@ -6232,17 +6427,23 @@ export async function checkSilentLiveStages(silentThresholdMs = 25 * 60 * 1000):
       const recentFiles = hasRecentProjectFileActivity(project.folder_path, 10 * 60_000);
       const cpuPct = probe?.cpuPct ?? null;
       const cmds = probe?.childCommands || [];
+      const activeMediaRender = cmds.some((c) =>
+        /\b(blender|ffmpeg|ffprobe|resolve|davinci|render\.mjs|playwright)\b/i.test(c)
+      );
       const tailLog = (stage.live_log || '').slice(-600);
       const agyWaitingIdleBg =
         /root agent idle;\s*waiting for \d+ background task/i.test(tailLog) &&
         !recentFiles &&
+        !activeMediaRender &&
         (cpuPct === null || cpuPct < 15);
-      // An idle Chrome/Node child sits at 1-3% CPU; require >= 8% CPU (or actual recent file writes)
-      // to count as actively working when the stage has been silent.
+      // An idle Chrome/Node child sits at 1-3% CPU; require >= 8% CPU (or >= 3% CPU during an active
+      // Blender/FFmpeg/Resolve/render.mjs process, or actual recent file writes) to count as actively working.
       const activelyWorking =
         Boolean(probe?.state === 'running' && probe.alive) &&
         !agyWaitingIdleBg &&
-        ((cpuPct !== null && cpuPct >= 8.0) || recentFiles);
+        ((cpuPct !== null && cpuPct >= 8.0) ||
+          (activeMediaRender && (cpuPct === null || cpuPct >= 3.0)) ||
+          recentFiles);
 
       if (activelyWorking) {
         const detail = [

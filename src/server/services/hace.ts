@@ -351,8 +351,66 @@ export async function sha256FileStreaming(absPath: string): Promise<string> {
   });
 }
 
+function normalizeStageScopeRel(raw: string | null | undefined): string {
+  return String(raw || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^clients\//i, '')
+    .replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Keeps only deliverables inside the current stage's dedicated write_scope folder when that
+ * stage owns a specific subfolder (for example `.../Output/07-master/`), preventing an empty
+ * or blocked stage from accidentally picking up earlier stages' files mentioned in prose.
+ */
+export function filterDeliverablesToStageScope<T extends { relPath: string; kind?: string }>(
+  project: ProjectRecord,
+  stage: StageRecord,
+  deliverables: T[]
+): T[] {
+  const scopeRel = normalizeStageScopeRel(stage.write_scope);
+  if (!scopeRel) return deliverables;
+
+  const projectRel = normalizeStageScopeRel(project.folder_path);
+  const isDedicatedStageSubfolder =
+    Boolean(projectRel && scopeRel.toLowerCase().startsWith(`${projectRel.toLowerCase()}/`)) ||
+    /\/(output|design)\/[^/]+/i.test(scopeRel);
+  if (!isDedicatedStageSubfolder) return deliverables;
+
+  const scopePrefix = `${scopeRel.toLowerCase()}/`;
+  return deliverables.filter((item) => {
+    const rel = normalizeStageScopeRel(item.relPath).toLowerCase();
+    return rel === scopeRel.toLowerCase() || rel.startsWith(scopePrefix);
+  });
+}
+
+export function stageHasOwnOutputFiles(project: ProjectRecord, stage: StageRecord): boolean {
+  const scoped = filterDeliverablesToStageScope(
+    project,
+    stage,
+    resolveStageDeliverables(project, stage).filter((d) => d.kind !== 'folder')
+  );
+  if (scoped.length > 0) return true;
+
+  const scopeRel = normalizeStageScopeRel(stage.write_scope);
+  if (!scopeRel) return false;
+  const resolved = resolveSafeClientsPath(scopeRel);
+  if (!resolved) return false;
+  if (!resolved.stat.isDirectory()) return resolved.stat.size > 0;
+  try {
+    return fs.readdirSync(resolved.absPath).some((name) => !name.startsWith('.'));
+  } catch {
+    return false;
+  }
+}
+
 export function hasVisualHaceDeliverables(project: ProjectRecord, stage: StageRecord): boolean {
-  const deliverables = resolveStageDeliverables(project, stage);
+  const deliverables = filterDeliverablesToStageScope(
+    project,
+    stage,
+    resolveStageDeliverables(project, stage)
+  );
   return deliverables.some((item) => {
     if (item.kind === 'folder') return false;
     const ext = path.extname(item.name).toLowerCase();
@@ -608,8 +666,12 @@ export async function openHaceReviewForStage(params: {
   const latestPrior = priorSameMode[priorSameMode.length - 1] || null;
   const roundNumber = latestPrior ? latestPrior.round_number + 1 : 1;
 
-  // Gather verified Studio Drive / Clients deliverable files for this stage, excluding archived prior rounds
-  const rawDeliverables = resolveStageDeliverables(project, stage).filter((d) => d.kind !== 'folder');
+  // Gather verified Studio Drive / Clients deliverable files for this stage, strictly scoped to this stage's write_scope when present
+  const rawDeliverables = filterDeliverablesToStageScope(
+    project,
+    stage,
+    resolveStageDeliverables(project, stage).filter((d) => d.kind !== 'folder')
+  );
   const nonArchived = rawDeliverables.filter((d) => !ARCHIVED_PATH_RE.test(d.relPath));
   const deliverables = nonArchived.length > 0 ? nonArchived : rawDeliverables;
   const manifestHit = loadHaceManifestForStage(project, stage, deliverables);

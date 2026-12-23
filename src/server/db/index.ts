@@ -1636,6 +1636,76 @@ export function addStage(
   return getStage(id)!;
 }
 
+export function insertStageAfter(
+  projectId: string,
+  afterStageId: string,
+  input: Parameters<typeof addStage>[1]
+): StageRecord | null {
+  const existing = listStages(projectId);
+  const anchor = existing.find((s) => s.id === afterStageId);
+  if (!anchor) return null;
+  const insertPos = anchor.position + 1;
+  const id = makeId('stg');
+  const now = nowIso();
+  const tier = input.risk_tier ?? 1;
+  const reviewStatus: StageRecord['review_status'] =
+    tier === 2 ? 'required' : tier === 1 ? 'recommended' : 'none';
+
+  db.exec('BEGIN');
+  try {
+    // Shift downstream stage positions up by 1 (highest first to avoid any position collisions)
+    const downstream = existing
+      .filter((s) => s.position >= insertPos)
+      .sort((a, b) => b.position - a.position);
+    for (const s of downstream) {
+      db.prepare('UPDATE stages SET position = ?, updated_at = ? WHERE id = ?').run(
+        s.position + 1,
+        now,
+        s.id
+      );
+    }
+    db.prepare(`
+      INSERT INTO stages (
+        id, project_id, position, title, description, owner, state, deliverables,
+        requires_approval, risk_tier, role, effort, write_scope, attempt_count,
+        max_attempts, author_provider, review_status, review_summary, reviewer_provider,
+        provider_hint, model_hint, resource_locks, depends_on, paid_api, output_summary, artifacts, live_log,
+        error_message, started_at, completed_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 0, 3, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, '[]', '', NULL, NULL, NULL, ?, ?)
+    `).run(
+      id,
+      projectId,
+      insertPos,
+      input.title,
+      input.description,
+      input.owner,
+      JSON.stringify(input.deliverables || []),
+      input.requires_approval || tier === 2 ? 1 : 0,
+      tier,
+      input.role || 'builder_well_specified',
+      input.effort || 'medium',
+      input.write_scope || '',
+      reviewStatus,
+      input.provider_hint || null,
+      input.model_hint || null,
+      JSON.stringify(input.resource_locks || []),
+      Array.isArray(input.depends_on) ? JSON.stringify(input.depends_on) : null,
+      input.paid_api ? 1 : 0,
+      now,
+      now
+    );
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback failure
+    }
+    throw err;
+  }
+  return getStage(id);
+}
+
 export function updateStage(stageId: string, patch: Partial<StageRecord>): StageRecord | null {
   const existing = getStage(stageId);
   if (!existing) return null;
