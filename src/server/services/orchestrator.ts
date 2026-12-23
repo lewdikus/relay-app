@@ -316,12 +316,20 @@ export async function intakeProject(input: {
       projectId: project.id,
       initiativeType: project.initiative_type === 'ongoing' ? 'ongoing' : 'project',
       attachments: project.attachments,
+      direction: project.direction,
     });
-    if (ws.folderPath || ws.clientName !== project.client) {
+    const stagedBlock =
+      ws.stagedLocalReferences.length > 0
+        ? `\n\nSynced reference files in Studio Drive (available on every agent Mac):\n${ws.stagedLocalReferences
+            .map((p) => `- ~/Studio/${p}`)
+            .join('\n')}`
+        : '';
+    if (ws.folderPath || ws.clientName !== project.client || stagedBlock) {
       project =
         updateProject(project.id, {
           client: ws.clientName,
           ...(ws.folderPath ? { folder_path: ws.folderPath } : {}),
+          ...(stagedBlock ? { direction: `${project.direction}${stagedBlock}` } : {}),
         }) || project;
     }
   }

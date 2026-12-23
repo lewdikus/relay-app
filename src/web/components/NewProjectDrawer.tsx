@@ -84,8 +84,23 @@ export function NewProjectDrawer({
     setUploading(true);
     setError(null);
     try {
-      const uploaded = await Promise.all(selectedFiles.map((file) => api.uploadFile(file)));
-      setAttachments((prev) => [...prev, ...uploaded]);
+      const results = await Promise.allSettled(selectedFiles.map((file) => api.uploadFile(file)));
+      const uploaded: ProjectAttachment[] = [];
+      const failedNames: string[] = [];
+      results.forEach((res, idx) => {
+        if (res.status === 'fulfilled') {
+          uploaded.push(res.value);
+        } else {
+          const msg = (res.reason as Error)?.message || 'Upload failed';
+          failedNames.push(`${selectedFiles[idx]?.name || 'file'} (${msg})`);
+        }
+      });
+      if (uploaded.length > 0) {
+        setAttachments((prev) => [...prev, ...uploaded]);
+      }
+      if (failedNames.length > 0) {
+        setError(`Could not upload: ${failedNames.join('; ')}`);
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {

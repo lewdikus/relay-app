@@ -485,11 +485,13 @@ export function ensureClientAndProjectWorkspace(params: {
   projectId: string;
   initiativeType?: 'project' | 'ongoing';
   attachments?: ProjectAttachment[];
+  direction?: string;
 }): {
   clientName: string;
   createdClientFolder: boolean;
   folderPath: string | null;
   copiedAttachments: string[];
+  stagedLocalReferences: string[];
 } {
   const cleanClient = sanitizeFolderSegment(params.client);
   const root = resolveClientsRoot();
@@ -499,6 +501,7 @@ export function ensureClientAndProjectWorkspace(params: {
       createdClientFolder: false,
       folderPath: null,
       copiedAttachments: [],
+      stagedLocalReferences: [],
     };
   }
 
@@ -520,6 +523,7 @@ export function ensureClientAndProjectWorkspace(params: {
         createdClientFolder: false,
         folderPath: null,
         copiedAttachments: [],
+        stagedLocalReferences: [],
       };
     }
     folderPrefix = `${parentName}/`;
@@ -567,6 +571,7 @@ export function ensureClientAndProjectWorkspace(params: {
         createdClientFolder: false,
         folderPath: null,
         copiedAttachments: [],
+        stagedLocalReferences: [],
       };
     }
   }
@@ -627,10 +632,70 @@ export function ensureClientAndProjectWorkspace(params: {
     }
   }
 
+  // Copy any local Hub files referenced by path in direction (for example Luke's Library or Desktop)
+  // that live outside ~/Studio so remote agent Macs receive them via Studio Drive automatically.
+  const stagedLocalReferences: string[] = [];
+  if (params.direction && params.direction.trim()) {
+    try {
+      const studioRootAbs = path.resolve(os.homedir(), 'Studio');
+      const homeAbs = path.resolve(os.homedir());
+      const MAX_LOCAL_STAGE_BYTES = 500 * 1024 * 1024;
+      const candidatePaths = new Set<string>();
+
+      // Match quoted paths (supporting macOS straight and curly quotes) or line-level absolute paths
+      const quotedRe = /['‘’"“”]((?:\/Users\/|~\/)[^'‘’"“”\r\n]{3,400})['‘’"“”]/g;
+      let m: RegExpExecArray | null;
+      while ((m = quotedRe.exec(params.direction)) !== null) {
+        candidatePaths.add(m[1].trim());
+      }
+      for (const rawLine of params.direction.split(/\r?\n/)) {
+        const line = rawLine.trim().replace(/^['‘’"“`]+|['‘’"“`]+$/g, '').trim();
+        if (line.startsWith('/Users/') || line.startsWith('~/')) {
+          candidatePaths.add(line);
+        }
+      }
+
+      for (const rawCandidate of candidatePaths) {
+        const expanded = rawCandidate.startsWith('~/')
+          ? path.resolve(homeAbs, rawCandidate.slice(2))
+          : path.resolve(rawCandidate);
+        // Only copy files under the Hub user's home directory that are outside ~/Studio
+        if (!expanded.startsWith(`${homeAbs}${path.sep}`)) continue;
+        if (expanded === studioRootAbs || expanded.startsWith(`${studioRootAbs}${path.sep}`)) continue;
+        if (!fs.existsSync(expanded)) continue;
+        const st = fs.statSync(expanded);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_LOCAL_STAGE_BYTES) continue;
+
+        fs.mkdirSync(ctxDir, { recursive: true });
+        const safeDestName = sanitizeFolderSegment(path.basename(expanded)) || path.basename(expanded);
+        const destPath = path.join(ctxDir, safeDestName);
+        if (!fs.existsSync(destPath)) {
+          fs.copyFileSync(expanded, destPath);
+        }
+        const relClients = `Clients/${folderPath}/Context/${safeDestName}`;
+        stagedLocalReferences.push(relClients);
+        if (!copiedAttachments.includes(relClients)) {
+          copiedAttachments.push(relClients);
+        }
+      }
+      if (stagedLocalReferences.length > 0) {
+        logActivity(
+          'orchestrator',
+          'project.references_staged',
+          `Copied ${stagedLocalReferences.length} local reference file${stagedLocalReferences.length === 1 ? '' : 's'} into Clients/${folderPath}/Context/ for Studio Drive sync.`,
+          params.projectId
+        );
+      }
+    } catch (err) {
+      console.warn(`[clients-sync] Failed to stage local reference paths for ${folderPath}:`, err);
+    }
+  }
+
   return {
     clientName,
     createdClientFolder,
     folderPath,
     copiedAttachments,
+    stagedLocalReferences,
   };
 }
