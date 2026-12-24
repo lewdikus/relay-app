@@ -1278,6 +1278,46 @@ function readLocalProviderAccounts(): { claude: string | null; codex: string | n
       if (email) gemini = email;
     }
     if (!gemini) {
+      const logDirs = [
+        path.join(home, '.gemini', 'antigravity-cli', 'log'),
+        path.join(home, '.gemini', 'antigravity', 'log'),
+      ];
+      const candidates: Array<{ file: string; mtimeMs: number }> = [];
+      for (const dir of logDirs) {
+        if (!fs.existsSync(dir)) continue;
+        for (const name of fs.readdirSync(dir)) {
+          if (!/^cli-.*\.log$/.test(name)) continue;
+          const file = path.join(dir, name);
+          try {
+            const st = fs.statSync(file);
+            if (st.isFile()) candidates.push({ file, mtimeMs: st.mtimeMs });
+          } catch {}
+        }
+      }
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const cand of candidates.slice(0, 6)) {
+        try {
+          const st = fs.statSync(cand.file);
+          const readLen = Math.min(st.size, 262144);
+          const fd = fs.openSync(cand.file, 'r');
+          const buf = Buffer.alloc(readLen);
+          try {
+            fs.readSync(fd, buf, 0, readLen, Math.max(0, st.size - readLen));
+          } finally {
+            fs.closeSync(fd);
+          }
+          const txt = buf.toString('utf8');
+          const matches = [
+            ...txt.matchAll(/(?:OAuth: authenticated successfully as |applyAuthResult: email=)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g),
+          ];
+          if (matches.length > 0) {
+            gemini = matches[matches.length - 1][1];
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (!gemini) {
       const p2 = path.join(home, '.gemini', 'google_accounts.json');
       if (fs.existsSync(p2)) {
         const d2 = JSON.parse(fs.readFileSync(p2, 'utf8'));

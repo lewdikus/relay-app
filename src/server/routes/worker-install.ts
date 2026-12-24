@@ -639,6 +639,46 @@ function getProviderAccounts() {
       if (email) gemini = email;
     }
     if (!gemini) {
+      const logDirs = [
+        path.join(home, '.gemini', 'antigravity-cli', 'log'),
+        path.join(home, '.gemini', 'antigravity', 'log'),
+      ];
+      const candidates = [];
+      for (const dir of logDirs) {
+        if (!fs.existsSync(dir)) continue;
+        for (const name of fs.readdirSync(dir)) {
+          if (!/^cli-.*\\.log$/.test(name)) continue;
+          const file = path.join(dir, name);
+          try {
+            const st = fs.statSync(file);
+            if (st.isFile()) candidates.push({ file, mtimeMs: st.mtimeMs });
+          } catch {}
+        }
+      }
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const cand of candidates.slice(0, 6)) {
+        try {
+          const st = fs.statSync(cand.file);
+          const readLen = Math.min(st.size, 262144);
+          const fd = fs.openSync(cand.file, 'r');
+          const buf = Buffer.alloc(readLen);
+          try {
+            fs.readSync(fd, buf, 0, readLen, Math.max(0, st.size - readLen));
+          } finally {
+            fs.closeSync(fd);
+          }
+          const txt = buf.toString('utf8');
+          const re = /(?:OAuth: authenticated successfully as |applyAuthResult: email=)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})/g;
+          let m, last = null;
+          while ((m = re.exec(txt)) !== null) last = m[1];
+          if (last) {
+            gemini = last;
+            break;
+          }
+        } catch {}
+      }
+    }
+    if (!gemini) {
       const p2 = path.join(home, '.gemini', 'google_accounts.json');
       if (fs.existsSync(p2)) {
         const d2 = JSON.parse(fs.readFileSync(p2, 'utf8'));
@@ -3660,6 +3700,36 @@ def get_provider_accounts():
             email = d.get("id_token_email", "").strip() if isinstance(d, dict) and isinstance(d.get("id_token_email"), str) else ""
             if email:
                 gemini = email
+        if not gemini:
+            cands = []
+            for ld in (
+                os.path.join(home, ".gemini", "antigravity-cli", "log"),
+                os.path.join(home, ".gemini", "antigravity", "log"),
+            ):
+                if not os.path.isdir(ld):
+                    continue
+                for name in os.listdir(ld):
+                    if name.startswith("cli-") and name.endswith(".log"):
+                        fp = os.path.join(ld, name)
+                        try:
+                            st = os.stat(fp)
+                            cands.append((st.st_mtime, fp))
+                        except Exception:
+                            pass
+            cands.sort(reverse=True)
+            for _mt, fp in cands[:6]:
+                try:
+                    sz = os.path.getsize(fp)
+                    with open(fp, "rb") as lfh:
+                        if sz > 262144:
+                            lfh.seek(sz - 262144)
+                        txt = lfh.read().decode("utf-8", errors="ignore")
+                    hits = re.findall(r"(?:OAuth: authenticated successfully as |applyAuthResult: email=)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})", txt)
+                    if hits:
+                        gemini = hits[-1]
+                        break
+                except Exception:
+                    pass
         if not gemini:
             p2 = os.path.join(home, ".gemini", "google_accounts.json")
             if os.path.isfile(p2):
