@@ -12,6 +12,7 @@ import { workerInstallRouter } from './routes/worker-install.js';
 import { workerHub } from './services/worker-hub.js';
 import { helperHubService } from './services/helper-hub-service.js';
 import { startDailyHubBackupScheduler } from './services/studio-backups.js';
+import { startStudioMaintenanceScheduler } from './services/studio-maintenance.js';
 import {
   startCloudGatewayBridge,
   startHacePoller,
@@ -256,6 +257,7 @@ server.on('upgrade', (req, socket, head) => {
 
 server.listen(PORT, HOST, () => {
   startDailyHubBackupScheduler();
+  startStudioMaintenanceScheduler();
   console.log(`\n  Relay Studio Orchestrator running at http://${HOST}:${PORT}`);
   console.log(`  - Web UI / API:       http://127.0.0.1:${PORT} (loopback only)`);
   console.log(`  - Yueh v0 API:        http://127.0.0.1:${PORT}/v0 (loopback only)`);

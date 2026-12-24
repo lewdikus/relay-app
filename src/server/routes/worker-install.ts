@@ -2774,6 +2774,183 @@ async function runDesktopBackupPass(_reason) {
   }
 }
 
+// ---------- Fleet Local Disk Cleanup (transcripts >14d, render caches >7d, log cap 5MB, package prune 14d) ----------
+const CLEANUP_DAY_MS = 24 * 3600 * 1000;
+const CLEANUP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let cleanupRunning = false;
+let lastPkgPruneAt = 0;
+
+function cleanupDirBytes(dirPath) {
+  let total = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    let ents;
+    try { ents = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+    for (const ent of ents) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) stack.push(full);
+      else if (ent.isFile()) {
+        try { total += fs.lstatSync(full).size; } catch {}
+      }
+    }
+  }
+  return total;
+}
+
+function cleanupPruneOldFiles(rootDir, cutoffMs) {
+  let count = 0;
+  let bytes = 0;
+  if (!fs.existsSync(rootDir)) return { count, bytes };
+  const walk = (dir, isRoot) => {
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+    let kept = 0;
+    for (const ent of ents) {
+      if (ent.isSymbolicLink()) { kept++; continue; }
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (walk(full, false)) {
+          try { fs.rmdirSync(full); } catch { kept++; }
+        } else { kept++; }
+      } else if (ent.isFile()) {
+        try {
+          const st = fs.lstatSync(full);
+          if (st.mtimeMs < cutoffMs) {
+            fs.unlinkSync(full);
+            count++;
+            bytes += st.size;
+          } else { kept++; }
+        } catch { kept++; }
+      } else { kept++; }
+    }
+    return !isRoot && kept === 0;
+  };
+  walk(rootDir, true);
+  return { count, bytes };
+}
+
+function runLocalCleanupPass() {
+  if (cleanupRunning) return;
+  cleanupRunning = true;
+  try {
+    const home = os.homedir();
+    const now = Date.now();
+    const transcriptDays = Math.max(7, Number(config.cleanupTranscriptDays || 14) || 14);
+    const transcriptCutoff = now - transcriptDays * CLEANUP_DAY_MS;
+    const tempCutoff = now - 7 * CLEANUP_DAY_MS;
+    let removed = 0;
+    let freedBytes = 0;
+    let logRotated = false;
+
+    // 1. ~/.claude/projects/*/*.jsonl and UUID session folders (NEVER touch memory/ or MEMORY.md)
+    const claudeProjects = path.join(home, '.claude', 'projects');
+    if (fs.existsSync(claudeProjects)) {
+      try {
+        for (const pe of fs.readdirSync(claudeProjects, { withFileTypes: true })) {
+          if (!pe.isDirectory() || pe.isSymbolicLink()) continue;
+          const pdir = path.join(claudeProjects, pe.name);
+          let items;
+          try { items = fs.readdirSync(pdir, { withFileTypes: true }); } catch { continue; }
+          for (const it of items) {
+            if (it.isSymbolicLink()) continue;
+            const low = it.name.toLowerCase();
+            if (low === 'memory' || low === 'memory.md') continue;
+            const full = path.join(pdir, it.name);
+            let st;
+            try { st = fs.lstatSync(full); } catch { continue; }
+            if (st.mtimeMs >= transcriptCutoff) continue;
+            if (it.isFile() && it.name.endsWith('.jsonl')) {
+              try { fs.unlinkSync(full); removed++; freedBytes += st.size; } catch {}
+            } else if (it.isDirectory() && CLEANUP_UUID_RE.test(it.name)) {
+              const sz = cleanupDirBytes(full);
+              try { fs.rmSync(full, { recursive: true, force: true }); removed++; freedBytes += sz; } catch {}
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // 2. ~/.codex/sessions & ~/.gemini/antigravity-cli/{conversations,log}
+    for (const rel of [
+      path.join('.codex', 'sessions'),
+      path.join('.gemini', 'antigravity-cli', 'conversations'),
+      path.join('.gemini', 'antigravity-cli', 'log'),
+    ]) {
+      const r = cleanupPruneOldFiles(path.join(home, rel), transcriptCutoff);
+      removed += r.count;
+      freedBytes += r.bytes;
+    }
+
+    // 3. Temp render caches older than 7 days (/tmp/video-render-* and /Volumes/Adam-Media/_cache/video-render/*)
+    try {
+      for (const ent of fs.readdirSync('/tmp', { withFileTypes: true })) {
+        if (!ent.name.startsWith('video-render-')) continue;
+        const full = path.join('/tmp', ent.name);
+        let st;
+        try { st = fs.lstatSync(full); } catch { continue; }
+        if (st.mtimeMs >= tempCutoff) continue;
+        const sz = ent.isDirectory() ? cleanupDirBytes(full) : st.size;
+        try { fs.rmSync(full, { recursive: true, force: true }); removed++; freedBytes += sz; } catch {}
+      }
+    } catch {}
+    const extCache = '/Volumes/Adam-Media/_cache/video-render';
+    if (fs.existsSync(extCache)) {
+      try {
+        for (const ent of fs.readdirSync(extCache, { withFileTypes: true })) {
+          const full = path.join(extCache, ent.name);
+          let st;
+          try { st = fs.lstatSync(full); } catch { continue; }
+          if (st.mtimeMs >= tempCutoff) continue;
+          const sz = ent.isDirectory() ? cleanupDirBytes(full) : st.size;
+          try { fs.rmSync(full, { recursive: true, force: true }); removed++; freedBytes += sz; } catch {}
+        }
+      } catch {}
+    }
+
+    // 4. Cap worker.log at 5 MB (save tail to worker.log.1 and truncate in place)
+    const logPath = path.join(WORKER_DIR, 'worker.log');
+    try {
+      const lst = fs.lstatSync(logPath);
+      if (lst.isFile() && lst.size > 5 * 1024 * 1024) {
+        const keep = Math.min(lst.size, 512 * 1024);
+        const fd = fs.openSync(logPath, 'r');
+        const buf = Buffer.alloc(keep);
+        try { fs.readSync(fd, buf, 0, keep, lst.size - keep); } finally { fs.closeSync(fd); }
+        fs.writeFileSync(logPath + '.1', buf);
+        fs.truncateSync(logPath, 0);
+        logRotated = true;
+      }
+    } catch {}
+
+    // 5. Prune pnpm/brew package caches every 14 days when idle
+    if (execSlot.active === 0 && now - lastPkgPruneAt >= 14 * CLEANUP_DAY_MS) {
+      lastPkgPruneAt = now;
+      const env = buildEnv();
+      for (const p of ['/opt/homebrew/bin/pnpm', '/usr/local/bin/pnpm', path.join(home, '.local/share/pnpm/pnpm')]) {
+        if (fs.existsSync(p)) {
+          try { spawnSync(p, ['store', 'prune'], { env, timeout: 60_000, stdio: 'ignore' }); } catch {}
+          break;
+        }
+      }
+      for (const b of ['/opt/homebrew/bin/brew', '/usr/local/bin/brew']) {
+        if (fs.existsSync(b)) {
+          try { spawnSync(b, ['cleanup', '--prune=14'], { env, timeout: 60_000, stdio: 'ignore' }); } catch {}
+          break;
+        }
+      }
+    }
+
+    if (removed > 0 || logRotated) {
+      const mb = (freedBytes / 1e6).toFixed(1);
+      console.log(\`[worker:\${config.agentId}] Local cleanup freed \${mb} MB (\${removed} items, logRotated=\${logRotated})\`);
+    }
+  } catch {} finally {
+    cleanupRunning = false;
+  }
+}
+
 if (config.driveOnly) {
   const pollDriveOnlyConfig = async () => {
     try {
@@ -2789,6 +2966,8 @@ if (config.driveOnly) {
 } else {
   setTimeout(() => void runDesktopBackupPass('startup'), 90_000);
   setInterval(() => void runDesktopBackupPass('interval'), 6 * 3600 * 1000);
+  setTimeout(() => runLocalCleanupPass(), 5 * 60_000);
+  setInterval(() => runLocalCleanupPass(), CLEANUP_DAY_MS);
 
   syncSkillsRepo();
   setInterval(syncSkillsRepo, 30 * 60 * 1000);
@@ -5020,9 +5199,174 @@ def _maybe_exec_node_worker():
         pass
 
 
+_CLEANUP_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_LAST_PKG_PRUNE = [0.0]
+
+
+def _cleanup_dir_bytes(path_str):
+    total = 0
+    for root, _dirs, files in os.walk(path_str):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                if not os.path.islink(fp):
+                    total += os.lstat(fp).st_size
+            except Exception:
+                pass
+    return total
+
+
+def _cleanup_old_files(root_dir, cutoff_s):
+    removed = 0
+    freed = 0
+    if not os.path.isdir(root_dir):
+        return removed, freed
+    for root, dirs, files in os.walk(root_dir, topdown=False):
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                if os.path.islink(fp):
+                    continue
+                st = os.lstat(fp)
+                if st.st_mtime < cutoff_s:
+                    os.unlink(fp)
+                    removed += 1
+                    freed += st.st_size
+            except Exception:
+                pass
+        if root != root_dir:
+            try:
+                if not os.listdir(root):
+                    os.rmdir(root)
+            except Exception:
+                pass
+    return removed, freed
+
+
+def run_local_cleanup_pass():
+    try:
+        home = os.path.expanduser("~")
+        now = time.time()
+        days = max(7, int(CONFIG.get("cleanupTranscriptDays") or 14))
+        t_cutoff = now - days * 86400.0
+        tmp_cutoff = now - 7.0 * 86400.0
+        removed = 0
+        freed = 0
+        log_rotated = False
+
+        claude_projects = os.path.join(home, ".claude", "projects")
+        if os.path.isdir(claude_projects):
+            for pname in os.listdir(claude_projects):
+                pdir = os.path.join(claude_projects, pname)
+                if os.path.islink(pdir) or not os.path.isdir(pdir):
+                    continue
+                for item in os.listdir(pdir):
+                    low = item.lower()
+                    if low in ("memory", "memory.md"):
+                        continue
+                    full = os.path.join(pdir, item)
+                    try:
+                        if os.path.islink(full):
+                            continue
+                        st = os.lstat(full)
+                        if st.st_mtime >= t_cutoff:
+                            continue
+                        if os.path.isfile(full) and item.endswith(".jsonl"):
+                            os.unlink(full)
+                            removed += 1
+                            freed += st.st_size
+                        elif os.path.isdir(full) and _CLEANUP_UUID_RE.match(item):
+                            sz = _cleanup_dir_bytes(full)
+                            shutil.rmtree(full, ignore_errors=True)
+                            removed += 1
+                            freed += sz
+                    except Exception:
+                        pass
+
+        for rel in (
+            os.path.join(".codex", "sessions"),
+            os.path.join(".gemini", "antigravity-cli", "conversations"),
+            os.path.join(".gemini", "antigravity-cli", "log"),
+        ):
+            r_cnt, r_bytes = _cleanup_old_files(os.path.join(home, rel), t_cutoff)
+            removed += r_cnt
+            freed += r_bytes
+
+        try:
+            for ent in os.listdir("/tmp"):
+                if not ent.startswith("video-render-"):
+                    continue
+                full = os.path.join("/tmp", ent)
+                st = os.lstat(full)
+                if st.st_mtime >= tmp_cutoff:
+                    continue
+                sz = _cleanup_dir_bytes(full) if os.path.isdir(full) else st.st_size
+                shutil.rmtree(full, ignore_errors=True) if os.path.isdir(full) else os.unlink(full)
+                removed += 1
+                freed += sz
+        except Exception:
+            pass
+
+        ext_cache = "/Volumes/Adam-Media/_cache/video-render"
+        if os.path.isdir(ext_cache):
+            try:
+                for ent in os.listdir(ext_cache):
+                    full = os.path.join(ext_cache, ent)
+                    st = os.lstat(full)
+                    if st.st_mtime >= tmp_cutoff:
+                        continue
+                    sz = _cleanup_dir_bytes(full) if os.path.isdir(full) else st.st_size
+                    shutil.rmtree(full, ignore_errors=True) if os.path.isdir(full) else os.unlink(full)
+                    removed += 1
+                    freed += sz
+            except Exception:
+                pass
+
+        log_path = os.path.join(home, ".relay-worker", "worker.log")
+        try:
+            if os.path.isfile(log_path) and os.path.getsize(log_path) > 5 * 1024 * 1024:
+                sz = os.path.getsize(log_path)
+                keep = min(sz, 512 * 1024)
+                with open(log_path, "rb") as lf:
+                    lf.seek(sz - keep)
+                    tail = lf.read(keep)
+                with open(log_path + ".1", "wb") as bf:
+                    bf.write(tail)
+                with open(log_path, "wb"):
+                    pass
+                log_rotated = True
+        except Exception:
+            pass
+
+        if STAGE_ACTIVE_COUNT[0] == 0 and now - _LAST_PKG_PRUNE[0] >= 14.0 * 86400.0:
+            _LAST_PKG_PRUNE[0] = now
+            env = build_env()
+            for p in ("/opt/homebrew/bin/pnpm", "/usr/local/bin/pnpm"):
+                if os.path.isfile(p):
+                    subprocess.run([p, "store", "prune"], env=env, timeout=60, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    break
+            for b in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+                if os.path.isfile(b):
+                    subprocess.run([b, "cleanup", "--prune=14"], env=env, timeout=60, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    break
+
+        if removed > 0 or log_rotated:
+            print(f"[worker:{CONFIG.get('agentId', 'worker')}] Local cleanup freed {freed / 1e6:.1f} MB ({removed} items, logRotated={log_rotated})", flush=True)
+    except Exception:
+        pass
+
+
+def _local_cleanup_loop():
+    time.sleep(300)
+    while True:
+        run_local_cleanup_pass()
+        time.sleep(86400)
+
+
 if __name__ == "__main__":
     _maybe_exec_node_worker()
     threading.Thread(target=_skills_sync_loop, daemon=True).start()
+    threading.Thread(target=_local_cleanup_loop, daemon=True).start()
     main()
 `;
 
