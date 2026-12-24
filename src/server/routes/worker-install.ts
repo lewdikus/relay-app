@@ -999,6 +999,11 @@ function runTask(msg) {
     }
   } else {
     bin = resolveBin('claude', env);
+    const useChrome = Boolean(
+      ctx.useChrome ||
+      (Array.isArray(msg.resourceLocks) && msg.resourceLocks.includes('chrome')) ||
+      config.chromeEnabled
+    );
     args = [
       '--print',
       '--output-format',
@@ -1008,6 +1013,11 @@ function runTask(msg) {
       '--permission-mode',
       'bypassPermissions',
     ];
+    if (useChrome) {
+      args.push('--chrome');
+      // Claude in Chrome requires OAuth login; unset API key if inherited so the connector loads
+      delete env.ANTHROPIC_API_KEY;
+    }
     const mArg = normalizeClaudeModel(model);
     if (mArg) args.push('--model', mArg);
     args.push('--effort', normalizeEffort(effort));
@@ -3496,7 +3506,15 @@ def _run_task_locked(ws, msg):
             args += ["-p", ""]
     else:
         bin_path = resolve_bin("claude", env)
+        use_chrome = bool(
+            ctx.get("useChrome")
+            or ("chrome" in (msg.get("resourceLocks") or []))
+            or CONFIG.get("chromeEnabled")
+        )
         args = [bin_path, "--print", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--permission-mode", "bypassPermissions"]
+        if use_chrome:
+            args.append("--chrome")
+            env.pop("ANTHROPIC_API_KEY", None)
         m_arg = normalize_claude_model(model)
         if m_arg:
             args += ["--model", m_arg]

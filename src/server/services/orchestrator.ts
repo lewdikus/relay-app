@@ -1605,6 +1605,9 @@ function normalizeLockName(raw: string): string {
     .slice(0, 40);
 }
 
+const CHROME_TASK_RE =
+  /\b(in\s+chrome|real\s+chrome|claude\s+in\s+chrome|chrome\s+browser|chrome\s+extension|use\s+chrome|open\s+chrome|post\s+(?:to|on)\s+linkedin|comment\s+on\s+linkedin|linkedin\s+comment|browser\s+automation)\b/i;
+
 export function inferStageResourceLocks(stage: Pick<StageRecord, 'title' | 'description' | 'deliverables' | 'resource_locks'>): string[] {
   const locks = new Set<string>(
     (Array.isArray(stage.resource_locks) ? stage.resource_locks : [])
@@ -1616,6 +1619,10 @@ export function inferStageResourceLocks(stage: Pick<StageRecord, 'title' | 'desc
     locks.add('davinci_resolve');
   }
   if (/\b(desktop[\s_-]*control|gui\s+automation|screen\s+recording|osascript|click\s+through\s+app)\b/i.test(text)) {
+    locks.add('desktop_control');
+  }
+  if (locks.has('chrome') || CHROME_TASK_RE.test(text)) {
+    locks.add('chrome');
     locks.add('desktop_control');
   }
   return Array.from(locks).sort();
@@ -2021,6 +2028,12 @@ export async function runStage(
   clearStageProgressBuffer(stage.id);
 
   const stageResourceLocks = inferStageResourceLocks(freshStage);
+  const useChrome = stageResourceLocks.includes('chrome');
+  const finalProvider = useChrome ? 'anthropic' : effectiveProvider;
+  const finalModel =
+    useChrome && effectiveProvider !== 'anthropic'
+      ? dispatchAgent.model || 'sonnet'
+      : effectiveModel;
   const dispatched = workerHub.dispatch(
     {
       taskId,
@@ -2029,8 +2042,8 @@ export async function runStage(
       projectId: project.id,
       stageId: stage.id,
       prompt,
-      providerHint: effectiveProvider,
-      modelHint: effectiveModel,
+      providerHint: finalProvider,
+      modelHint: finalModel,
       resourceLocks: stageResourceLocks,
       context: {
         projectId: project.id,
@@ -2048,6 +2061,7 @@ export async function runStage(
         writeScope: freshStage.write_scope,
         attempt: freshStage.attempt_count,
         maxAttempts: freshStage.max_attempts,
+        useChrome,
         memoryDir: dispatchAgent.memory_dir,
         handoffsDir: dispatchAgent.handoffs_dir,
         accountName: dispatchAgent.account_name,
@@ -5614,6 +5628,7 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
   const history = listConversationHistory(turn.agent_id, turn.conversation_id, turn.id, 16);
   const fullPrompt = buildChatPromptWithHistory(agent.name, turn, history, true);
 
+  const chatUseChrome = CHROME_TASK_RE.test(turn.prompt || '');
   const dispatched = workerHub.dispatch(
     {
       taskId: turn.id,
@@ -5621,10 +5636,13 @@ async function executeAgentChatTurn(turn: ChatTurn): Promise<void> {
       agentId: agent.id,
       projectId: turn.project_id,
       prompt: fullPrompt,
+      providerHint: chatUseChrome ? 'anthropic' : undefined,
       modelHint: agent.model,
+      resourceLocks: chatUseChrome ? ['chrome', 'desktop_control'] : undefined,
       context: {
         files: turn.files,
         conversationId: turn.conversation_id,
+        useChrome: chatUseChrome,
       },
     },
     {
