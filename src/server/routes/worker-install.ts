@@ -910,6 +910,7 @@ function runTask(msg) {
     RELAY_HANDOFFS_DIR: expandHome(String(ctx.handoffsDir || config.handoffsDir || '')),
     RELAY_ACCOUNT_NAME: String(ctx.accountName || config.agentId || ''),
     STUDIO_RENDER_WORKERS: String(execSlot.limit > 1 ? 4 : 6),
+    MCP_TIMEOUT: process.env.MCP_TIMEOUT || '45000',
   });
 
   const installedProviders = detectInstalledProviders(env);
@@ -3536,6 +3537,7 @@ def _run_task_locked(ws, msg):
             or CONFIG.get("chromeEnabled")
         )
         args = [bin_path, "--print", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--permission-mode", "bypassPermissions"]
+        env.setdefault("MCP_TIMEOUT", "45000")
         if use_chrome:
             args.append("--chrome")
             env.pop("ANTHROPIC_API_KEY", None)
