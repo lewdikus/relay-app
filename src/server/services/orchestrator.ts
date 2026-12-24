@@ -163,12 +163,16 @@ export function pickStageRoute(params: {
     /(animatic|blind\s+story|video\s+qa|visual\s+qa|motion\s+graphics|character\s+animation|watch\s+the\s+video|render\s+the\s+reel)/.test(
       title
     );
+  const isInitialCreativeOrIdeation =
+    !isNativeVideoOrVisualQa &&
+    /(ideation|creative\s+direction|brand\s+identity|visual\s+direction|mood\s*board|concept\s+round|direction\s+ideation|styleframe|brand\s+look|storyboard\s+direction)/.test(
+      title
+    );
   const isStrategyOrTaste =
     !isNativeVideoOrVisualQa &&
     (role === 'architect' ||
-      /(creative\s+direction|brand\s+identity|visual\s+direction|design\s+system|architecture|positioning|strategy|storyboard\s+direction)/.test(
-        title
-      ));
+      isInitialCreativeOrIdeation ||
+      /(design\s+system|architecture|positioning|strategy)/.test(title));
   const isCreativeStage =
     isStrategyOrTaste ||
     role === 'multimodal' ||
@@ -190,8 +194,8 @@ export function pickStageRoute(params: {
     /(website|landing\s+page|frontend|ui\b|qa\b|accessibility|integration\s+test|smoke\s+test)/.test(title);
 
   // Studio 6-lane delineation:
-  // - Claude Fable (fable): Opt-in flagship creative direction / hardest multi-system architecture
-  // - Claude Opus (opus): Strategy, brand/creative direction, architecture & taste
+  // - Claude Fable (fable): Default for initial creative ideation, creative direction, mood boards, and early concept rounds
+  // - Claude Opus (opus): Strategy, architecture, design systems & non-ideation taste work
   // - Claude Sonnet (sonnet): Tier 1 client copy, docs, specs, retrospectives, routine writing
   // - Claude Haiku (haiku): Short single-shot Tier 0 mechanical tasks (never long loops)
   // - Gemini via agy (gemini-4-neon-* / gemini-4-carbon-*): Native video+audio watching, visual QA, web/UI builds, broad-context dev
@@ -207,6 +211,8 @@ export function pickStageRoute(params: {
     preferred = { provider: 'anthropic', model: 'opus', effort: 'high' };
   } else if (isCreativeStage && wantsCreativeGemini) {
     preferred = { provider: 'gemini', model: 'gemini-4-neon-medium', effort: 'high' };
+  } else if (isInitialCreativeOrIdeation) {
+    preferred = { provider: 'anthropic', model: 'fable', effort: 'high' };
   } else if (isStrategyOrTaste) {
     preferred = { provider: 'anthropic', model: 'opus', effort: 'high' };
   } else if (isSingleShotMechanical) {
