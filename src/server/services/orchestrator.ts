@@ -124,6 +124,7 @@ import {
   cancelHaceReview,
   fetchHaceReviewStatus,
   formatHaceChangesFeedback,
+  HaceBuildCheckError,
   hasVisualHaceDeliverables,
   isHaceConfigured,
   openHaceReviewForStage,
@@ -2864,6 +2865,27 @@ async function finishStageExecutionAsync(
         await sendStageToHace({ projectId: project.id, stageId: reviewedStage.id });
         return;
       } catch (err) {
+        if (err instanceof HaceBuildCheckError) {
+          const cycleCount = stageAutoFixCycleCounts.get(stage.id) || 0;
+          if (cycleCount < 2) {
+            stageAutoFixCycleCounts.set(stage.id, cycleCount + 1);
+            const fixFeedback = [
+              `Hace pre-open file_check blocked Round upload (${err.reviewId}, canceled so Luke never sees a broken preview):`,
+              ...err.problems.map((p) => `- ${p}`),
+              '',
+              'Fix every issue above (bundle missing files, replace /root or ../outside paths with relative paths, remove external CDN/font/image URLs, or rebuild changed files) and re-verify before replying.',
+            ].join('\n');
+            logActivity(
+              'orchestrator',
+              'hace.file_check_retry',
+              `Hace file_check blocked ${stage.title}; auto-returning to ${capitalize(stage.owner)} to fix (${cycleCount + 1}/2).`,
+              project.id,
+              { stageId: stage.id, problems: err.problems }
+            );
+            void runStage(project.id, stage.id, fixFeedback);
+            return;
+          }
+        }
         logActivity(
           'orchestrator',
           'hace.error',
@@ -4233,15 +4255,15 @@ function buildStageHandoffPrompt(
     ...(isVisualStage
       ? [
           ``,
-          `## Building Visual Work for Hace Review (Path B)`,
-          `- Always write a small \`hace.json\` manifest in your stage output folder so Relay never has to guess what to upload:`,
-          `  - For an interactive web/board preview: \`{"type":"web","entry":"index.html","exclude":["_archive","motion","source","reviews"]}\``,
-          `  - For a standalone frame-accurate video review: \`{"type":"video","file":"your-cut.mp4"}\``,
-          `- Relay automatically opens a hosted Hace review (review.hace.cloud) using your \`hace.json\` manifest (interactive HTML preview, raster screenshots, or standalone native video up to 50 GB).`,
-          `- Make HTML previews 100% self-contained: bundle every CSS, JS, image, and font locally using relative POSIX paths (no external URLs, no CDN scripts, no Google Fonts links, no fetch/XHR/websockets, no <base> tag, no .. paths leaving the preview folder, no %, ?, # in filenames).`,
-          `- No presentation shells: Hace already provides the review chrome. For briefs, specs, research, and audits, render a clean, plain document page (readable type, simple top jump links if needed, straight into the content, tables, and images — never wrap documents in a dark showcase portal, hero banner, KPI stat cards like "12 screens / 7 themes / Next owner", "Stage N Deliverable" eyebrows, or a "Switch to Light" topbar). For visual designs, mood boards, and screen mocks, render the actual artifact directly at full bleed with no wrapper header or fake browser frame.`,
-          `- Use readable, stable class names and IDs (e.g. .pricing__card) and keep them consistent across revision rounds so pinned reviewer comments stay anchored.`,
-          `- Verify your build and take raster screenshots (not .svg) at Desktop (1440) and Mobile (390) widths with zero console errors. Keep files <= 25 MB each and total <= 50 MB.`,
+          `## Building Visual Work for Hace Review (Path B — https://hace.cloud/docs/api)`,
+          `- Pick the right shape and declare it in \`hace.json\` inside your stage output folder:`,
+          `  - Website / landing page / clickable prototype (leave \`canvases\` out): \`{"type":"web","entry":"index.html","exclude":["_archive","source"]}\` — one responsive HTML file per page, relative links (\`about.html\`, never \`/about\`), no server-rewrite router. Hace shows it in a 1440×900 / 390×844 browser window.`,
+          `  - Separate pieces to compare (mood boards, app screens, ad sizes, social posts): \`{"type":"web","entry":"boards/01.html","canvases":[{"page_id":"boards","page_title":"Mood boards","canvas_id":"01","title":"Direction 01","file":"boards/01.html","width":1440}]}\` — one HTML file per board with its real width (and height if fixed). Hace shows all boards side by side with zoom.`,
+          `  - One video or animation (up to 50 GB, no HTML page): \`{"type":"video","file":"your-cut.mp4"}\`.`,
+          `  - Document (brief, spec, audit, research): clean, plain HTML page (light paper default, readable type, simple jump links, straight into headings/tables/images) or PDF/DOCX attachment.`,
+          `- Do not build your own gallery, page switcher, device frame, fake browser window, dark showcase portal, hero banner, KPI stat cards, or "Switch to Light" topbar — Hace provides the review chrome.`,
+          `- Self-contained builds only: local files and relative \`fetch()\` (e.g. local JSON) are allowed; all external URLs (CDN scripts, Google Fonts, remote images, embeds, external APIs), form submits, iframes, \`eval\`, and WebAssembly are blocked. External \`<a href>\` links are fine. Relay enforces \`on_missing: "block"\` and rejects broken builds automatically.`,
+          `- Between rounds, keep filenames, board ids (\`page_id\`, \`canvas_id\`), class names, and element IDs unchanged so pinned comments stay anchored. Keep web preview files <= 25 MB each and <= 50 MB total.`,
           `- Full guide: ~/Developer/skills/skills/hace-for-relay/SKILL.md.`,
         ]
       : []),

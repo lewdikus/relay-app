@@ -405,10 +405,52 @@ export interface HaceVideoCommentAnchor {
   drawing?: HaceVideoDrawingShape[];
 }
 
+export interface HaceCanvasSpec {
+  page_id: string;
+  page_title?: string;
+  canvas_id: string;
+  title: string;
+  file: string;
+  width: number;
+  height?: number;
+}
+
+export interface HaceFileCheckMissing {
+  path: string;
+  used_by?: string[];
+  kind?: 'missing' | 'case' | 'root' | 'outside' | string;
+  blocking?: boolean;
+  actual?: string;
+}
+
+export interface HaceFileCheckExternal {
+  url: string;
+  used_by?: string[];
+}
+
+export interface HaceFileCheck {
+  missing?: HaceFileCheckMissing[];
+  missing_count?: number;
+  external?: HaceFileCheckExternal[];
+  external_count?: number;
+  same_as_previous?: boolean;
+  unchecked?: string[];
+  checked_files?: number;
+}
+
+export interface HaceCommentCanvasLocation {
+  file: string;
+  page_id?: string;
+  canvas_id?: string;
+}
+
 export interface HaceReviewComment {
+  id?: string;
   text: string;
   author: string;
   pin?: { element: string } | { x: number; y: number; width?: number };
+  canvas?: HaceCommentCanvasLocation;
+  viewport_width?: number;
   anchor?: HaceVideoCommentAnchor;
   version: string;
 }
@@ -421,7 +463,7 @@ export interface HaceReviewRecord {
   audience: 'internal' | 'client';
   round_number: number;
   previous_review_id: string | null;
-  status: 'uploading' | 'open' | 'completed' | 'expired' | 'canceled';
+  status: 'uploading' | 'needs_files' | 'open' | 'completed' | 'expired' | 'canceled';
   decision: 'approved' | 'approved_with_changes' | 'changes_requested' | null;
   reviewer_email: string | null;
   identity: string | null;

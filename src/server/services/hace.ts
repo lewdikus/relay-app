@@ -19,6 +19,8 @@ import {
   resolveStageDeliverables,
 } from './dropbox-preview.js';
 import type {
+  HaceCanvasSpec,
+  HaceFileCheck,
   HaceReviewComment,
   HaceReviewLink,
   HaceReviewRecord,
@@ -111,13 +113,28 @@ const PREVIEW_SKIP_DIRS = new Set([
 ]);
 const ARCHIVED_PATH_RE = /(?:^|\/)(?:_archive|archive|_working|source|review-frames|qa|round-\d+)(?:\/|$)/i;
 const QA_WALKTHROUGH_VIDEO_RE = /(?:^|\/)(?:motion|qa|review-frames|reviews|assets)(?:\/|$)|walkthrough|capture|screen-?rec/i;
-const MAX_PREVIEW_FILES = 1000;
+const MAX_PREVIEW_FILES = 2000;
+const CANVAS_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
+
+export class HaceBuildCheckError extends Error {
+  readonly reviewId: string;
+  readonly fileCheck: HaceFileCheck | null;
+  readonly problems: string[];
+  constructor(message: string, reviewId: string, fileCheck: HaceFileCheck | null, problems: string[]) {
+    super(message);
+    this.name = 'HaceBuildCheckError';
+    this.reviewId = reviewId;
+    this.fileCheck = fileCheck;
+    this.problems = problems;
+  }
+}
 
 interface HaceManifest {
   type?: 'web' | 'video' | 'screenshots';
   entry?: string;
   file?: string;
   exclude?: string[];
+  canvases?: HaceCanvasSpec[];
 }
 
 function loadHaceManifestForStage(
@@ -707,6 +724,8 @@ export async function openHaceReviewForStage(params: {
     page: string;
     files: Array<{ path: string; sha256: string; size: number; base64?: string }>;
   } | null = null;
+  let previewRootDir: string | null = null;
+  let validatedCanvases: HaceCanvasSpec[] = [];
 
   const videoCandidates = deliverables
     .filter((d) => NATIVE_VIDEO_EXTS.has(path.extname(d.name).toLowerCase()))
@@ -814,8 +833,13 @@ export async function openHaceReviewForStage(params: {
           return r && !r.stat.isDirectory() ? r.absPath : null;
         })();
     if (resolvedEntryAbs) {
-      const rootDir = path.dirname(resolvedEntryAbs);
-      const entryPage = path.basename(resolvedEntryAbs);
+      // When hace.json is present, anchor preview root at the folder containing hace.json so nested canvas paths (e.g. ads/300x250.html) stay intact
+      const rootDir =
+        manifestHit && resolvedEntryAbs.startsWith(manifestHit.dirAbs + path.sep)
+          ? manifestHit.dirAbs
+          : path.dirname(resolvedEntryAbs);
+      previewRootDir = rootDir;
+      const entryPage = path.relative(rootDir, resolvedEntryAbs).split(path.sep).join('/');
       const previewFiles: Array<{ path: string; sha256: string; size: number; base64?: string }> = [];
       const seenPaths = new Set<string>();
       const collectedPaths: Array<{ abs: string; relPosix: string; priority: number; size: number }> = [];
@@ -904,6 +928,41 @@ export async function openHaceReviewForStage(params: {
           page: entryPage,
           files: previewFiles,
         };
+        if (Array.isArray(manifest?.canvases) && manifest.canvases.length > 0) {
+          const seenPairs = new Set<string>();
+          for (const raw of manifest.canvases) {
+            if (validatedCanvases.length >= 2000) break;
+            const pageId = String(raw?.page_id || '').trim();
+            const canvasId = String(raw?.canvas_id || '').trim();
+            const title = cleanOneLine(String(raw?.title || ''), 200);
+            const file = String(raw?.file || '')
+              .replace(/\\/g, '/')
+              .replace(/^\.\//, '')
+              .trim();
+            const width = Math.round(Number(raw?.width));
+            const heightRaw = raw?.height !== undefined && raw?.height !== null ? Math.round(Number(raw?.height)) : undefined;
+            if (!CANVAS_ID_RE.test(pageId) || !CANVAS_ID_RE.test(canvasId) || !title) continue;
+            if (!file || !seenPaths.has(file) || !HTML_EXTS.has(path.extname(file).toLowerCase())) continue;
+            if (!Number.isFinite(width) || width < 1 || width > 16384) continue;
+            const pairKey = `${pageId}/${canvasId}`;
+            if (seenPairs.has(pairKey)) continue;
+            seenPairs.add(pairKey);
+            const spec: HaceCanvasSpec = {
+              page_id: pageId,
+              canvas_id: canvasId,
+              title,
+              file,
+              width,
+            };
+            if (raw.page_title && String(raw.page_title).trim()) {
+              spec.page_title = cleanOneLine(String(raw.page_title), 200);
+            }
+            if (heightRaw !== undefined && Number.isFinite(heightRaw) && heightRaw >= 1 && heightRaw <= 16384) {
+              spec.height = heightRaw;
+            }
+            validatedCanvases.push(spec);
+          }
+        }
       }
     }
   }
@@ -1097,6 +1156,10 @@ export async function openHaceReviewForStage(params: {
   };
   if (preview) {
     body.preview = preview;
+    body.on_missing = 'block';
+    if (validatedCanvases.length > 0) {
+      body.canvases = validatedCanvases;
+    }
   } else if (nativeVideoUpload) {
     body.preview_omitted =
       'Native video review — watch and leave frame-accurate comments directly on the video timeline.';
@@ -1138,6 +1201,8 @@ export async function openHaceReviewForStage(params: {
 
   const created = JSON.parse(createText) as {
     review_id: string;
+    status?: string;
+    file_check?: HaceFileCheck;
     links: HaceReviewLink[];
     upload_urls: Array<{ sha256: string; url: string }>;
     upload?: {
@@ -1149,9 +1214,11 @@ export async function openHaceReviewForStage(params: {
   };
 
   let status: HaceReviewRecord['status'] =
-    (created.upload_urls && created.upload_urls.length > 0) || created.upload
+    (created.status as HaceReviewRecord['status'] | undefined) ||
+    ((created.upload_urls && created.upload_urls.length > 0) || created.upload
       ? 'uploading'
-      : 'open';
+      : 'open');
+  let fileCheck: HaceFileCheck | null = created.file_check || null;
 
   // Upload any non-inline files via PUT /v1/reviews/{id}/files/{sha256}
   for (const up of created.upload_urls || []) {
@@ -1175,8 +1242,15 @@ export async function openHaceReviewForStage(params: {
       );
     }
     try {
-      const putJson = JSON.parse(putText) as { files_complete?: boolean };
-      if (putJson.files_complete && !created.upload) {
+      const putJson = JSON.parse(putText) as {
+        status?: string;
+        files_complete?: boolean;
+        file_check?: HaceFileCheck;
+      };
+      if (putJson.file_check) fileCheck = putJson.file_check;
+      if (putJson.status) {
+        status = putJson.status as HaceReviewRecord['status'];
+      } else if (putJson.files_complete && !created.upload) {
         status = 'open';
       }
     } catch {
@@ -1193,6 +1267,133 @@ export async function openHaceReviewForStage(params: {
       absPath: nativeVideoUpload.absPath,
       fileSize: nativeVideoUpload.size,
     });
+  }
+
+  // For HTML previews, fetch review state if file_check wasn't included yet, try uploading local missing files once,
+  // and block/cancel before sending any reviewer links if file_check reports missing, external, root/outside, or identical files.
+  if (preview) {
+    const pollCheck = async (): Promise<void> => {
+      const checkRes = await fetch(`${creds.base_url}/v1/reviews/${created.review_id}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+          'User-Agent': USER_AGENT,
+        },
+      });
+      if (checkRes.ok) {
+        try {
+          const checkJson = JSON.parse(await checkRes.text()) as {
+            status?: string;
+            file_check?: HaceFileCheck;
+          };
+          if (checkJson.status) status = checkJson.status as HaceReviewRecord['status'];
+          if (checkJson.file_check) fileCheck = checkJson.file_check;
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    if (!fileCheck || status === 'uploading') {
+      await pollCheck();
+    }
+
+    // Auto-supply genuinely missing local files that exist inside previewRootDir via POST /v1/reviews/{id}/files
+    if (
+      status === 'needs_files' &&
+      previewRootDir &&
+      Array.isArray(fileCheck?.missing) &&
+      fileCheck.missing.length > 0
+    ) {
+      const extraMeta: Array<{ path: string; sha256: string; size: number }> = [];
+      const extraBufs = new Map<string, Buffer>();
+      for (const m of fileCheck.missing) {
+        if (m.kind && m.kind !== 'missing') continue;
+        const rel = String(m.path || '').replace(/\\/g, '/').replace(/^\.\//, '');
+        if (!isValidPreviewRelPath(rel)) continue;
+        const abs = path.resolve(previewRootDir, rel);
+        if (!abs.startsWith(previewRootDir + path.sep) || !fs.existsSync(abs)) continue;
+        try {
+          const st = fs.statSync(abs);
+          if (!st.isFile() || st.size <= 0 || st.size > MAX_SINGLE_FILE_BYTES) continue;
+          if (totalUniqueBytes + st.size > MAX_TOTAL_REVIEW_BYTES) continue;
+          const buf = fs.readFileSync(abs);
+          const sha = crypto.createHash('sha256').update(buf).digest('hex');
+          totalUniqueBytes += buf.length;
+          extraMeta.push({ path: rel, sha256: sha, size: buf.length });
+          extraBufs.set(sha, buf);
+        } catch {
+          // skip
+        }
+      }
+      if (extraMeta.length > 0) {
+        const addRes = await fetch(`${creds.base_url}/v1/reviews/${created.review_id}/files`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${creds.token}`,
+            'Content-Type': 'application/json',
+            'User-Agent': USER_AGENT,
+          },
+          body: JSON.stringify({ files: extraMeta }),
+        });
+        if (addRes.ok) {
+          const addJson = JSON.parse(await addRes.text()) as {
+            status?: string;
+            file_check?: HaceFileCheck;
+            upload_urls?: Array<{ sha256: string; url: string }>;
+          };
+          if (addJson.status) status = addJson.status as HaceReviewRecord['status'];
+          if (addJson.file_check) fileCheck = addJson.file_check;
+          for (const up of addJson.upload_urls || []) {
+            const buf = extraBufs.get(up.sha256);
+            if (!buf) continue;
+            const uploadUrl = up.url.startsWith('http') ? up.url : `${creds.base_url}${up.url}`;
+            const putRes = await fetch(uploadUrl, {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${creds.token}`,
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(buf.length),
+                'User-Agent': USER_AGENT,
+              },
+              body: new Uint8Array(buf),
+            });
+            if (putRes.ok) {
+              try {
+                const pj = JSON.parse(await putRes.text()) as {
+                  status?: string;
+                  file_check?: HaceFileCheck;
+                };
+                if (pj.status) status = pj.status as HaceReviewRecord['status'];
+                if (pj.file_check) fileCheck = pj.file_check;
+              } catch {
+                // ignore
+              }
+            }
+          }
+          await pollCheck();
+        }
+      }
+    }
+
+    const problems = collectHaceFileCheckProblems(status, fileCheck);
+    if (problems.length > 0 || status !== 'open') {
+      const reason = `Blocked before opening due to Hace file_check: ${problems.join('; ') || `status=${status}`}`;
+      try {
+        await fetch(`${creds.base_url}/v1/reviews/${created.review_id}/cancel`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${creds.token}`,
+            'Content-Type': 'application/json',
+            'User-Agent': USER_AGENT,
+          },
+          body: JSON.stringify({ reason: reason.slice(0, 400) }),
+        });
+      } catch {
+        // Non-fatal
+      }
+      throw new HaceBuildCheckError(reason, created.review_id, fileCheck, problems);
+    }
   }
 
   // If there was a still-open prior review in the same mode, cancel it with replaced_by pointing to this new round
@@ -1251,10 +1452,10 @@ export async function fetchHaceReviewStatus(reviewId: string): Promise<{
   const body = JSON.parse(text) as { status?: string; payload?: string; sig?: string };
   const status = String(body.status || '');
 
-  if (status === 'uploading' || status === 'open') {
+  if (status === 'uploading' || status === 'needs_files' || status === 'open') {
     const updated =
       status !== existing.status
-        ? updateHaceReview(existing.id, { status: status as 'uploading' | 'open' })!
+        ? updateHaceReview(existing.id, { status: status as 'uploading' | 'needs_files' | 'open' })!
         : existing;
     return { record: updated, justBecameTerminal: false };
   }
@@ -1413,6 +1614,58 @@ export async function uploadHaceVideoParts(params: {
   return 'open';
 }
 
+export function collectHaceFileCheckProblems(
+  status: string,
+  fileCheck: HaceFileCheck | null | undefined
+): string[] {
+  const problems: string[] = [];
+  if (fileCheck?.same_as_previous === true) {
+    problems.push('New round has the exact same files as the previous round (same_as_previous: true)');
+  }
+  for (const ext of fileCheck?.external || []) {
+    const by = Array.isArray(ext.used_by) && ext.used_by.length > 0 ? ` (used by ${ext.used_by.join(', ')})` : '';
+    problems.push(`Blocked external URL: ${ext.url}${by}`);
+  }
+  for (const m of fileCheck?.missing || []) {
+    const by = Array.isArray(m.used_by) && m.used_by.length > 0 ? ` (used by ${m.used_by.join(', ')})` : '';
+    if (m.kind === 'root') {
+      problems.push(`Root-relative path starting with "/": ${m.path}${by} — use a relative path instead`);
+    } else if (m.kind === 'outside') {
+      problems.push(`Path leaves preview folder: ${m.path}${by}`);
+    } else if (m.kind === 'case') {
+      problems.push(`Case mismatch: ${m.path}${m.actual ? ` (actual file: ${m.actual})` : ''}${by}`);
+    } else {
+      problems.push(`Missing file: ${m.path}${by}`);
+    }
+  }
+  if (status === 'needs_files' && problems.length === 0) {
+    problems.push('Review held in needs_files status');
+  }
+  return problems;
+}
+
+/** Explicit human-approved override: opens a `needs_files` review with allow_missing: true. */
+export async function openHaceReviewAllowMissing(reviewId: string): Promise<HaceReviewRecord> {
+  const existing = getHaceReview(reviewId);
+  if (!existing) throw new Error(`Hace review '${reviewId}' not found.`);
+  const creds = getHaceCreds(existing.mode);
+  if (!creds) throw new Error(`Hace (${existing.mode}) credentials missing.`);
+  const res = await fetch(`${creds.base_url}/v1/reviews/${existing.id}/open`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${creds.token}`,
+      'Content-Type': 'application/json',
+      'User-Agent': USER_AGENT,
+    },
+    body: JSON.stringify({ allow_missing: true }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Hace open(allow_missing) failed (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  }
+  return updateHaceReview(existing.id, { status: 'open' })!;
+}
+
 export function formatHacePin(pin: HaceReviewComment['pin']): string {
   if (!pin) return 'general';
   if ('element' in pin) return `element "${pin.element}"`;
@@ -1463,7 +1716,19 @@ export function formatHaceCommentLocation(comment: HaceReviewComment): string {
     }
     return extras.join(' · ');
   }
-  return formatHacePin(comment.pin);
+  const parts: string[] = [];
+  if (comment.canvas?.file) {
+    if (comment.canvas.page_id && comment.canvas.canvas_id) {
+      parts.push(`board ${comment.canvas.page_id}/${comment.canvas.canvas_id} (${comment.canvas.file})`);
+    } else {
+      parts.push(`page ${comment.canvas.file}`);
+    }
+  }
+  if (typeof comment.viewport_width === 'number' && comment.viewport_width > 0) {
+    parts.push(`${comment.viewport_width}px`);
+  }
+  parts.push(formatHacePin(comment.pin));
+  return parts.join(' · ');
 }
 
 export function formatHaceChangesFeedback(review: HaceReviewRecord): string {
