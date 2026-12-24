@@ -999,7 +999,7 @@ function runTask(msg) {
     }
   } else {
     bin = resolveBin('claude', env);
-    const useChrome = Boolean(
+    const useChrome = !ctx.skipChrome && Boolean(
       ctx.useChrome ||
       (Array.isArray(msg.resourceLocks) && msg.resourceLocks.includes('chrome')) ||
       config.chromeEnabled
@@ -1017,6 +1017,15 @@ function runTask(msg) {
       args.push('--chrome');
       // Claude in Chrome requires OAuth login; unset API key if inherited so the connector loads
       delete env.ANTHROPIC_API_KEY;
+    }
+    if (Array.isArray(ctx.builtinTools)) {
+      args.push('--tools', ctx.builtinTools.join(','));
+    }
+    if (Array.isArray(ctx.allowedTools) && ctx.allowedTools.length > 0) {
+      args.push('--allowedTools', ctx.allowedTools.join(','));
+    }
+    if (Array.isArray(ctx.disallowedTools) && ctx.disallowedTools.length > 0) {
+      args.push('--disallowedTools', ctx.disallowedTools.join(','));
     }
     const mArg = normalizeClaudeModel(model);
     if (mArg) args.push('--model', mArg);
@@ -3521,7 +3530,7 @@ def _run_task_locked(ws, msg):
             args += ["-p", ""]
     else:
         bin_path = resolve_bin("claude", env)
-        use_chrome = bool(
+        use_chrome = (not bool(ctx.get("skipChrome"))) and bool(
             ctx.get("useChrome")
             or ("chrome" in (msg.get("resourceLocks") or []))
             or CONFIG.get("chromeEnabled")
@@ -3530,6 +3539,12 @@ def _run_task_locked(ws, msg):
         if use_chrome:
             args.append("--chrome")
             env.pop("ANTHROPIC_API_KEY", None)
+        if isinstance(ctx.get("builtinTools"), list):
+            args += ["--tools", ",".join(str(x) for x in ctx.get("builtinTools"))]
+        if isinstance(ctx.get("allowedTools"), list) and len(ctx.get("allowedTools")) > 0:
+            args += ["--allowedTools", ",".join(str(x) for x in ctx.get("allowedTools"))]
+        if isinstance(ctx.get("disallowedTools"), list) and len(ctx.get("disallowedTools")) > 0:
+            args += ["--disallowedTools", ",".join(str(x) for x in ctx.get("disallowedTools"))]
         m_arg = normalize_claude_model(model)
         if m_arg:
             args += ["--model", m_arg]

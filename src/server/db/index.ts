@@ -37,6 +37,12 @@ import type {
   StudioDriveSyncMode,
   AgentBackupStatus,
   HubBackupSnapshot,
+  RoutineApprovalMode,
+  RoutineDecisionPayload,
+  RoutineRecord,
+  RoutineRunKind,
+  RoutineRunRecord,
+  RoutineRunStatus,
   StudioRule,
   TemplateStageSpec,
   TurnStatus,
@@ -419,6 +425,54 @@ export function initDb(): void {
       sha256 TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS agent_routines (
+      id TEXT PRIMARY KEY,
+      slug TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      skill_path TEXT,
+      timezone TEXT NOT NULL DEFAULT 'America/Denver',
+      days_of_week TEXT NOT NULL DEFAULT '[0,1,2,3,4,5,6]',
+      times_hhmm TEXT NOT NULL DEFAULT '["09:00"]',
+      start_date TEXT,
+      resource_locks TEXT NOT NULL DEFAULT '[]',
+      builtin_tools TEXT,
+      allowed_tools TEXT,
+      disallowed_tools TEXT,
+      approval_mode TEXT NOT NULL DEFAULT 'none',
+      allow_side_effect_retry INTEGER NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      last_run_at TEXT,
+      last_status TEXT,
+      last_summary TEXT,
+      next_run_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_agent_routines_enabled ON agent_routines(enabled, next_run_at);
+
+    CREATE TABLE IF NOT EXISTS routine_runs (
+      id TEXT PRIMARY KEY,
+      routine_id TEXT NOT NULL REFERENCES agent_routines(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'scheduled',
+      scheduled_for TEXT,
+      status TEXT NOT NULL DEFAULT 'running',
+      summary TEXT NOT NULL DEFAULT '',
+      raw_output TEXT NOT NULL DEFAULT '',
+      decision_payload TEXT,
+      needs_you_item_id TEXT,
+      parent_run_id TEXT,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      error TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_routine_runs_routine ON routine_runs(routine_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_routine_runs_slot ON routine_runs(routine_id, scheduled_for);
   `);
 
   runColumnMigrations();
@@ -3927,4 +3981,376 @@ export function listHubBackupSnapshots(limit = 15): HubBackupSnapshot[] {
     sha256: String(r.sha256),
     created_at: String(r.created_at),
   }));
+}
+
+// ---------- Recurring Agent Routines ----------
+
+function rowToRoutine(row: Record<string, unknown>): RoutineRecord {
+  const parseStrArr = (raw: unknown): string[] | null => {
+    if (raw === null || raw === undefined || raw === '') return null;
+    try {
+      const parsed = JSON.parse(String(raw));
+      return Array.isArray(parsed) ? parsed.map(String) : null;
+    } catch {
+      return null;
+    }
+  };
+  let days: number[] = [0, 1, 2, 3, 4, 5, 6];
+  try {
+    const parsed = JSON.parse(String(row.days_of_week || '[]'));
+    if (Array.isArray(parsed)) {
+      days = parsed.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n <= 6);
+    }
+  } catch {
+    // keep default
+  }
+  const times = parseStrArr(row.times_hhmm) || ['09:00'];
+  const locks = parseStrArr(row.resource_locks) || [];
+  return {
+    id: String(row.id),
+    slug: String(row.slug),
+    name: String(row.name),
+    agent_id: String(row.agent_id),
+    prompt: String(row.prompt || ''),
+    skill_path: row.skill_path ? String(row.skill_path) : null,
+    timezone: String(row.timezone || 'America/Denver'),
+    days_of_week: days,
+    times_hhmm: times,
+    start_date: row.start_date ? String(row.start_date) : null,
+    resource_locks: locks,
+    builtin_tools: parseStrArr(row.builtin_tools),
+    allowed_tools: parseStrArr(row.allowed_tools),
+    disallowed_tools: parseStrArr(row.disallowed_tools),
+    approval_mode: row.approval_mode === 'digest_followup' ? 'digest_followup' : 'none',
+    allow_side_effect_retry: Boolean(row.allow_side_effect_retry),
+    enabled: Boolean(row.enabled),
+    last_run_at: row.last_run_at ? String(row.last_run_at) : null,
+    last_status: row.last_status ? (String(row.last_status) as RoutineRunStatus) : null,
+    last_summary: row.last_summary ? String(row.last_summary) : null,
+    next_run_at: row.next_run_at ? String(row.next_run_at) : null,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function rowToRoutineRun(row: Record<string, unknown>): RoutineRunRecord {
+  let decisionPayload: RoutineDecisionPayload | null = null;
+  if (row.decision_payload) {
+    try {
+      decisionPayload = JSON.parse(String(row.decision_payload)) as RoutineDecisionPayload;
+    } catch {
+      decisionPayload = null;
+    }
+  }
+  return {
+    id: String(row.id),
+    routine_id: String(row.routine_id),
+    agent_id: String(row.agent_id),
+    kind: String(row.kind || 'scheduled') as RoutineRunKind,
+    scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
+    status: String(row.status || 'running') as RoutineRunStatus,
+    summary: String(row.summary || ''),
+    raw_output: String(row.raw_output || ''),
+    decision_payload: decisionPayload,
+    needs_you_item_id: row.needs_you_item_id ? String(row.needs_you_item_id) : null,
+    parent_run_id: row.parent_run_id ? String(row.parent_run_id) : null,
+    started_at: String(row.started_at),
+    finished_at: row.finished_at ? String(row.finished_at) : null,
+    error: row.error ? String(row.error) : null,
+  };
+}
+
+export function listRoutines(): RoutineRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM agent_routines ORDER BY enabled DESC, name ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(rowToRoutine);
+}
+
+export function getRoutine(id: string): RoutineRecord | null {
+  const row = db
+    .prepare('SELECT * FROM agent_routines WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? rowToRoutine(row) : null;
+}
+
+export function getRoutineBySlug(slug: string): RoutineRecord | null {
+  const row = db
+    .prepare('SELECT * FROM agent_routines WHERE slug = ?')
+    .get(slug.trim().toLowerCase()) as Record<string, unknown> | undefined;
+  return row ? rowToRoutine(row) : null;
+}
+
+export function createRoutine(input: {
+  slug: string;
+  name: string;
+  agent_id: string;
+  prompt: string;
+  skill_path?: string | null;
+  timezone?: string;
+  days_of_week: number[];
+  times_hhmm: string[];
+  start_date?: string | null;
+  resource_locks?: string[];
+  builtin_tools?: string[] | null;
+  allowed_tools?: string[] | null;
+  disallowed_tools?: string[] | null;
+  approval_mode?: RoutineApprovalMode;
+  allow_side_effect_retry?: boolean;
+  enabled?: boolean;
+  next_run_at?: string | null;
+}): RoutineRecord {
+  const id = makeId('rtn');
+  const now = nowIso();
+  const slug = input.slug
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  db.prepare(
+    `INSERT INTO agent_routines (
+      id, slug, name, agent_id, prompt, skill_path, timezone, days_of_week, times_hhmm,
+      start_date, resource_locks, builtin_tools, allowed_tools, disallowed_tools,
+      approval_mode, allow_side_effect_retry, enabled, next_run_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    slug || id,
+    input.name.trim(),
+    input.agent_id.trim().toLowerCase(),
+    input.prompt,
+    input.skill_path ? input.skill_path.trim() : null,
+    input.timezone || 'America/Denver',
+    JSON.stringify(input.days_of_week),
+    JSON.stringify(input.times_hhmm),
+    input.start_date ? input.start_date.trim() : null,
+    JSON.stringify(input.resource_locks || []),
+    input.builtin_tools ? JSON.stringify(input.builtin_tools) : null,
+    input.allowed_tools ? JSON.stringify(input.allowed_tools) : null,
+    input.disallowed_tools ? JSON.stringify(input.disallowed_tools) : null,
+    input.approval_mode || 'none',
+    input.allow_side_effect_retry ? 1 : 0,
+    input.enabled ? 1 : 0,
+    input.next_run_at ?? null,
+    now,
+    now
+  );
+  return getRoutine(id)!;
+}
+
+export function updateRoutine(
+  id: string,
+  patch: Partial<{
+    name: string;
+    agent_id: string;
+    prompt: string;
+    skill_path: string | null;
+    timezone: string;
+    days_of_week: number[];
+    times_hhmm: string[];
+    start_date: string | null;
+    resource_locks: string[];
+    builtin_tools: string[] | null;
+    allowed_tools: string[] | null;
+    disallowed_tools: string[] | null;
+    approval_mode: RoutineApprovalMode;
+    allow_side_effect_retry: boolean;
+    enabled: boolean;
+    last_run_at: string | null;
+    last_status: RoutineRunStatus | null;
+    last_summary: string | null;
+    next_run_at: string | null;
+  }>
+): RoutineRecord | null {
+  const existing = getRoutine(id);
+  if (!existing) return null;
+  const next = {
+    name: patch.name !== undefined ? patch.name.trim() : existing.name,
+    agent_id: patch.agent_id !== undefined ? patch.agent_id.trim().toLowerCase() : existing.agent_id,
+    prompt: patch.prompt !== undefined ? patch.prompt : existing.prompt,
+    skill_path: patch.skill_path !== undefined ? patch.skill_path : existing.skill_path,
+    timezone: patch.timezone !== undefined ? patch.timezone : existing.timezone,
+    days_of_week: patch.days_of_week !== undefined ? patch.days_of_week : existing.days_of_week,
+    times_hhmm: patch.times_hhmm !== undefined ? patch.times_hhmm : existing.times_hhmm,
+    start_date: patch.start_date !== undefined ? patch.start_date : existing.start_date,
+    resource_locks: patch.resource_locks !== undefined ? patch.resource_locks : existing.resource_locks,
+    builtin_tools: patch.builtin_tools !== undefined ? patch.builtin_tools : existing.builtin_tools,
+    allowed_tools: patch.allowed_tools !== undefined ? patch.allowed_tools : existing.allowed_tools,
+    disallowed_tools: patch.disallowed_tools !== undefined ? patch.disallowed_tools : existing.disallowed_tools,
+    approval_mode: patch.approval_mode !== undefined ? patch.approval_mode : existing.approval_mode,
+    allow_side_effect_retry:
+      patch.allow_side_effect_retry !== undefined
+        ? patch.allow_side_effect_retry
+        : existing.allow_side_effect_retry,
+    enabled: patch.enabled !== undefined ? patch.enabled : existing.enabled,
+    last_run_at: patch.last_run_at !== undefined ? patch.last_run_at : existing.last_run_at,
+    last_status: patch.last_status !== undefined ? patch.last_status : existing.last_status,
+    last_summary: patch.last_summary !== undefined ? patch.last_summary : existing.last_summary,
+    next_run_at: patch.next_run_at !== undefined ? patch.next_run_at : existing.next_run_at,
+  };
+  db.prepare(
+    `UPDATE agent_routines SET
+      name = ?, agent_id = ?, prompt = ?, skill_path = ?, timezone = ?,
+      days_of_week = ?, times_hhmm = ?, start_date = ?, resource_locks = ?,
+      builtin_tools = ?, allowed_tools = ?, disallowed_tools = ?,
+      approval_mode = ?, allow_side_effect_retry = ?, enabled = ?,
+      last_run_at = ?, last_status = ?, last_summary = ?, next_run_at = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(
+    next.name,
+    next.agent_id,
+    next.prompt,
+    next.skill_path,
+    next.timezone,
+    JSON.stringify(next.days_of_week),
+    JSON.stringify(next.times_hhmm),
+    next.start_date,
+    JSON.stringify(next.resource_locks),
+    next.builtin_tools ? JSON.stringify(next.builtin_tools) : null,
+    next.allowed_tools ? JSON.stringify(next.allowed_tools) : null,
+    next.disallowed_tools ? JSON.stringify(next.disallowed_tools) : null,
+    next.approval_mode,
+    next.allow_side_effect_retry ? 1 : 0,
+    next.enabled ? 1 : 0,
+    next.last_run_at,
+    next.last_status,
+    next.last_summary,
+    next.next_run_at,
+    nowIso(),
+    id
+  );
+  return getRoutine(id);
+}
+
+export function deleteRoutine(id: string): boolean {
+  const res = db.prepare('DELETE FROM agent_routines WHERE id = ?').run(id);
+  return Number(res.changes || 0) > 0;
+}
+
+export function listRoutineRuns(routineId?: string, limit = 40): RoutineRunRecord[] {
+  const lim = Math.max(1, Math.min(200, limit));
+  const rows = routineId
+    ? (db
+        .prepare('SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY started_at DESC LIMIT ?')
+        .all(routineId, lim) as Record<string, unknown>[])
+    : (db
+        .prepare('SELECT * FROM routine_runs ORDER BY started_at DESC LIMIT ?')
+        .all(lim) as Record<string, unknown>[]);
+  return rows.map(rowToRoutineRun);
+}
+
+export function getRoutineRun(id: string): RoutineRunRecord | null {
+  const row = db
+    .prepare('SELECT * FROM routine_runs WHERE id = ?')
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? rowToRoutineRun(row) : null;
+}
+
+export function hasRunningRoutineRun(routineId: string): boolean {
+  const row = db
+    .prepare("SELECT id FROM routine_runs WHERE routine_id = ? AND status = 'running' LIMIT 1")
+    .get(routineId);
+  return Boolean(row);
+}
+
+export function hasRoutineRunForSlot(routineId: string, scheduledFor: string): boolean {
+  const row = db
+    .prepare('SELECT id FROM routine_runs WHERE routine_id = ? AND scheduled_for = ? LIMIT 1')
+    .get(routineId, scheduledFor);
+  return Boolean(row);
+}
+
+export function createRoutineRun(input: {
+  routine_id: string;
+  agent_id: string;
+  kind: RoutineRunKind;
+  scheduled_for?: string | null;
+  status?: RoutineRunStatus;
+  summary?: string;
+  parent_run_id?: string | null;
+  error?: string | null;
+  finished_at?: string | null;
+}): RoutineRunRecord {
+  const id = makeId('rrun');
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO routine_runs (
+      id, routine_id, agent_id, kind, scheduled_for, status, summary, raw_output,
+      decision_payload, needs_you_item_id, parent_run_id, started_at, finished_at, error
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, NULL, ?, ?, ?, ?)`
+  ).run(
+    id,
+    input.routine_id,
+    input.agent_id,
+    input.kind,
+    input.scheduled_for ?? null,
+    input.status || 'running',
+    input.summary || '',
+    input.parent_run_id ?? null,
+    now,
+    input.finished_at ?? null,
+    input.error ?? null
+  );
+  return getRoutineRun(id)!;
+}
+
+export function updateRoutineRun(
+  id: string,
+  patch: Partial<{
+    status: RoutineRunStatus;
+    summary: string;
+    raw_output: string;
+    decision_payload: RoutineDecisionPayload | null;
+    needs_you_item_id: string | null;
+    finished_at: string | null;
+    error: string | null;
+  }>
+): RoutineRunRecord | null {
+  const existing = getRoutineRun(id);
+  if (!existing) return null;
+  const next = {
+    status: patch.status !== undefined ? patch.status : existing.status,
+    summary: patch.summary !== undefined ? patch.summary : existing.summary,
+    raw_output: patch.raw_output !== undefined ? patch.raw_output : existing.raw_output,
+    decision_payload:
+      patch.decision_payload !== undefined ? patch.decision_payload : existing.decision_payload,
+    needs_you_item_id:
+      patch.needs_you_item_id !== undefined ? patch.needs_you_item_id : existing.needs_you_item_id,
+    finished_at: patch.finished_at !== undefined ? patch.finished_at : existing.finished_at,
+    error: patch.error !== undefined ? patch.error : existing.error,
+  };
+  db.prepare(
+    `UPDATE routine_runs SET
+      status = ?, summary = ?, raw_output = ?, decision_payload = ?,
+      needs_you_item_id = ?, finished_at = ?, error = ?
+     WHERE id = ?`
+  ).run(
+    next.status,
+    next.summary,
+    next.raw_output,
+    next.decision_payload ? JSON.stringify(next.decision_payload) : null,
+    next.needs_you_item_id,
+    next.finished_at,
+    next.error,
+    id
+  );
+  return getRoutineRun(id);
+}
+
+export function failInterruptedRoutineRuns(): number {
+  const now = nowIso();
+  const running = db
+    .prepare("SELECT id, routine_id FROM routine_runs WHERE status = 'running'")
+    .all() as Array<{ id: string; routine_id: string }>;
+  if (running.length === 0) return 0;
+  const msg = 'Interrupted by Relay restart. Not auto-retried to prevent duplicate actions.';
+  for (const r of running) {
+    db.prepare(
+      "UPDATE routine_runs SET status = 'failed', error = ?, summary = ?, finished_at = ? WHERE id = ?"
+    ).run(msg, msg, now, r.id);
+    db.prepare(
+      "UPDATE agent_routines SET last_status = 'failed', last_summary = ?, updated_at = ? WHERE id = ?"
+    ).run(msg, now, r.routine_id);
+  }
+  return running.length;
 }

@@ -33,8 +33,9 @@ import type {
   UsageAnalyticsReport,
 } from '@shared/types';
 import { api } from '../lib/api';
+import { RoutinesPanel } from './RoutinesPanel';
 
-type StudioSubTab = 'digest' | 'rules' | 'templates' | 'usage' | 'drive' | 'gateway';
+type StudioSubTab = 'digest' | 'rules' | 'routines' | 'templates' | 'usage' | 'drive' | 'gateway';
 
 interface StudioViewProps {
   projects: ProjectWithStages[];
@@ -373,6 +374,7 @@ export function StudioView({
   }> = [
     { id: 'digest', label: 'Digest', icon: Clock },
     { id: 'rules', label: 'Rules & Facts', icon: BookOpen, badge: rulesBadgeCount || undefined },
+    { id: 'routines', label: 'Routines', icon: Calendar },
     { id: 'templates', label: 'Templates & Schedules', icon: Layers },
     { id: 'usage', label: 'Usage & Spend', icon: TrendingUp },
     { id: 'drive', label: 'Studio Drive (R2)', icon: HardDrive },
@@ -2296,6 +2298,10 @@ export function StudioView({
                 )}
               </div>
             </div>
+          )}
+
+          {subTab === 'routines' && (
+            <RoutinesPanel onOpenNeedsYouItem={onOpenNeedsYouItem} onNotify={onNotify} />
           )}
         </div>
       </div>

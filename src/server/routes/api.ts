@@ -13,6 +13,7 @@ import {
   createPairingCode,
   createProjectSchedule,
   createProjectTemplate,
+  createRoutine,
   createStudioRule,
   createTemplateFromProject,
   deleteAgent,
@@ -20,6 +21,7 @@ import {
   deleteProject,
   deleteProjectSchedule,
   deleteProjectTemplate,
+  deleteRoutine,
   deleteStage,
   deleteStudioRule,
   getAgent,
@@ -27,6 +29,8 @@ import {
   getProjectSchedule,
   getProjectTemplate,
   getProjectWithStages,
+  getRoutine,
+  getRoutineBySlug,
   getSettings,
   getStage,
   getStudioRule,
@@ -42,6 +46,8 @@ import {
   listProjectSchedules,
   listProjectTemplates,
   listProjects,
+  listRoutineRuns,
+  listRoutines,
   listStages,
   listStudioRules,
   makeId,
@@ -54,11 +60,16 @@ import {
   updateProject,
   updateProjectSchedule,
   updateProjectTemplate,
+  updateRoutine,
   updateSettings,
   updateStage,
   updateStudioRule,
   withdrawItem,
 } from '../db/index.js';
+import {
+  computeNextRoutineRun,
+  launchRoutineRun,
+} from '../services/routines.js';
 import {
   applyHaceReviewPoll,
   approveMetaProposal,
@@ -1240,6 +1251,191 @@ apiRouter.delete('/schedules/:id', (req, res) => {
   }
   deleteProjectSchedule(String(req.params.id));
   res.json({ ok: true });
+});
+
+// ---------- Recurring Agent Routines ----------
+
+apiRouter.get('/routines', (_req, res) => {
+  const routines = listRoutines();
+  const recentRuns = listRoutineRuns(undefined, 80);
+  res.json({ routines, recent_runs: recentRuns });
+});
+
+apiRouter.post('/routines', (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  const agent_id = String(req.body?.agent_id || '').trim().toLowerCase();
+  const prompt = String(req.body?.prompt || '').trim();
+  const skill_path = typeof req.body?.skill_path === 'string' && req.body.skill_path.trim()
+    ? req.body.skill_path.trim()
+    : null;
+  if (!name || !agent_id || (!prompt && !skill_path)) {
+    res.status(400).json({ error: 'name, agent_id, and prompt (or skill_path) are required.' });
+    return;
+  }
+  if (!getAgent(agent_id)) {
+    res.status(404).json({ error: `Agent "${agent_id}" not found.` });
+    return;
+  }
+  const slug = String(req.body?.slug || name)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (slug && getRoutineBySlug(slug)) {
+    res.status(409).json({ error: `Routine slug "${slug}" already exists.` });
+    return;
+  }
+  const timezone = typeof req.body?.timezone === 'string' && req.body.timezone.trim()
+    ? req.body.timezone.trim()
+    : 'America/Denver';
+  const days_of_week = Array.isArray(req.body?.days_of_week)
+    ? req.body.days_of_week.map(Number).filter((n: number) => Number.isInteger(n) && n >= 0 && n <= 6)
+    : [1, 2, 3, 4, 5];
+  const times_hhmm = Array.isArray(req.body?.times_hhmm)
+    ? req.body.times_hhmm.map((t: unknown) => String(t).trim()).filter((t: string) => /^\d{1,2}:\d{2}$/.test(t))
+    : ['09:00'];
+  const start_date = typeof req.body?.start_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.start_date.trim())
+    ? req.body.start_date.trim()
+    : null;
+  const resource_locks = Array.isArray(req.body?.resource_locks)
+    ? req.body.resource_locks.map((x: unknown) => String(x).trim().toLowerCase()).filter(Boolean)
+    : [];
+  const builtin_tools = Array.isArray(req.body?.builtin_tools)
+    ? req.body.builtin_tools.map(String)
+    : null;
+  const allowed_tools = Array.isArray(req.body?.allowed_tools)
+    ? req.body.allowed_tools.map(String)
+    : null;
+  const disallowed_tools = Array.isArray(req.body?.disallowed_tools)
+    ? req.body.disallowed_tools.map(String)
+    : null;
+  const approval_mode = req.body?.approval_mode === 'digest_followup' ? 'digest_followup' : 'none';
+  const enabled = Boolean(req.body?.enabled);
+  const next_run_at = computeNextRoutineRun(
+    { timezone, days_of_week, times_hhmm, start_date },
+    new Date()
+  );
+  const routine = createRoutine({
+    slug,
+    name,
+    agent_id,
+    prompt,
+    skill_path,
+    timezone,
+    days_of_week,
+    times_hhmm,
+    start_date,
+    resource_locks,
+    builtin_tools,
+    allowed_tools,
+    disallowed_tools,
+    approval_mode,
+    allow_side_effect_retry: Boolean(req.body?.allow_side_effect_retry),
+    enabled,
+    next_run_at,
+  });
+  res.status(201).json({ routine });
+});
+
+apiRouter.patch('/routines/:id', (req, res) => {
+  const existing = getRoutine(String(req.params.id));
+  if (!existing) {
+    res.status(404).json({ error: 'Routine not found' });
+    return;
+  }
+  const body = req.body || {};
+  const patch: Parameters<typeof updateRoutine>[1] = {};
+  if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim();
+  if (typeof body.agent_id === 'string' && body.agent_id.trim()) patch.agent_id = body.agent_id.trim().toLowerCase();
+  if (typeof body.prompt === 'string') patch.prompt = body.prompt;
+  if (body.skill_path !== undefined) patch.skill_path = body.skill_path ? String(body.skill_path).trim() : null;
+  if (typeof body.timezone === 'string' && body.timezone.trim()) patch.timezone = body.timezone.trim();
+  if (Array.isArray(body.days_of_week)) {
+    patch.days_of_week = body.days_of_week.map(Number).filter((n: number) => Number.isInteger(n) && n >= 0 && n <= 6);
+  }
+  if (Array.isArray(body.times_hhmm)) {
+    patch.times_hhmm = body.times_hhmm.map((t: unknown) => String(t).trim()).filter((t: string) => /^\d{1,2}:\d{2}$/.test(t));
+  }
+  if (body.start_date !== undefined) {
+    patch.start_date = typeof body.start_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.start_date.trim())
+      ? body.start_date.trim()
+      : null;
+  }
+  if (Array.isArray(body.resource_locks)) {
+    patch.resource_locks = body.resource_locks.map((x: unknown) => String(x).trim().toLowerCase()).filter(Boolean);
+  }
+  if (body.builtin_tools !== undefined) {
+    patch.builtin_tools = Array.isArray(body.builtin_tools) ? body.builtin_tools.map(String) : null;
+  }
+  if (body.allowed_tools !== undefined) {
+    patch.allowed_tools = Array.isArray(body.allowed_tools) ? body.allowed_tools.map(String) : null;
+  }
+  if (body.disallowed_tools !== undefined) {
+    patch.disallowed_tools = Array.isArray(body.disallowed_tools) ? body.disallowed_tools.map(String) : null;
+  }
+  if (body.approval_mode === 'digest_followup' || body.approval_mode === 'none') {
+    patch.approval_mode = body.approval_mode;
+  }
+  if (typeof body.allow_side_effect_retry === 'boolean') {
+    patch.allow_side_effect_retry = body.allow_side_effect_retry;
+  }
+  if (typeof body.enabled === 'boolean') {
+    patch.enabled = body.enabled;
+  }
+
+  const scheduleChanged =
+    patch.timezone !== undefined ||
+    patch.days_of_week !== undefined ||
+    patch.times_hhmm !== undefined ||
+    patch.start_date !== undefined ||
+    (patch.enabled === true && !existing.enabled);
+
+  if (scheduleChanged) {
+    patch.next_run_at = computeNextRoutineRun(
+      {
+        timezone: patch.timezone ?? existing.timezone,
+        days_of_week: patch.days_of_week ?? existing.days_of_week,
+        times_hhmm: patch.times_hhmm ?? existing.times_hhmm,
+        start_date: patch.start_date !== undefined ? patch.start_date : existing.start_date,
+      },
+      new Date()
+    );
+  }
+
+  const routine = updateRoutine(existing.id, patch);
+  res.json({ routine });
+});
+
+apiRouter.delete('/routines/:id', (req, res) => {
+  if (!getRoutine(String(req.params.id))) {
+    res.status(404).json({ error: 'Routine not found' });
+    return;
+  }
+  deleteRoutine(String(req.params.id));
+  res.json({ ok: true });
+});
+
+apiRouter.get('/routines/:id/runs', (req, res) => {
+  const routine = getRoutine(String(req.params.id));
+  if (!routine) {
+    res.status(404).json({ error: 'Routine not found' });
+    return;
+  }
+  const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 40));
+  res.json({ runs: listRoutineRuns(routine.id, limit) });
+});
+
+apiRouter.post('/routines/:id/run', (req, res) => {
+  const dryRun = Boolean(req.body?.dry_run);
+  const result = launchRoutineRun(String(req.params.id), {
+    kind: dryRun ? 'dry_run' : 'manual',
+    dryRun,
+  });
+  if (!result.ok) {
+    res.status(result.statusCode || 400).json({ error: result.error });
+    return;
+  }
+  res.status(201).json({ run: result.run });
 });
 
 // ---------- Spend, Usage & Retry Analytics + Daily Digest ----------

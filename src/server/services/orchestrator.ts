@@ -3,6 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  expireRoutineDecisionCards,
+  handleRoutineNeedsYouAnswer,
+  initRoutineRunner,
+  sweepDueRoutines,
+} from './routines.js';
+import {
   appendChatTurnEvent,
   appendStageLog,
   attachHaceReviewToItem,
@@ -3844,6 +3850,12 @@ export async function handleNeedsYouAnswer(params: {
     eventBus.publish({ type: 'project.updated', projectId: project.id });
   }
 
+  // Routine card answered from Needs you (Relay or Yueh): decision digest, failed, or missed
+  handleRoutineNeedsYouAnswer(item, {
+    option_id: params.option_id,
+    answer_text: trimmedAnswerText,
+  });
+
   // Weekly Meta-Review card answered from Needs you (Relay or Yueh)
   const metaReview = (item.meta || {}) as { meta_review_proposal_ids?: string[] };
   if (Array.isArray(metaReview.meta_review_proposal_ids) && metaReview.meta_review_proposal_ids.length > 0) {
@@ -6864,11 +6876,14 @@ export async function runDueProjectSchedules(): Promise<string[]> {
 
 export function startScheduleRunner(intervalMs = 60_000): void {
   if (scheduleTimer) return;
+  initRoutineRunner();
   scheduleTimer = setInterval(async () => {
     if (scheduleSweepInFlight) return;
     scheduleSweepInFlight = true;
     try {
       await runDueProjectSchedules();
+      await sweepDueRoutines();
+      expireRoutineDecisionCards();
     } catch (err) {
       console.error('[schedule] Runner error:', (err as Error).message);
     } finally {

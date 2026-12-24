@@ -17,6 +17,9 @@ import type {
   ProjectSchedule,
   ProjectTemplate,
   ProjectWithStages,
+  RoutineApprovalMode,
+  RoutineRecord,
+  RoutineRunRecord,
   ScheduleCadence,
   StageRecord,
   StudioDigest,
@@ -504,6 +507,52 @@ export const api = {
 
   deleteSchedule: (id: string) =>
     req<{ ok: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
+
+  // Recurring Agent Routines
+  listAgents: () => req<{ agents: AgentRecord[] }>('/api/agents'),
+
+  listRoutines: () =>
+    req<{ routines: RoutineRecord[]; recent_runs: RoutineRunRecord[] }>('/api/routines'),
+
+  createRoutine: (body: {
+    slug?: string;
+    name: string;
+    agent_id: string;
+    prompt: string;
+    skill_path?: string | null;
+    timezone?: string;
+    days_of_week: number[];
+    times_hhmm: string[];
+    start_date?: string | null;
+    resource_locks?: string[];
+    builtin_tools?: string[] | null;
+    allowed_tools?: string[] | null;
+    disallowed_tools?: string[] | null;
+    approval_mode?: RoutineApprovalMode;
+    enabled?: boolean;
+  }) =>
+    req<{ routine: RoutineRecord }>('/api/routines', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateRoutine: (id: string, body: Partial<RoutineRecord>) =>
+    req<{ routine: RoutineRecord }>(`/api/routines/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteRoutine: (id: string) =>
+    req<{ ok: boolean }>(`/api/routines/${id}`, { method: 'DELETE' }),
+
+  listRoutineRuns: (id: string, limit = 40) =>
+    req<{ runs: RoutineRunRecord[] }>(`/api/routines/${id}/runs?limit=${limit}`),
+
+  runRoutineNow: (id: string, body?: { dry_run?: boolean }) =>
+    req<{ run: RoutineRunRecord }>(`/api/routines/${id}/run`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
 
   // Usage Analytics & Studio Digest
   getUsageAnalytics: (window: '7d' | '30d' | 'all' = '30d') =>

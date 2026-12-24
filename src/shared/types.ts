@@ -847,3 +847,78 @@ export interface StudioBackupsStatus {
   agents: AgentBackupStatus[];
   hub_snapshots: HubBackupSnapshot[];
 }
+
+// ---------- Recurring Agent Routines ----------
+
+export type RoutineApprovalMode = 'none' | 'digest_followup';
+
+export type RoutineRunKind = 'scheduled' | 'manual' | 'dry_run' | 'catchup' | 'followup';
+
+export type RoutineRunStatus =
+  | 'running'
+  | 'awaiting_decision'
+  | 'completed'
+  | 'failed'
+  | 'missed'
+  | 'skipped';
+
+export interface RoutineDecisionItem {
+  number: number;
+  title?: string;
+  platform?: string;
+  author?: string;
+  link?: string;
+  context?: string;
+  suggested_action?: string;
+  suggested_text?: string;
+}
+
+export interface RoutineDecisionPayload {
+  summary: string;
+  items: RoutineDecisionItem[];
+  markdown?: string;
+  notes?: string;
+}
+
+export interface RoutineRecord {
+  id: string;
+  slug: string;
+  name: string;
+  agent_id: string;
+  prompt: string;
+  skill_path: string | null;
+  timezone: string;
+  days_of_week: number[]; // 0=Sun..6=Sat
+  times_hhmm: string[]; // ["09:40", "14:40"]
+  start_date: string | null; // "YYYY-MM-DD" in timezone
+  resource_locks: string[];
+  builtin_tools: string[] | null;
+  allowed_tools: string[] | null;
+  disallowed_tools: string[] | null;
+  approval_mode: RoutineApprovalMode;
+  allow_side_effect_retry: boolean;
+  enabled: boolean;
+  last_run_at: string | null;
+  last_status: RoutineRunStatus | null;
+  last_summary: string | null;
+  next_run_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RoutineRunRecord {
+  id: string;
+  routine_id: string;
+  agent_id: string;
+  kind: RoutineRunKind;
+  scheduled_for: string | null;
+  status: RoutineRunStatus;
+  summary: string;
+  raw_output: string;
+  decision_payload: RoutineDecisionPayload | null;
+  needs_you_item_id: string | null;
+  parent_run_id: string | null;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+}
