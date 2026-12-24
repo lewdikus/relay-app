@@ -3886,10 +3886,18 @@ export async function handleNeedsYouAnswer(params: {
   }
 
   // Routine card answered from Needs you (Relay or Yueh): decision digest, failed, or missed
-  handleRoutineNeedsYouAnswer(item, {
-    option_id: params.option_id,
-    answer_text: trimmedAnswerText,
-  });
+  if (
+    handleRoutineNeedsYouAnswer(item, {
+      option_id: params.option_id,
+      answer_text: trimmedAnswerText,
+    })
+  ) {
+    return {
+      ok: true,
+      item: getNeedsYouItem(item.id)!,
+      project: item.project_id ? getProjectWithStages(item.project_id) : null,
+    };
+  }
 
   // Weekly Meta-Review card answered from Needs you (Relay or Yueh)
   const metaReview = (item.meta || {}) as { meta_review_proposal_ids?: string[] };
@@ -3903,6 +3911,11 @@ export async function handleNeedsYouAnswer(params: {
         dismissMetaProposal(pid);
       }
     }
+    return {
+      ok: true,
+      item: getNeedsYouItem(item.id)!,
+      project: item.project_id ? getProjectWithStages(item.project_id) : null,
+    };
   }
 
   // Helper computer / agent enrollment approval from Needs you (Relay or Yueh)
@@ -3912,21 +3925,23 @@ export async function handleNeedsYouAnswer(params: {
     agent_id?: string;
     fingerprint?: string;
   };
-  if (
-    helperMeta.helper_enroll_type &&
-    helperMeta.computer_id &&
-    helperMeta.fingerprint &&
-    params.option_id === 'approve'
-  ) {
-    if (helperMeta.helper_enroll_type === 'computer') {
-      helperHubService.approveComputer(helperMeta.computer_id, helperMeta.fingerprint);
-    } else if (helperMeta.helper_enroll_type === 'agent' && helperMeta.agent_id) {
-      helperHubService.approveAgent(
-        helperMeta.computer_id,
-        helperMeta.agent_id,
-        helperMeta.fingerprint
-      );
+  if (helperMeta.helper_enroll_type && helperMeta.computer_id && helperMeta.fingerprint) {
+    if (params.option_id === 'approve') {
+      if (helperMeta.helper_enroll_type === 'computer') {
+        helperHubService.approveComputer(helperMeta.computer_id, helperMeta.fingerprint);
+      } else if (helperMeta.helper_enroll_type === 'agent' && helperMeta.agent_id) {
+        helperHubService.approveAgent(
+          helperMeta.computer_id,
+          helperMeta.agent_id,
+          helperMeta.fingerprint
+        );
+      }
     }
+    return {
+      ok: true,
+      item: getNeedsYouItem(item.id)!,
+      project: item.project_id ? getProjectWithStages(item.project_id) : null,
+    };
   }
 
   // Peer-to-peer delegation ask: Luke approved (or declined) an action request from one agent to another
