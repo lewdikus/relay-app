@@ -19,6 +19,7 @@ export interface LLMRequest {
   effort?: EffortLevel;
   overrideProvider?: AppSettings['default_provider'];
   overrideModel?: string;
+  timeoutMs?: number;
 }
 
 export interface LLMResult {
@@ -215,6 +216,7 @@ function buildSystemWithRoutingSkill(system: string, settings: AppSettings): str
 function normalizeClaudeModelArg(model: string): string | null {
   const m = (model || '').trim().toLowerCase();
   if (!m || m === 'default' || m === 'claude-cli') return null;
+  if (m === 'fable' || m.includes('fable')) return 'fable';
   if (m === 'opus' || m.includes('opus')) return 'opus';
   if (m === 'sonnet' || m.includes('sonnet')) return 'sonnet';
   if (m === 'haiku' || m.includes('haiku')) return 'haiku';
@@ -232,7 +234,8 @@ async function callClaudeCli(
   model: string,
   effort: EffortLevel | undefined,
   system: string,
-  prompt: string
+  prompt: string,
+  timeoutMs = 180_000
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const args = ['--print', '--no-session-persistence', '--tools', ''];
@@ -257,7 +260,7 @@ async function callClaudeCli(
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
       reject(new Error('Claude CLI timed out'));
-    }, 180_000);
+    }, timeoutMs);
 
     child.stdout?.on('data', (d) => {
       stdout += d.toString();
@@ -288,7 +291,8 @@ async function callCodexCli(
   model: string,
   effort: EffortLevel | undefined,
   system: string,
-  prompt: string
+  prompt: string,
+  timeoutMs = 180_000
 ): Promise<string> {
   const tmpFile = path.join(
     os.tmpdir(),
@@ -329,7 +333,7 @@ async function callCodexCli(
         // ignore
       }
       reject(new Error('Codex CLI timed out'));
-    }, 180_000);
+    }, timeoutMs);
 
     child.stdout?.on('data', (d) => {
       stdout += d.toString();
@@ -378,7 +382,8 @@ async function callGeminiCli(
   model: string,
   effort: EffortLevel | undefined,
   system: string,
-  prompt: string
+  prompt: string,
+  timeoutMs = 180_000
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const combined = system.trim()
@@ -427,7 +432,7 @@ async function callGeminiCli(
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
       reject(new Error(`${isAgy ? 'agy' : 'Gemini'} CLI timed out`));
-    }, 180_000);
+    }, timeoutMs);
 
     child.stdout?.on('data', (d) => {
       stdout += d.toString();
@@ -516,20 +521,21 @@ export async function generateCompletion(req: LLMRequest): Promise<LLMResult | n
     attempts.push({ p: 'gemini', m: 'default' });
   }
 
+  const timeoutMs = typeof req.timeoutMs === 'number' && req.timeoutMs >= 3_000 ? req.timeoutMs : 180_000;
   for (const attempt of attempts) {
     const cli = cliById.get(attempt.p);
     if (!cli?.installed) continue;
     try {
       if (attempt.p === 'anthropic') {
-        const text = await callClaudeCli(cli.command, attempt.m, effort, system, req.prompt);
+        const text = await callClaudeCli(cli.command, attempt.m, effort, system, req.prompt, timeoutMs);
         return { text, provider: 'anthropic', model: attempt.m || 'sonnet', simulated: false };
       }
       if (attempt.p === 'openai') {
-        const text = await callCodexCli(cli.command, attempt.m, effort, system, req.prompt);
+        const text = await callCodexCli(cli.command, attempt.m, effort, system, req.prompt, timeoutMs);
         return { text, provider: 'openai', model: attempt.m || 'default', simulated: false };
       }
       if (attempt.p === 'gemini') {
-        const text = await callGeminiCli(cli.command, attempt.m, effort, system, req.prompt);
+        const text = await callGeminiCli(cli.command, attempt.m, effort, system, req.prompt, timeoutMs);
         return { text, provider: 'gemini', model: attempt.m || 'default', simulated: false };
       }
     } catch (err) {

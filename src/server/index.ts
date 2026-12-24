@@ -7,6 +7,8 @@ import { WebSocketServer } from 'ws';
 import { initDb, UPLOADS_DIR } from './db/index.js';
 import { apiRouter } from './routes/api.js';
 import { yuehRouter } from './routes/yueh.js';
+import { yuehV2Router } from './routes/yueh-v2.js';
+import { initYuehV2PushListener } from './services/yueh-v2-push.js';
 import { integrationsRouter } from './routes/integrations.js';
 import { workerInstallRouter } from './routes/worker-install.js';
 import { workerHub } from './services/worker-hub.js';
@@ -185,10 +187,24 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: '30mb' }));
 app.use(express.urlencoded({ extended: true }));
+app.use('/yueh/api/brain/inbox', express.raw({ type: '*/*', limit: '2048mb' }));
+app.use('/yueh/api/shortcut/inbox', express.raw({ type: '*/*', limit: '2048mb' }));
 
 app.get('/health', (_req, res) => {
   res.json({ ok: true, service: 'relay-orchestrator', timestamp: new Date().toISOString() });
 });
+
+// Yueh v2 thin-client API (Bearer device-token auth; reachable over Tailscale Serve HTTPS)
+app.use('/yueh/api', yuehV2Router);
+
+// Serve built Yueh v2 PWA static bundle when present (dist/yueh-v2)
+const yuehV2Dist = path.resolve(process.cwd(), 'dist/yueh-v2');
+if (fs.existsSync(yuehV2Dist)) {
+  app.use('/yueh', express.static(yuehV2Dist));
+  app.get('/yueh/{*splat}', (_req, res) => {
+    res.sendFile(path.join(yuehV2Dist, 'index.html'));
+  });
+}
 
 // Yueh Kynes v0 API (loopback-only; Yueh gateway runs on this Mac and calls 127.0.0.1)
 app.use('/v0', requireLoopback, yuehRouter);
@@ -218,6 +234,7 @@ if (fs.existsSync(webDist)) {
     if (
       req.path.startsWith('/api') ||
       req.path.startsWith('/v0') ||
+      req.path.startsWith('/yueh') ||
       req.path.startsWith('/releases') ||
       req.path.startsWith('/integrations') ||
       req.path.startsWith('/worker') ||
@@ -258,9 +275,11 @@ server.on('upgrade', (req, socket, head) => {
 server.listen(PORT, HOST, () => {
   startDailyHubBackupScheduler();
   startStudioMaintenanceScheduler();
+  initYuehV2PushListener();
   console.log(`\n  Relay Studio Orchestrator running at http://${HOST}:${PORT}`);
   console.log(`  - Web UI / API:       http://127.0.0.1:${PORT} (loopback only)`);
   console.log(`  - Yueh v0 API:        http://127.0.0.1:${PORT}/v0 (loopback only)`);
+  console.log(`  - Yueh v2 API:        http://${HOST}:${PORT}/yueh/api (Bearer device auth)`);
   console.log(`  - External CRM API:   http://${HOST}:${PORT}/integrations/v1/projects (Bearer auth)`);
   console.log(`  - Worker WebSocket:   ws://${HOST}:${PORT}/ws/worker (token auth)`);
   console.log(`  - Helper WebSocket:   ${helperHubService.getWsUrl(PORT)} (HelperHub)\n`);

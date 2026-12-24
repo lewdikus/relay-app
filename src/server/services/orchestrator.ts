@@ -906,6 +906,10 @@ ${JSON.stringify(editablePayload, null, 2)}`;
   try {
     const completion = await generateCompletion({
       role: 'orchestrator_plan',
+      overrideProvider: 'anthropic',
+      overrideModel: 'sonnet',
+      effort: 'low',
+      timeoutMs: 25_000,
       system: systemPrompt,
       prompt: userPrompt,
       jsonMode: true,
@@ -3737,14 +3741,18 @@ export async function handleNeedsYouAnswer(params: {
             : 'Luke requested revisions.';
         if (trimmedAnswerText || effectiveHaceFeedback) {
           void (async () => {
-            await syncPendingPlanFromFeedback(
-              project.id,
-              [trimmedAnswerText, effectiveHaceFeedback].filter(Boolean).join('\n\n'),
-              item.title,
-              {
-                includeStageId: targetStageId,
-              }
-            );
+            try {
+              await syncPendingPlanFromFeedback(
+                project.id,
+                [trimmedAnswerText, effectiveHaceFeedback].filter(Boolean).join('\n\n'),
+                item.title,
+                {
+                  includeStageId: targetStageId,
+                }
+              );
+            } catch (err) {
+              console.warn('[orchestrator] syncPendingPlanFromFeedback failed before redo:', (err as Error).message);
+            }
             await runStage(project.id, targetStageId, revisionText);
           })();
         } else {

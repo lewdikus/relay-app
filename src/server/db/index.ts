@@ -473,6 +473,39 @@ export function initDb(): void {
 
     CREATE INDEX IF NOT EXISTS idx_routine_runs_routine ON routine_runs(routine_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_routine_runs_slot ON routine_runs(routine_id, scheduled_for);
+
+    CREATE TABLE IF NOT EXISTS yueh_v2_devices (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      passkey_credential_id TEXT,
+      passkey_public_key_spki TEXT,
+      passkey_sign_count INTEGER NOT NULL DEFAULT 0,
+      quiet_hours_start TEXT,
+      quiet_hours_end TEXT,
+      push_batch_mode TEXT NOT NULL DEFAULT 'immediate',
+      push_daily_brief INTEGER NOT NULL DEFAULT 0,
+      last_seen_at TEXT,
+      created_at TEXT NOT NULL,
+      revoked_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS yueh_v2_push_subs (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL REFERENCES yueh_v2_devices(id) ON DELETE CASCADE,
+      endpoint TEXT UNIQUE NOT NULL,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      last_pushed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS yueh_v2_brief_reads (
+      device_id TEXT NOT NULL REFERENCES yueh_v2_devices(id) ON DELETE CASCADE,
+      run_id TEXT NOT NULL,
+      read_at TEXT NOT NULL,
+      PRIMARY KEY (device_id, run_id)
+    );
   `);
 
   runColumnMigrations();
@@ -2152,6 +2185,24 @@ export function recordAnswerWithNonce(params: {
   );
 
   return { ok: true, item: getNeedsYouItem(item.id)! };
+}
+
+export function reopenNeedsYouItem(itemId: string): NeedsYouItem | null {
+  const existing = getNeedsYouItem(itemId);
+  if (!existing) return null;
+  const now = nowIso();
+  db.prepare(`
+    UPDATE needs_you_items SET
+      state = 'waiting',
+      answered_option_id = NULL,
+      answered_text = NULL,
+      answered_device = NULL,
+      answered_at = NULL,
+      change_seq = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(nextNeedsYouChangeSeq(), now, itemId);
+  return getNeedsYouItem(itemId);
 }
 
 export function attachHaceReviewToItem(params: {
@@ -4353,4 +4404,188 @@ export function failInterruptedRoutineRuns(): number {
     ).run(msg, now, r.routine_id);
   }
   return running.length;
+}
+
+// ---------- Yueh v2 Devices, Web Push Subscriptions & Brief Read State ----------
+
+export interface YuehV2Device {
+  id: string;
+  name: string;
+  passkey_credential_id: string | null;
+  passkey_public_key_spki: string | null;
+  passkey_sign_count: number;
+  quiet_hours_start: string | null;
+  quiet_hours_end: string | null;
+  push_batch_mode: 'immediate' | '9am' | '9am_4pm';
+  push_daily_brief: boolean;
+  last_seen_at: string | null;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface YuehV2PushSub {
+  id: string;
+  device_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at: string;
+  last_pushed_at: string | null;
+}
+
+function rowToYuehV2Device(r: Record<string, unknown>): YuehV2Device {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    passkey_credential_id: r.passkey_credential_id ? String(r.passkey_credential_id) : null,
+    passkey_public_key_spki: r.passkey_public_key_spki ? String(r.passkey_public_key_spki) : null,
+    passkey_sign_count: Number(r.passkey_sign_count || 0),
+    quiet_hours_start: r.quiet_hours_start ? String(r.quiet_hours_start) : null,
+    quiet_hours_end: r.quiet_hours_end ? String(r.quiet_hours_end) : null,
+    push_batch_mode:
+      r.push_batch_mode === '9am' || r.push_batch_mode === '9am_4pm'
+        ? r.push_batch_mode
+        : 'immediate',
+    push_daily_brief: Boolean(r.push_daily_brief),
+    last_seen_at: r.last_seen_at ? String(r.last_seen_at) : null,
+    created_at: String(r.created_at),
+    revoked_at: r.revoked_at ? String(r.revoked_at) : null,
+  };
+}
+
+export function createYuehV2Device(name: string): { device: YuehV2Device; token: string } {
+  const id = makeId('ydev');
+  const token = `yv2_${crypto.randomBytes(32).toString('base64url')}`;
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO yueh_v2_devices (id, name, token_hash, last_seen_at, created_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(id, name.trim() || 'Phone', tokenHash, now, now);
+  return { device: getYuehV2Device(id)!, token };
+}
+
+export function getYuehV2Device(id: string): YuehV2Device | null {
+  const row = db.prepare('SELECT * FROM yueh_v2_devices WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToYuehV2Device(row) : null;
+}
+
+export function verifyYuehV2Token(token: string): YuehV2Device | null {
+  if (!token || !token.startsWith('yv2_')) return null;
+  const hash = crypto.createHash('sha256').update(token).digest('hex');
+  const row = db
+    .prepare('SELECT * FROM yueh_v2_devices WHERE token_hash = ? AND revoked_at IS NULL')
+    .get(hash) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  db.prepare('UPDATE yueh_v2_devices SET last_seen_at = ? WHERE id = ?').run(nowIso(), String(row.id));
+  return rowToYuehV2Device(row);
+}
+
+export function listYuehV2Devices(): YuehV2Device[] {
+  const rows = db
+    .prepare('SELECT * FROM yueh_v2_devices ORDER BY created_at DESC')
+    .all() as Record<string, unknown>[];
+  return rows.map(rowToYuehV2Device);
+}
+
+export function updateYuehV2Device(
+  id: string,
+  patch: Partial<{
+    name: string;
+    passkey_credential_id: string | null;
+    passkey_public_key_spki: string | null;
+    passkey_sign_count: number;
+    quiet_hours_start: string | null;
+    quiet_hours_end: string | null;
+    push_batch_mode: 'immediate' | '9am' | '9am_4pm';
+    push_daily_brief: boolean;
+    revoked_at: string | null;
+  }>
+): YuehV2Device | null {
+  const cur = getYuehV2Device(id);
+  if (!cur) return null;
+  db.prepare(
+    `UPDATE yueh_v2_devices SET
+      name = ?, passkey_credential_id = ?, passkey_public_key_spki = ?, passkey_sign_count = ?,
+      quiet_hours_start = ?, quiet_hours_end = ?, push_batch_mode = ?, push_daily_brief = ?, revoked_at = ?
+     WHERE id = ?`
+  ).run(
+    patch.name !== undefined ? patch.name : cur.name,
+    patch.passkey_credential_id !== undefined ? patch.passkey_credential_id : cur.passkey_credential_id,
+    patch.passkey_public_key_spki !== undefined ? patch.passkey_public_key_spki : cur.passkey_public_key_spki,
+    patch.passkey_sign_count !== undefined ? patch.passkey_sign_count : cur.passkey_sign_count,
+    patch.quiet_hours_start !== undefined ? patch.quiet_hours_start : cur.quiet_hours_start,
+    patch.quiet_hours_end !== undefined ? patch.quiet_hours_end : cur.quiet_hours_end,
+    patch.push_batch_mode !== undefined ? patch.push_batch_mode : cur.push_batch_mode,
+    patch.push_daily_brief !== undefined ? (patch.push_daily_brief ? 1 : 0) : cur.push_daily_brief ? 1 : 0,
+    patch.revoked_at !== undefined ? patch.revoked_at : cur.revoked_at,
+    id
+  );
+  return getYuehV2Device(id);
+}
+
+export function upsertYuehV2PushSub(input: {
+  device_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+}): YuehV2PushSub {
+  const id = makeId('psub');
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO yueh_v2_push_subs (id, device_id, endpoint, p256dh, auth, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(endpoint) DO UPDATE SET device_id = excluded.device_id, p256dh = excluded.p256dh, auth = excluded.auth`
+  ).run(id, input.device_id, input.endpoint, input.p256dh, input.auth, now);
+  const row = db.prepare('SELECT * FROM yueh_v2_push_subs WHERE endpoint = ?').get(input.endpoint) as Record<
+    string,
+    unknown
+  >;
+  return {
+    id: String(row.id),
+    device_id: String(row.device_id),
+    endpoint: String(row.endpoint),
+    p256dh: String(row.p256dh),
+    auth: String(row.auth),
+    created_at: String(row.created_at),
+    last_pushed_at: row.last_pushed_at ? String(row.last_pushed_at) : null,
+  };
+}
+
+export function listYuehV2PushSubs(deviceId?: string): YuehV2PushSub[] {
+  const rows = deviceId
+    ? (db.prepare('SELECT * FROM yueh_v2_push_subs WHERE device_id = ?').all(deviceId) as Record<string, unknown>[])
+    : (db.prepare('SELECT * FROM yueh_v2_push_subs').all() as Record<string, unknown>[]);
+  return rows.map((row) => ({
+    id: String(row.id),
+    device_id: String(row.device_id),
+    endpoint: String(row.endpoint),
+    p256dh: String(row.p256dh),
+    auth: String(row.auth),
+    created_at: String(row.created_at),
+    last_pushed_at: row.last_pushed_at ? String(row.last_pushed_at) : null,
+  }));
+}
+
+export function deleteYuehV2PushSubByEndpoint(endpoint: string): void {
+  db.prepare('DELETE FROM yueh_v2_push_subs WHERE endpoint = ?').run(endpoint);
+}
+
+export function markYuehV2PushSent(id: string): void {
+  db.prepare('UPDATE yueh_v2_push_subs SET last_pushed_at = ? WHERE id = ?').run(nowIso(), id);
+}
+
+export function markYuehV2BriefRead(deviceId: string, runId: string): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO yueh_v2_brief_reads (device_id, run_id, read_at) VALUES (?, ?, ?)`
+  ).run(deviceId, runId, nowIso());
+}
+
+export function listYuehV2ReadBriefIds(deviceId: string): Set<string> {
+  const rows = db
+    .prepare('SELECT run_id FROM yueh_v2_brief_reads WHERE device_id = ?')
+    .all(deviceId) as Array<{ run_id: string }>;
+  return new Set(rows.map((r) => r.run_id));
 }

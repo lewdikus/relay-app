@@ -16,7 +16,9 @@ import {
   logActivity,
   makeId,
   nowIso,
+  recordAnswerWithNonce,
   recordUploadedFile,
+  reopenNeedsYouItem,
   UPLOADS_DIR,
   updateRoutine,
   updateRoutineRun,
@@ -32,6 +34,7 @@ import type {
 } from '../../shared/types.js';
 import { eventBus } from './event-bus.js';
 import { workerHub } from './worker-hub.js';
+import { sendYuehV2Push } from './yueh-v2-push.js';
 
 const runningRoutineIds = new Set<string>();
 
@@ -47,7 +50,9 @@ interface PendingFollowupBatch {
   parentRunId: string;
   isDryRun: boolean;
   choices: Map<number, BatchedItemChoice>;
+  itemIdsByNumber: Map<number, string>;
   timer: ReturnType<typeof setTimeout> | null;
+  flushAtMs: number | null;
 }
 
 const pendingFollowupBatches = new Map<string, PendingFollowupBatch>();
@@ -480,6 +485,13 @@ function createRoutineAlertCard(params: {
   });
   updateRoutineRun(params.run.id, { needs_you_item_id: item.id });
   eventBus.publish({ type: 'item.updated', itemId: item.id });
+  void sendYuehV2Push({
+    title: params.title,
+    body: `${params.routine.name} needs attention in Yueh.`,
+    url: '/yueh/',
+    tag: `routine-alert-${params.run.id}`,
+    urgent: true,
+  });
   return item;
 }
 
@@ -572,8 +584,202 @@ export function createRoutineDecisionCards(params: {
 
   if (created.length > 0) {
     updateRoutineRun(params.run.id, { needs_you_item_id: created[0].id });
+    if (!params.isDryRun) {
+      void sendYuehV2Push({
+        title: `${params.routine.name} · ${created.length} item${created.length === 1 ? '' : 's'}`,
+        body: 'Open Yueh to review and approve.',
+        url: '/yueh/',
+        tag: `routine-batch-${params.run.id}`,
+      });
+    }
   }
   return created;
+}
+
+export function getRoutineBatchUndoState(runId: string): {
+  undo_until: string | null;
+  pending_item_numbers: number[];
+} {
+  const batch = pendingFollowupBatches.get(runId);
+  if (!batch || batch.choices.size === 0) {
+    return { undo_until: null, pending_item_numbers: [] };
+  }
+  return {
+    undo_until: batch.flushAtMs ? new Date(batch.flushAtMs).toISOString() : null,
+    pending_item_numbers: Array.from(batch.choices.keys()).sort((a, b) => a - b),
+  };
+}
+
+function findDecisionCardForRunItem(runId: string, itemNumber: number): NeedsYouItem | null {
+  for (const item of listNeedsYouItems({ limit: 200 }).items) {
+    const meta = (item.meta || {}) as {
+      routine_run_id?: string;
+      routine_card_type?: string;
+      routine_item_number?: number;
+    };
+    if (
+      meta.routine_run_id === runId &&
+      meta.routine_card_type === 'decision_item' &&
+      Number(meta.routine_item_number) === itemNumber
+    ) {
+      return item;
+    }
+  }
+  return null;
+}
+
+export function answerRoutineBatchItem(params: {
+  runId: string;
+  itemNumber: number;
+  optionId: 'approve' | 'edit' | 'skip';
+  answerText?: string;
+}):
+  | {
+      ok: true;
+      undo_until: string | null;
+      pending_item_numbers: number[];
+      item_id: string | null;
+    }
+  | { ok: false; error: string; statusCode?: number } {
+  const parentRun = getRoutineRun(params.runId);
+  if (!parentRun) return { ok: false, error: 'Routine run not found.', statusCode: 404 };
+  const routine = getRoutine(parentRun.routine_id);
+  if (!routine) return { ok: false, error: 'Routine not found.', statusCode: 404 };
+
+  const decisionItem = parentRun.decision_payload?.items.find((x) => x.number === params.itemNumber);
+  if (!decisionItem) {
+    return { ok: false, error: `Item #${params.itemNumber} not found in routine run.`, statusCode: 404 };
+  }
+
+  const card = findDecisionCardForRunItem(params.runId, params.itemNumber);
+  const trimmedText = String(params.answerText || '').trim();
+  if (params.optionId === 'edit' && !trimmedText) {
+    return { ok: false, error: 'Edited text is required.', statusCode: 400 };
+  }
+
+  if (card && card.state === 'waiting') {
+    recordAnswerWithNonce({
+      itemId: card.id,
+      option_id: params.optionId,
+      text: trimmedText,
+      device: 'yueh-v2',
+    });
+    eventBus.publish({ type: 'item.updated', itemId: card.id });
+  }
+
+  if (params.optionId === 'skip') {
+    const existingBatch = pendingFollowupBatches.get(params.runId);
+    if (existingBatch) {
+      existingBatch.choices.delete(params.itemNumber);
+      existingBatch.itemIdsByNumber.delete(params.itemNumber);
+      if (existingBatch.choices.size === 0) {
+        if (existingBatch.timer) clearTimeout(existingBatch.timer);
+        pendingFollowupBatches.delete(params.runId);
+      }
+    }
+    const remaining = countWaitingCardsForRun(params.runId);
+    if (remaining === 0 && !pendingFollowupBatches.has(params.runId) && parentRun.status === 'awaiting_decision') {
+      updateRoutineRun(parentRun.id, {
+        status: 'skipped',
+        summary: `${parentRun.summary} All items skipped by Luke.`.trim(),
+        finished_at: nowIso(),
+      });
+      updateRoutine(routine.id, {
+        last_status: 'skipped',
+        last_summary: 'All items skipped by Luke.',
+      });
+    }
+    eventBus.publish({ type: 'routine.updated', routineId: routine.id } as never);
+    const state = getRoutineBatchUndoState(params.runId);
+    return { ok: true, ...state, item_id: card?.id || null };
+  }
+
+  let batch = pendingFollowupBatches.get(params.runId);
+  if (!batch) {
+    batch = {
+      routineId: routine.id,
+      parentRunId: params.runId,
+      isDryRun: parentRun.kind === 'dry_run',
+      choices: new Map(),
+      itemIdsByNumber: new Map(),
+      timer: null,
+      flushAtMs: null,
+    };
+    pendingFollowupBatches.set(params.runId, batch);
+  }
+  batch.choices.set(decisionItem.number, {
+    itemNumber: decisionItem.number,
+    decision: params.optionId === 'edit' ? 'edit' : 'approve',
+    editedText: trimmedText,
+    item: decisionItem,
+  });
+  if (card) batch.itemIdsByNumber.set(decisionItem.number, card.id);
+
+  if (batch.timer) clearTimeout(batch.timer);
+  batch.flushAtMs = Date.now() + FOLLOWUP_BATCH_DEBOUNCE_MS;
+  batch.timer = setTimeout(() => flushFollowupBatch(params.runId), FOLLOWUP_BATCH_DEBOUNCE_MS);
+  eventBus.publish({ type: 'routine.updated', routineId: routine.id } as never);
+
+  const state = getRoutineBatchUndoState(params.runId);
+  return { ok: true, ...state, item_id: card?.id || null };
+}
+
+export function undoRoutineBatchAnswer(
+  runId: string,
+  itemNumber?: number
+):
+  | {
+      ok: true;
+      undone_items: number[];
+      remaining_pending: number[];
+      undo_until: string | null;
+    }
+  | { ok: false; error: string; statusCode?: number } {
+  const batch = pendingFollowupBatches.get(runId);
+  if (!batch || batch.choices.size === 0) {
+    return {
+      ok: false,
+      error: 'Undo window has already closed or no pending answers exist for this run.',
+      statusCode: 409,
+    };
+  }
+
+  const targets =
+    typeof itemNumber === 'number' && Number.isFinite(itemNumber)
+      ? batch.choices.has(itemNumber)
+        ? [itemNumber]
+        : []
+      : Array.from(batch.choices.keys());
+
+  if (targets.length === 0) {
+    return { ok: false, error: `Item #${itemNumber} is not pending in the undo window.`, statusCode: 404 };
+  }
+
+  for (const num of targets) {
+    batch.choices.delete(num);
+    const cardId = batch.itemIdsByNumber.get(num) || findDecisionCardForRunItem(runId, num)?.id;
+    batch.itemIdsByNumber.delete(num);
+    if (cardId) {
+      reopenNeedsYouItem(cardId);
+      eventBus.publish({ type: 'item.updated', itemId: cardId });
+    }
+  }
+
+  if (batch.choices.size === 0) {
+    if (batch.timer) clearTimeout(batch.timer);
+    batch.timer = null;
+    batch.flushAtMs = null;
+    pendingFollowupBatches.delete(runId);
+  }
+  eventBus.publish({ type: 'routine.updated', routineId: batch.routineId } as never);
+
+  const state = getRoutineBatchUndoState(runId);
+  return {
+    ok: true,
+    undone_items: targets.sort((a, b) => a - b),
+    remaining_pending: state.pending_item_numbers,
+    undo_until: state.undo_until,
+  };
 }
 
 function flushFollowupBatch(parentRunId: string): void {
@@ -804,6 +1010,19 @@ export function launchRoutineRun(
             updateRoutineRun(parentRun.id, {
               status: 'completed',
               summary: `${parentRun.summary} Follow-up done: ${summary}`.slice(0, 800),
+            });
+          }
+          if (
+            !dryRun &&
+            kind !== 'followup' &&
+            /(brief|meeting-prep|external-call|end-of-day|weekly-review)/i.test(routine.slug)
+          ) {
+            void sendYuehV2Push({
+              title: routine.name,
+              body: 'Your brief is ready in Yueh.',
+              url: '/yueh/briefs',
+              tag: `brief-${run.id}`,
+              isDailyBrief: true,
             });
           }
           logActivity(
@@ -1051,7 +1270,9 @@ export function handleRoutineNeedsYouAnswer(
           parentRunId: meta.routine_run_id,
           isDryRun: Boolean(meta.routine_dry_run),
           choices: new Map(),
+          itemIdsByNumber: new Map(),
           timer: null,
+          flushAtMs: null,
         };
         pendingFollowupBatches.set(meta.routine_run_id, batch);
       }
@@ -1066,14 +1287,17 @@ export function handleRoutineNeedsYouAnswer(
         editedText: String(params.answer_text || '').trim(),
         item: decisionItem,
       });
+      batch.itemIdsByNumber.set(decisionItem.number, item.id);
 
       if (batch.timer) {
         clearTimeout(batch.timer);
         batch.timer = null;
       }
       if (remaining === 0) {
+        batch.flushAtMs = null;
         flushFollowupBatch(meta.routine_run_id);
       } else {
+        batch.flushAtMs = Date.now() + FOLLOWUP_BATCH_DEBOUNCE_MS;
         batch.timer = setTimeout(() => flushFollowupBatch(meta.routine_run_id!), FOLLOWUP_BATCH_DEBOUNCE_MS);
       }
     }
