@@ -2650,7 +2650,7 @@ const BACKUP_STATE_PATH = path.join(os.homedir(), '.relay-worker', 'backup-state
 const BACKUP_EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.cache', '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.Trash', '_cache', '_tmp']);
 const BACKUP_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const BACKUP_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.wal', '.shm', '.pyc']);
-const BACKUP_MAX_FILE_BYTES = 500 * 1024 * 1024;
+const BACKUP_MAX_FILE_BYTES = 2048 * 1024 * 1024;
 let backupRunning = false;
 let backupLastSavedJson = null;
 
@@ -4894,7 +4894,7 @@ BACKUP_STATE_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "back
 BACKUP_EXCLUDED_DIRS = {".git", "node_modules", ".cache", "__pycache__", ".venv", "venv", ".next", ".nuxt", ".Trash", "_cache", "_tmp"}
 BACKUP_EXCLUDED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 BACKUP_EXCLUDED_EXTS = {".tmp", ".part", ".crdownload", ".wal", ".shm", ".pyc"}
-BACKUP_MAX_FILE_BYTES = 500 * 1024 * 1024
+BACKUP_MAX_FILE_BYTES = 2048 * 1024 * 1024
 BACKUP_WAKE = threading.Event()
 BACKUP_LOCK = threading.Lock()
 BACKUP_LAST_SAVED_JSON = [None]

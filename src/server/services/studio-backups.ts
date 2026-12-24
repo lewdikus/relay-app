@@ -34,7 +34,7 @@ const BACKUP_EXCLUDED_SEGMENTS = new Set([
 
 const BACKUP_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const BACKUP_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.wal', '.shm', '.pyc']);
-const MAX_AGENT_BACKUP_FILE_BYTES = 500 * 1024 * 1024; // 500 MB per file (covers Brain video recordings)
+const MAX_AGENT_BACKUP_FILE_BYTES = 2048 * 1024 * 1024; // 2 GB per file (matches Studio Drive, covers large Brain videos)
 
 function toR2Creds(cfg: StudioDriveConfig): R2Credentials {
   return {
@@ -92,7 +92,7 @@ export async function presignAgentBackupUpload(params: {
   const sha = String(params.sha256 || '').trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(sha)) return { ok: false, error: 'Invalid sha256 digest.' };
   if (params.size > MAX_AGENT_BACKUP_FILE_BYTES) {
-    return { ok: false, error: 'File exceeds 500 MB per-file backup limit.' };
+    return { ok: false, error: 'File exceeds 2 GB per-file backup limit.' };
   }
 
   const r2Key = agentBackupR2Key(agentId, relPath);
@@ -107,7 +107,7 @@ export async function presignAgentBackupUpload(params: {
     creds,
     method: 'PUT',
     key: r2Key,
-    expiresSeconds: 900,
+    expiresSeconds: 1800,
     contentType,
   });
   return { ok: true, alreadyExists: false, relPath, r2Key, uploadUrl, contentType };
