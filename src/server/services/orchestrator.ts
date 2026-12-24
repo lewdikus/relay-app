@@ -2858,11 +2858,10 @@ async function finishStageExecutionAsync(
     autonomyMode === 'brief_and_final'
       ? reviewNeedsChanges || (isFinalStage && (hasVisualDeliverables || reviewedStage.requires_approval))
       : reviewNeedsChanges ||
-        hasVisualDeliverables ||
         cadence === 'every_stage' ||
         (cadence === 'tier2_and_up' &&
           (reviewedStage.requires_approval || reviewedStage.risk_tier === 2)) ||
-        (cadence === 'checkpoints' && reviewedStage.requires_approval && isHumanCheckpoint);
+        (cadence === 'checkpoints' && reviewedStage.requires_approval && (isHumanCheckpoint || hasVisualDeliverables));
 
   if (needsHumanSignOff) {
     // Auto-open a Hace review ONLY when the stage has visual/previewable deliverables (raster images or HTML) or an existing Hace review chain
@@ -4244,12 +4243,18 @@ function buildStageHandoffPrompt(
     .map((a) => `${a.name} (${a.title}${a.machine_name ? `, ${a.machine_name}` : ''})`)
     .join(', ');
 
+  const allProjectStages = listStages(project.id);
+  const isFinalProjectStage =
+    allProjectStages.length > 0 &&
+    stage.position >= allProjectStages.reduce((m, s) => Math.max(m, s.position), 0);
+  const isHumanReviewStage = Boolean(stage.requires_approval || isFinalProjectStage);
   const isVisualStage =
-    stage.owner === 'adam' ||
-    stage.role === 'multimodal' ||
-    /(design|concept|ui|page|site|website|landing|brand|demo|prototype|visual|banner|layout|video|film|animatic|rough\s+cut|storyboard|motion|animation)/i.test(
-      `${stage.title} ${stage.description}`
-    );
+    isHumanReviewStage &&
+    (stage.owner === 'adam' ||
+      stage.role === 'multimodal' ||
+      /(design|concept|ui|page|site|website|landing|brand|demo|prototype|visual|banner|layout|video|film|animatic|rough\s+cut|storyboard|mood\s*board|motion|animation|brief|audit|research)/i.test(
+        `${stage.title} ${stage.description}`
+      ));
 
   parts.push(
     ``,
@@ -4258,6 +4263,14 @@ function buildStageHandoffPrompt(
     `- Helper WebSocket endpoint: ${helperWsUrl} (mounted alongside /v0/computers, /v0/revocations, /v0/keys, /v0/usage)`,
     `- Live hub info JSON: GET /worker/hub-info (with your worker bearer token)`,
     ...(onlineList ? [`- Online agents: ${onlineList}`] : []),
+    ...(!isHumanReviewStage
+      ? [
+          ``,
+          `## Internal Handoff Stage (No Hace Review)`,
+          `- This is an internal stage feeding the next agent (\`requires_approval: false\`). Write clean Markdown, data, or code files in your write scope for the next stage.`,
+          `- Do NOT create a Hace review HTML page or \`hace.json\` unless this stage's deliverables explicitly require an HTML file.`,
+        ]
+      : []),
     ...(isVisualStage
       ? [
           ``,
