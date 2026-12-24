@@ -1687,13 +1687,18 @@ let msgPumpBusy = false;
 function helperCliBin(env) {
   const candidates = [
     process.env.YUEH_HELPER_BIN || '',
+    '/Applications/Bridge.app/Contents/MacOS/bridge',
     '/Applications/Yueh Helper.app/Contents/MacOS/yueh-helper',
+    path.join(os.homedir(), '.local', 'bin', 'bridge'),
     path.join(os.homedir(), '.local', 'bin', 'yueh-helper'),
     '/usr/local/bin/yueh-helper',
     '/opt/homebrew/bin/yueh-helper',
   ].filter(Boolean);
   for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
+    try {
+      fs.accessSync(p, fs.constants.X_OK);
+      if (fs.statSync(p).isFile()) return p;
+    } catch { /* Try the next installation. */ }
   }
   return hasBin('yueh-helper', env) ? resolveBin('yueh-helper', env) : '';
 }
@@ -4021,7 +4026,10 @@ MSG_MAX_TIMEOUT_S = int(3.5 * 3600)
 
 def helper_cli_bin(env):
     for cand in (
+        os.environ.get("YUEH_HELPER_BIN") or "",
+        "/Applications/Bridge.app/Contents/MacOS/bridge",
         "/Applications/Yueh Helper.app/Contents/MacOS/yueh-helper",
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "bridge"),
         os.path.join(os.path.expanduser("~"), ".local", "bin", "yueh-helper"),
         "/usr/local/bin/yueh-helper",
         "/opt/homebrew/bin/yueh-helper",
