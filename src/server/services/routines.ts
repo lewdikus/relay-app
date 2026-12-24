@@ -35,6 +35,24 @@ import { workerHub } from './worker-hub.js';
 
 const runningRoutineIds = new Set<string>();
 
+interface BatchedItemChoice {
+  itemNumber: number;
+  decision: 'approve' | 'edit';
+  editedText: string;
+  item: RoutineDecisionItem;
+}
+
+interface PendingFollowupBatch {
+  routineId: string;
+  parentRunId: string;
+  isDryRun: boolean;
+  choices: Map<number, BatchedItemChoice>;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+const pendingFollowupBatches = new Map<string, PendingFollowupBatch>();
+const FOLLOWUP_BATCH_DEBOUNCE_MS = 20_000;
+
 const WEEKDAY_MAP: Record<string, number> = {
   Sun: 0,
   Mon: 1,
@@ -381,15 +399,30 @@ function buildRoutinePrompt(routine: RoutineRecord, opts: { kind: RoutineRunKind
 function buildFollowupPrompt(
   routine: RoutineRecord,
   parentRun: RoutineRunRecord,
-  choice: { optionId: string; answerText: string },
+  choice: { optionId: string; answerText: string; batchedItems?: BatchedItemChoice[] },
   isDryRun: boolean
 ): string {
   const payload = parentRun.decision_payload;
   const itemsJson = JSON.stringify(payload?.items || [], null, 2);
-  const instruction =
-    choice.optionId === 'do_all'
-      ? 'Luke chose: DO ALL items as suggested.'
-      : `Luke chose: PICK OR EDIT with exact instruction: "${choice.answerText}". Execute ONLY the numbered items Luke picked, applying any edited text verbatim, and skip all other items.`;
+
+  let instruction: string;
+  if (Array.isArray(choice.batchedItems) && choice.batchedItems.length > 0) {
+    const pickedLines = choice.batchedItems
+      .sort((a, b) => a.itemNumber - b.itemNumber)
+      .map((c) => {
+        const who = c.item.author || c.item.title || `Item ${c.itemNumber}`;
+        if (c.decision === 'edit') {
+          return `- #${c.itemNumber} (${who}, ${c.item.link || 'no link'}): Luke EDITED / CUSTOMIZED -> use this exact text/instruction: "${c.editedText}"`;
+        }
+        return `- #${c.itemNumber} (${who}, ${c.item.link || 'no link'}): APPROVED as suggested (${c.item.suggested_action || 'action'}${c.item.suggested_text ? `: "${c.item.suggested_text}"` : ''})`;
+      });
+    instruction = `Luke approved ONLY these ${choice.batchedItems.length} item(s) from the run. Skip every other item:\n${pickedLines.join('\n')}`;
+  } else {
+    instruction =
+      choice.optionId === 'do_all'
+        ? 'Luke chose: DO ALL items as suggested.'
+        : `Luke chose: PICK OR EDIT with exact instruction: "${choice.answerText}". Execute ONLY the numbered items Luke picked, applying any edited text verbatim, and skip all other items.`;
+  }
 
   const lines: string[] = [];
   if (isDryRun) {
@@ -450,67 +483,148 @@ function createRoutineAlertCard(params: {
   return item;
 }
 
-function createRoutineDecisionCard(params: {
+function buildPerItemOptions(it: RoutineDecisionItem): NeedsYouItem['options'] {
+  const act = (it.suggested_action || '').trim();
+  if (/connect/i.test(act)) {
+    return [
+      { id: 'approve', label: 'Send invite', style: 'primary' },
+      {
+        id: 'edit',
+        label: 'Connect with note',
+        style: 'default',
+        input: { type: 'text', label: 'Connection note', required: true },
+      },
+      { id: 'skip', label: 'Skip', style: 'default' },
+    ];
+  }
+  if (/react|like|insightful|celebrate|support|love/i.test(act) && !it.suggested_text) {
+    return [
+      { id: 'approve', label: act || 'React', style: 'primary' },
+      {
+        id: 'edit',
+        label: 'Comment instead',
+        style: 'default',
+        input: { type: 'text', label: 'Your comment text', required: true },
+      },
+      { id: 'skip', label: 'Skip', style: 'default' },
+    ];
+  }
+  return [
+    { id: 'approve', label: 'Post as drafted', style: 'primary' },
+    {
+      id: 'edit',
+      label: 'Edit & post',
+      style: 'default',
+      input: { type: 'text', label: 'Your edited comment', required: true },
+    },
+    { id: 'skip', label: 'Skip', style: 'default' },
+  ];
+}
+
+export function createRoutineDecisionCards(params: {
   routine: RoutineRecord;
   run: RoutineRunRecord;
   payload: RoutineDecisionPayload;
   isDryRun: boolean;
-}): NeedsYouItem {
+}): NeedsYouItem[] {
   const agent = getAgent(params.routine.agent_id);
-  const dateKey = getZonedParts(new Date(), params.routine.timezone).dateKey;
-  const md = buildDigestMarkdown(params.routine, params.payload, params.isDryRun);
-  const attachment = attachMarkdownFile(`${params.routine.slug}-${dateKey}.md`, md);
-
-  const count = params.payload.items.length;
-  const previewLines = params.payload.items.slice(0, 4).map((it) => {
-    const who = it.author || it.title || `Item ${it.number}`;
-    const act = it.suggested_action ? ` (${it.suggested_action})` : '';
-    return `${it.number}. ${who}${act}`;
-  });
-  if (count > 4) previewLines.push(`...and ${count - 4} more in attached file.`);
-
-  const bodyParts = [
-    params.payload.summary || `${count} item${count === 1 ? '' : 's'} ready for your decision.`,
-    previewLines.join('\n'),
-    attachment ? 'Open the attached markdown file for full quotes, links, and draft replies.' : '',
-  ].filter(Boolean);
-
   const expiresAt = endOfLocalDayUtc(new Date(), params.routine.timezone);
-  const item = createNeedsYouItem({
-    kind: 'agent_ask',
-    title: `${params.isDryRun ? '[DRY RUN] ' : ''}${params.routine.name}: ${count} item${count === 1 ? '' : 's'}`,
-    body: bodyParts.join('\n\n'),
-    risk: 'medium',
-    machine: agent?.machine_name || params.routine.agent_id,
-    answer_mode: 'phone',
-    expires_at: expiresAt,
-    files: attachment ? [attachment] : [],
-    options: [
-      { id: 'do_all', label: 'Do all as suggested', style: 'primary' },
-      {
-        id: 'pick_edit',
-        label: 'Pick or edit',
-        style: 'default',
-        input: {
-          type: 'text',
-          label: 'e.g. "1, 3" or "2: new text"',
-          required: true,
-        },
+  const total = params.payload.items.length;
+  const created: NeedsYouItem[] = [];
+
+  for (const it of params.payload.items) {
+    const who = it.author || it.title || `Item ${it.number}`;
+    const action = (it.suggested_action || 'Action').trim();
+    const prefix = params.isDryRun ? '[DRY RUN] ' : '';
+    const title = `${prefix}${who} · ${action} (${it.number}/${total})`;
+
+    const bodyParts: string[] = [];
+    if (it.context) bodyParts.push(it.context.trim());
+    if (it.suggested_text && it.suggested_text.trim()) {
+      bodyParts.push(`Draft ${/reply/i.test(action) ? 'reply' : 'comment'}:\n"${it.suggested_text.trim()}"`);
+    } else {
+      bodyParts.push(`Action: ${action}`);
+    }
+    if (it.link) bodyParts.push(it.link.trim());
+
+    const item = createNeedsYouItem({
+      kind: 'agent_ask',
+      title,
+      body: bodyParts.join('\n\n'),
+      risk: 'medium',
+      machine: agent?.machine_name || params.routine.agent_id,
+      answer_mode: 'phone',
+      expires_at: expiresAt,
+      options: buildPerItemOptions(it),
+      meta: {
+        routine_id: params.routine.id,
+        routine_run_id: params.run.id,
+        routine_card_type: 'decision_item',
+        routine_item_number: it.number,
+        routine_dry_run: params.isDryRun,
+        agent_id: params.routine.agent_id,
+        agent_name: agent?.name || params.routine.agent_id,
       },
-      { id: 'skip_all', label: 'Skip all', style: 'default' },
-    ],
-    meta: {
-      routine_id: params.routine.id,
-      routine_run_id: params.run.id,
-      routine_card_type: 'decision',
-      routine_dry_run: params.isDryRun,
-      agent_id: params.routine.agent_id,
-      agent_name: agent?.name || params.routine.agent_id,
+    });
+    eventBus.publish({ type: 'item.updated', itemId: item.id });
+    created.push(item);
+  }
+
+  if (created.length > 0) {
+    updateRoutineRun(params.run.id, { needs_you_item_id: created[0].id });
+  }
+  return created;
+}
+
+function flushFollowupBatch(parentRunId: string): void {
+  const batch = pendingFollowupBatches.get(parentRunId);
+  if (!batch) return;
+  if (batch.timer) {
+    clearTimeout(batch.timer);
+    batch.timer = null;
+  }
+  if (batch.choices.size === 0) {
+    pendingFollowupBatches.delete(parentRunId);
+    return;
+  }
+  // If this routine is already running a follow-up, wait and let onComplete drain us
+  if (runningRoutineIds.has(batch.routineId) || hasRunningRoutineRun(batch.routineId)) {
+    return;
+  }
+  const picked = Array.from(batch.choices.values());
+  pendingFollowupBatches.delete(parentRunId);
+
+  const res = launchRoutineRun(batch.routineId, {
+    kind: 'followup',
+    dryRun: batch.isDryRun,
+    parentRunId: batch.parentRunId,
+    followupChoice: {
+      optionId: 'batched_items',
+      answerText: '',
+      batchedItems: picked,
     },
   });
-  updateRoutineRun(params.run.id, { needs_you_item_id: item.id });
-  eventBus.publish({ type: 'item.updated', itemId: item.id });
-  return item;
+  if (!res.ok) {
+    const routine = getRoutine(batch.routineId);
+    logActivity(
+      routine?.agent_id || 'orchestrator',
+      'routine.followup_failed',
+      `Follow-up for "${routine?.name || batch.routineId}" could not start: ${res.error}`,
+      null,
+      { routineId: batch.routineId, runId: batch.parentRunId }
+    );
+  }
+}
+
+function countWaitingCardsForRun(parentRunId: string): number {
+  let count = 0;
+  for (const item of listNeedsYouItems({ state: 'waiting', limit: 200 }).items) {
+    const meta = (item.meta || {}) as { routine_run_id?: string; routine_card_type?: string };
+    if (meta.routine_run_id === parentRunId && meta.routine_card_type === 'decision_item') {
+      count++;
+    }
+  }
+  return count;
 }
 
 export function launchRoutineRun(
@@ -520,7 +634,7 @@ export function launchRoutineRun(
     dryRun?: boolean;
     scheduledFor?: string | null;
     parentRunId?: string | null;
-    followupChoice?: { optionId: string; answerText: string } | null;
+    followupChoice?: { optionId: string; answerText: string; batchedItems?: BatchedItemChoice[] } | null;
   }
 ): { ok: true; run: RoutineRunRecord } | { ok: false; error: string; statusCode?: number } {
   const routine = getRoutine(routineId);
@@ -660,7 +774,7 @@ export function launchRoutineRun(
             last_status: 'awaiting_decision',
             last_summary: summary,
           });
-          createRoutineDecisionCard({
+          createRoutineDecisionCards({
             routine,
             run: updatedRun,
             payload: decision,
@@ -701,6 +815,13 @@ export function launchRoutineRun(
           );
         }
         eventBus.publish({ type: 'routine.updated', routineId: routine.id } as never);
+        // Drain any follow-up batch that queued while this run was in flight
+        for (const [pRunId, b] of pendingFollowupBatches.entries()) {
+          if (b.routineId === routine.id && b.choices.size > 0 && !b.timer) {
+            setTimeout(() => flushFollowupBatch(pRunId), 1_000);
+            break;
+          }
+        }
       },
       onError: (errMsg) => {
         runningRoutineIds.delete(routine.id);
@@ -731,6 +852,13 @@ export function launchRoutineRun(
           { routineId: routine.id, runId: run.id }
         );
         eventBus.publish({ type: 'routine.updated', routineId: routine.id } as never);
+        // Drain any follow-up batch that queued while this run was in flight
+        for (const [pRunId, b] of pendingFollowupBatches.entries()) {
+          if (b.routineId === routine.id && b.choices.size > 0 && !b.timer) {
+            setTimeout(() => flushFollowupBatch(pRunId), 1_000);
+            break;
+          }
+        }
       },
     }
   );
@@ -841,20 +969,21 @@ export async function sweepDueRoutines(onlyAgentId?: string): Promise<string[]> 
 export function expireRoutineDecisionCards(): number {
   expireOverdueItems();
   let expiredCount = 0;
-  for (const item of listNeedsYouItems({ state: 'expired', limit: 50 }).items) {
+  for (const item of listNeedsYouItems({ state: 'expired', limit: 100 }).items) {
     const meta = (item.meta || {}) as { routine_run_id?: string; routine_card_type?: string; routine_id?: string };
-    if (!meta.routine_run_id || meta.routine_card_type !== 'decision') continue;
+    if (!meta.routine_run_id) continue;
+    if (meta.routine_card_type !== 'decision' && meta.routine_card_type !== 'decision_item') continue;
     const run = getRoutineRun(meta.routine_run_id);
-    if (run && run.status === 'awaiting_decision') {
+    if (run && run.status === 'awaiting_decision' && countWaitingCardsForRun(run.id) === 0) {
       updateRoutineRun(run.id, {
         status: 'skipped',
-        summary: `${run.summary} Expired at end of day with no answer — no actions taken.`.trim(),
+        summary: `${run.summary} Remaining items expired at end of day.`.trim(),
         finished_at: nowIso(),
       });
       if (meta.routine_id) {
         updateRoutine(meta.routine_id, {
           last_status: 'skipped',
-          last_summary: 'Digest expired at end of day — no actions taken.',
+          last_summary: 'Remaining digest items expired at end of day.',
         });
       }
       eventBus.publish({ type: 'item.updated', itemId: item.id });
@@ -864,7 +993,7 @@ export function expireRoutineDecisionCards(): number {
   return expiredCount;
 }
 
-/** Handles Luke's answer to a routine NeedsYou card (decision digest, failed alert, or missed alert). */
+/** Handles Luke's answer to a routine NeedsYou card (per-item decision, legacy digest, failed, or missed alert). */
 export function handleRoutineNeedsYouAnswer(
   item: NeedsYouItem,
   params: { option_id: string; answer_text?: string }
@@ -872,7 +1001,8 @@ export function handleRoutineNeedsYouAnswer(
   const meta = (item.meta || {}) as {
     routine_id?: string;
     routine_run_id?: string;
-    routine_card_type?: 'decision' | 'failed' | 'missed' | 'agent_ask';
+    routine_card_type?: 'decision' | 'decision_item' | 'failed' | 'missed' | 'agent_ask';
+    routine_item_number?: number;
     routine_dry_run?: boolean;
   };
   if (!meta.routine_id) return false;
@@ -883,6 +1013,69 @@ export function handleRoutineNeedsYouAnswer(
   if (meta.routine_card_type === 'failed' || meta.routine_card_type === 'missed') {
     if (params.option_id === 'run_now') {
       launchRoutineRun(routine.id, { kind: 'manual' });
+    }
+    return true;
+  }
+
+  if (meta.routine_card_type === 'decision_item' && meta.routine_run_id && meta.routine_item_number) {
+    const parentRun = getRoutineRun(meta.routine_run_id);
+    const remaining = countWaitingCardsForRun(meta.routine_run_id);
+    if (params.option_id === 'skip') {
+      const existingBatch = pendingFollowupBatches.get(meta.routine_run_id);
+      if (remaining === 0) {
+        if (existingBatch && existingBatch.choices.size > 0) {
+          flushFollowupBatch(meta.routine_run_id);
+        } else if (parentRun && parentRun.status === 'awaiting_decision') {
+          updateRoutineRun(parentRun.id, {
+            status: 'skipped',
+            summary: `${parentRun.summary} All items skipped by Luke.`.trim(),
+            finished_at: nowIso(),
+          });
+          updateRoutine(routine.id, {
+            last_status: 'skipped',
+            last_summary: 'All items skipped by Luke.',
+          });
+        }
+      }
+      return true;
+    }
+
+    const decisionItem = parentRun?.decision_payload?.items.find(
+      (x) => x.number === meta.routine_item_number
+    );
+    if (decisionItem) {
+      let batch = pendingFollowupBatches.get(meta.routine_run_id);
+      if (!batch) {
+        batch = {
+          routineId: routine.id,
+          parentRunId: meta.routine_run_id,
+          isDryRun: Boolean(meta.routine_dry_run),
+          choices: new Map(),
+          timer: null,
+        };
+        pendingFollowupBatches.set(meta.routine_run_id, batch);
+      }
+      const isEdit =
+        params.option_id === 'edit' ||
+        params.option_id === 'other' ||
+        params.option_id === 'own' ||
+        Boolean((params.answer_text || '').trim());
+      batch.choices.set(decisionItem.number, {
+        itemNumber: decisionItem.number,
+        decision: isEdit ? 'edit' : 'approve',
+        editedText: String(params.answer_text || '').trim(),
+        item: decisionItem,
+      });
+
+      if (batch.timer) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+      if (remaining === 0) {
+        flushFollowupBatch(meta.routine_run_id);
+      } else {
+        batch.timer = setTimeout(() => flushFollowupBatch(meta.routine_run_id!), FOLLOWUP_BATCH_DEBOUNCE_MS);
+      }
     }
     return true;
   }
