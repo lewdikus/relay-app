@@ -1618,7 +1618,7 @@ export function inferStageResourceLocks(stage: Pick<StageRecord, 'title' | 'desc
   if (/\b(davinci\s*resolve|resolve\s+studio|fairlight|resolve\s+edit|edit,\s*color,\s*mix|in\s+resolve)\b/i.test(text)) {
     locks.add('davinci_resolve');
   }
-  if (/\b(desktop[\s_-]*control|gui\s+automation|screen\s+recording|osascript|click\s+through\s+app)\b/i.test(text)) {
+  if (/\b(desktop[\s_-]*control|gui\s+automation|screen\s+recording|osascript|click\s+through\s+app|peekaboo)\b/i.test(text)) {
     locks.add('desktop_control');
   }
   if (locks.has('chrome') || CHROME_TASK_RE.test(text)) {
