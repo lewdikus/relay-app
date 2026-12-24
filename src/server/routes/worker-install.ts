@@ -2650,7 +2650,7 @@ const BACKUP_STATE_PATH = path.join(os.homedir(), '.relay-worker', 'backup-state
 const BACKUP_EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.cache', '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.Trash', '_cache', '_tmp']);
 const BACKUP_EXCLUDED_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const BACKUP_EXCLUDED_EXTS = new Set(['.tmp', '.part', '.crdownload', '.wal', '.shm', '.pyc']);
-const BACKUP_MAX_FILE_BYTES = 100 * 1024 * 1024;
+const BACKUP_MAX_FILE_BYTES = 500 * 1024 * 1024;
 let backupRunning = false;
 let backupLastSavedJson = null;
 
@@ -2729,6 +2729,20 @@ async function runDesktopBackupPass(_reason) {
     const state = loadBackupState();
     const walkErrors = [];
     const files = walkDesktopBackupFiles(sourceDir, walkErrors);
+    const brainLibDir = path.join(os.homedir(), 'Brain', 'Library');
+    let hasBrainLib = false;
+    if (fs.existsSync(brainLibDir)) {
+      hasBrainLib = true;
+      for (const bf of walkDesktopBackupFiles(brainLibDir, walkErrors)) {
+        files.push({ ...bf, rel: 'Brain-Library/' + bf.rel });
+      }
+      const brainListsDir = path.join(os.homedir(), 'Brain', 'data', 'lists');
+      if (fs.existsSync(brainListsDir)) {
+        for (const lf of walkDesktopBackupFiles(brainListsDir, walkErrors)) {
+          files.push({ ...lf, rel: 'Brain-Data/lists/' + lf.rel });
+        }
+      }
+    }
     if (files.length === 0 && walkErrors.length > 0) {
       lastError = 'Desktop read blocked (' + walkErrors[0] + ') — grant Desktop/Full Disk Access to the worker runtime';
     }
@@ -2769,12 +2783,13 @@ async function runDesktopBackupPass(_reason) {
       if (com.status === 200 && com.data && com.data.ok) {
         state.files[f.rel] = { sha256: sha, size: f.size, mtimeMs: f.mtimeMs };
         uploaded++;
+        if (uploaded % 25 === 0) saveBackupState(state);
       }
     }
     saveBackupState(state);
     await hubJsonRequest('POST', '/worker/backup/status', {
       agentId: config.agentId || 'worker',
-      sourceDir,
+      sourceDir: hasBrainLib ? sourceDir + ' + ~/Brain/Library' : sourceDir,
       fileCount: files.length,
       totalBytes,
       uploadedLastRun: uploaded,
@@ -4879,7 +4894,7 @@ BACKUP_STATE_PATH = os.path.join(os.path.expanduser("~"), ".relay-worker", "back
 BACKUP_EXCLUDED_DIRS = {".git", "node_modules", ".cache", "__pycache__", ".venv", "venv", ".next", ".nuxt", ".Trash", "_cache", "_tmp"}
 BACKUP_EXCLUDED_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 BACKUP_EXCLUDED_EXTS = {".tmp", ".part", ".crdownload", ".wal", ".shm", ".pyc"}
-BACKUP_MAX_FILE_BYTES = 100 * 1024 * 1024
+BACKUP_MAX_FILE_BYTES = 500 * 1024 * 1024
 BACKUP_WAKE = threading.Event()
 BACKUP_LOCK = threading.Lock()
 BACKUP_LAST_SAVED_JSON = [None]
@@ -4932,63 +4947,74 @@ def desktop_backup_once():
         walk_errors = []
         def _on_walk_err(err):
             walk_errors.append(f"{getattr(err, 'filename', source_dir)}: {err}")
-        for dp, dirnames, filenames in os.walk(source_dir, onerror=_on_walk_err):
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in BACKUP_EXCLUDED_DIRS and (not d.startswith(".") or d == ".claude")
-            ]
-            for fn in filenames:
-                if fn in BACKUP_EXCLUDED_FILES or fn.startswith("._") or fn.startswith("~$"):
-                    continue
-                if os.path.splitext(fn)[1].lower() in BACKUP_EXCLUDED_EXTS:
-                    continue
-                abs_p = os.path.join(dp, fn)
-                if os.path.islink(abs_p):
-                    continue
-                try:
-                    st = os.stat(abs_p)
-                except Exception:
-                    continue
-                if st.st_size > BACKUP_MAX_FILE_BYTES:
-                    continue
-                rel = os.path.relpath(abs_p, source_dir).replace("\\\\", "/")
-                mtime_ms = int(st.st_mtime * 1000)
-                file_count += 1
-                total_bytes += st.st_size
-                tracked = state["files"].get(rel)
-                if tracked and tracked.get("size") == st.st_size and tracked.get("mtimeMs") == mtime_ms:
-                    continue
-                try:
-                    sha = drive_sha256_file(abs_p)
-                except Exception:
-                    continue
-                if tracked and tracked.get("sha256") == sha:
-                    tracked["mtimeMs"] = mtime_ms
-                    continue
-                pcode, pdata = drive_hub_json("POST", "/worker/backup/presign", {
-                    "agentId": agent_id, "relPath": rel, "sha256": sha, "size": st.st_size,
-                })
-                if pcode != 200 or not isinstance(pdata, dict) or not pdata.get("ok"):
-                    last_error = (pdata or {}).get("error") or f"backup presign HTTP {pcode}"
-                    continue
-                if not pdata.get("alreadyExists") and pdata.get("uploadUrl"):
-                    ok_put, put_status = drive_http_put(pdata["uploadUrl"], abs_p, pdata.get("contentType"))
-                    if not ok_put:
-                        last_error = f"backup R2 PUT HTTP {put_status}"
+        walk_roots = [("", source_dir)]
+        brain_lib = os.path.join(os.path.expanduser("~"), "Brain", "Library")
+        has_brain_lib = os.path.isdir(brain_lib)
+        if has_brain_lib:
+            walk_roots.append(("Brain-Library/", brain_lib))
+            brain_lists = os.path.join(os.path.expanduser("~"), "Brain", "data", "lists")
+            if os.path.isdir(brain_lists):
+                walk_roots.append(("Brain-Data/lists/", brain_lists))
+        for prefix, root_p in walk_roots:
+            for dp, dirnames, filenames in os.walk(root_p, onerror=_on_walk_err):
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d not in BACKUP_EXCLUDED_DIRS and (not d.startswith(".") or d == ".claude")
+                ]
+                for fn in filenames:
+                    if fn in BACKUP_EXCLUDED_FILES or fn.startswith("._") or fn.startswith("~$"):
                         continue
-                ccode, cdata = drive_hub_json("POST", "/worker/backup/commit", {
-                    "agentId": agent_id, "relPath": rel, "sha256": sha, "size": st.st_size, "mtimeMs": mtime_ms,
-                })
-                if ccode == 200 and isinstance(cdata, dict) and cdata.get("ok"):
-                    state["files"][rel] = {"sha256": sha, "size": st.st_size, "mtimeMs": mtime_ms}
-                    uploaded += 1
+                    if os.path.splitext(fn)[1].lower() in BACKUP_EXCLUDED_EXTS:
+                        continue
+                    abs_p = os.path.join(dp, fn)
+                    if os.path.islink(abs_p):
+                        continue
+                    try:
+                        st = os.stat(abs_p)
+                    except Exception:
+                        continue
+                    if st.st_size > BACKUP_MAX_FILE_BYTES:
+                        continue
+                    rel = prefix + os.path.relpath(abs_p, root_p).replace("\\\\", "/")
+                    mtime_ms = int(st.st_mtime * 1000)
+                    file_count += 1
+                    total_bytes += st.st_size
+                    tracked = state["files"].get(rel)
+                    if tracked and tracked.get("size") == st.st_size and tracked.get("mtimeMs") == mtime_ms:
+                        continue
+                    try:
+                        sha = drive_sha256_file(abs_p)
+                    except Exception:
+                        continue
+                    if tracked and tracked.get("sha256") == sha:
+                        tracked["mtimeMs"] = mtime_ms
+                        continue
+                    pcode, pdata = drive_hub_json("POST", "/worker/backup/presign", {
+                        "agentId": agent_id, "relPath": rel, "sha256": sha, "size": st.st_size,
+                    })
+                    if pcode != 200 or not isinstance(pdata, dict) or not pdata.get("ok"):
+                        last_error = (pdata or {}).get("error") or f"backup presign HTTP {pcode}"
+                        continue
+                    if not pdata.get("alreadyExists") and pdata.get("uploadUrl"):
+                        ok_put, put_status = drive_http_put(pdata["uploadUrl"], abs_p, pdata.get("contentType"))
+                        if not ok_put:
+                            last_error = f"backup R2 PUT HTTP {put_status}"
+                            continue
+                    ccode, cdata = drive_hub_json("POST", "/worker/backup/commit", {
+                        "agentId": agent_id, "relPath": rel, "sha256": sha, "size": st.st_size, "mtimeMs": mtime_ms,
+                    })
+                    if ccode == 200 and isinstance(cdata, dict) and cdata.get("ok"):
+                        state["files"][rel] = {"sha256": sha, "size": st.st_size, "mtimeMs": mtime_ms}
+                        uploaded += 1
+                        if uploaded % 25 == 0:
+                            backup_save_state(state)
         if file_count == 0 and walk_errors and not last_error:
             last_error = f"Desktop read blocked ({walk_errors[0]}) — grant Desktop/Full Disk Access to the worker runtime"
         backup_save_state(state)
         try:
             drive_hub_json("POST", "/worker/backup/status", {
                 "agentId": agent_id,
-                "sourceDir": source_dir,
+                "sourceDir": f"{source_dir} + ~/Brain/Library" if has_brain_lib else source_dir,
                 "fileCount": file_count,
                 "totalBytes": total_bytes,
                 "uploadedLastRun": uploaded,
