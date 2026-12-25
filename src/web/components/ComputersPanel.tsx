@@ -225,7 +225,7 @@ export function ComputersPanel({ onNotify }: Props) {
               onClick={() =>
                 copyText(
                   'cmd',
-                  `yueh-helper enroll --code ${enrollCode.code} --relay "${enrollCode.ws_url}"`,
+                  `bridge enroll --code ${enrollCode.code}`,
                   'Enroll command'
                 )
               }
