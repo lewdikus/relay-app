@@ -1,10 +1,11 @@
+import crypto from 'node:crypto';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { WebSocketServer } from 'ws';
-import { initDb, UPLOADS_DIR } from './db/index.js';
+import { initDb, listAgents, UPLOADS_DIR, verifyApiKey, verifyYuehV2Token } from './db/index.js';
 import { apiRouter } from './routes/api.js';
 import { yuehRouter } from './routes/yueh.js';
 import { yuehV2Router } from './routes/yueh-v2.js';
@@ -56,12 +57,224 @@ function isLoopbackAddress(addr: string | undefined): boolean {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-function requireLoopback(req: Request, res: Response, next: NextFunction): void {
-  if (!isLoopbackAddress(req.socket.remoteAddress)) {
-    res.status(403).json({ error: 'Local access only (127.0.0.1).' });
+function isProxiedRequest(req: Request): boolean {
+  return Boolean(
+    req.headers['tailscale-user-login'] ||
+      req.headers['x-forwarded-for'] ||
+      req.headers['x-forwarded-host']
+  );
+}
+
+function isTrueLoopback(req: Request): boolean {
+  return isLoopbackAddress(req.socket.remoteAddress) && !isProxiedRequest(req);
+}
+
+function getTailscalePeerIp(req: Request): string {
+  const xff = String(req.headers['x-forwarded-for'] || '').trim();
+  if (!xff) return '';
+  // Tailscale Serve appends/sets the real peer IP last, so spoofed client headers cannot override it.
+  const parts = xff
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : '';
+}
+
+const UI_SESSION_COOKIE = 'relay_ui_session';
+const DATA_DIR = process.env.RELAY_DATA_DIR || path.resolve(process.cwd(), 'data');
+const UI_SESSION_SECRET: string = (() => {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const keyPath = path.join(DATA_DIR, 'ui-session.key');
+    if (fs.existsSync(keyPath)) {
+      const existing = fs.readFileSync(keyPath, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const fresh = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(keyPath, fresh, { mode: 0o600 });
+    return fresh;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+})();
+
+function signUiSessionToken(userLogin: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ u: userLogin, exp: Date.now() + 30 * 86400_000 })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', UI_SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyUiSessionCookie(req: Request): boolean {
+  const raw = String(req.headers.cookie || '');
+  if (!raw) return false;
+  const match = raw.match(new RegExp(`(?:^|;\\s*)${UI_SESSION_COOKIE}=([^;]+)`));
+  if (!match) return false;
+  const parts = match[1].split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expected = crypto
+    .createHmac('sha256', UI_SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      exp?: number;
+    };
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function setUiSessionCookie(req: Request, res: Response): void {
+  const login = String(req.headers['tailscale-user-login'] || 'owner').trim();
+  const tok = signUiSessionToken(login);
+  const isHttps =
+    String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https' ||
+    Boolean(req.headers['tailscale-user-login']);
+  res.setHeader(
+    'Set-Cookie',
+    `${UI_SESSION_COOKIE}=${tok}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${30 * 86400}${
+      isHttps ? '; Secure' : ''
+    }`
+  );
+}
+
+let cachedAgentIps = new Set<string>();
+let cachedAgentIpsAt = 0;
+
+function getAgentTailscaleIps(): Set<string> {
+  const now = Date.now();
+  if (now - cachedAgentIpsAt < 60_000 && cachedAgentIpsAt > 0) {
+    return cachedAgentIps;
+  }
+  const next = new Set<string>();
+  const extraBlocked = (process.env.RELAY_BLOCKED_AGENT_IPS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  for (const ip of extraBlocked) next.add(ip);
+
+  try {
+    const agents = listAgents();
+    const agentTokens = new Set<string>();
+    for (const a of agents) {
+      if (a.id) agentTokens.add(a.id.toLowerCase());
+      if (a.name) agentTokens.add(a.name.toLowerCase());
+      if (a.machine_name) agentTokens.add(a.machine_name.toLowerCase());
+    }
+    const candidates = ['/Applications/Tailscale.app/Contents/MacOS/Tailscale', 'tailscale'];
+    for (const bin of candidates) {
+      try {
+        const out = execFileSync(bin, ['status', '--json'], {
+          encoding: 'utf8',
+          timeout: 2000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const parsed = JSON.parse(out) as {
+          Peer?: Record<string, { HostName?: string; TailscaleIPs?: string[] }>;
+        };
+        for (const peer of Object.values(parsed.Peer || {})) {
+          const host = String(peer.HostName || '').trim().toLowerCase();
+          if (!host) continue;
+          const firstWord = host.split(/[^a-z0-9]+/)[0] || '';
+          if (agentTokens.has(host) || (firstWord && agentTokens.has(firstWord))) {
+            for (const ip of peer.TailscaleIPs || []) {
+              if (ip) next.add(ip.toLowerCase());
+            }
+          }
+        }
+        break;
+      } catch {
+        // try next candidate
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  cachedAgentIps = next;
+  cachedAgentIpsAt = now;
+  return next;
+}
+
+function isAgentMacTailscaleRequest(req: Request): boolean {
+  const peerIp = getTailscalePeerIp(req);
+  if (!peerIp) return false;
+  return getAgentTailscaleIps().has(peerIp);
+}
+
+/** Strictly allows only true local 127.0.0.1 processes (never Tailscale Serve proxies). */
+function requireTrueLoopback(req: Request, res: Response, next: NextFunction): void {
+  if (!isTrueLoopback(req)) {
+    res.status(403).json({ error: 'Local Hub access only (127.0.0.1).' });
     return;
   }
   next();
+}
+
+/** Allows true local Hub access, or Luke's personal non-agent devices over Tailscale Serve. */
+function requireOwnerAccess(req: Request, res: Response, next: NextFunction): void {
+  if (isTrueLoopback(req)) {
+    next();
+    return;
+  }
+  if (!isLoopbackAddress(req.socket.remoteAddress) || !req.headers['tailscale-user-login']) {
+    res.status(403).json({ error: 'Local or authorized Tailscale access only.' });
+    return;
+  }
+  if (isAgentMacTailscaleRequest(req)) {
+    res.status(403).json({ error: 'Agent Macs cannot access Relay admin routes.' });
+    return;
+  }
+  next();
+}
+
+/**
+ * Locks down /uploads/*:
+ * - True local 127.0.0.1 (no proxy headers): allowed for Hub browser & local services.
+ * - Agent Macs over Tailscale Serve: always 403 (workers use authenticated GET /worker/files/:id).
+ * - Any other Tailscale Serve request: requires either a valid Bearer token (Yueh v2 or Relay API key)
+ *   or a signed Relay Web UI session cookie (401 otherwise).
+ */
+function requireUploadsAuth(req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+
+  if (isTrueLoopback(req)) {
+    next();
+    return;
+  }
+  if (!isLoopbackAddress(req.socket.remoteAddress)) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  if (isAgentMacTailscaleRequest(req)) {
+    res.status(403).json({
+      error: 'Agent Macs must use authenticated GET /worker/files/:fileId.',
+    });
+    return;
+  }
+
+  const authHeader = String(req.headers.authorization || '');
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  if (bearer && (verifyYuehV2Token(bearer) || verifyApiKey(bearer))) {
+    next();
+    return;
+  }
+  if (verifyUiSessionCookie(req)) {
+    next();
+    return;
+  }
+
+  res.status(401).json({
+    error: 'Authentication required for /uploads over Tailscale.',
+  });
 }
 
 const EXTRA_ORIGINS = (process.env.RELAY_ALLOWED_ORIGINS || '')
@@ -170,8 +383,8 @@ app.use((req, res, next) => {
     next();
     return;
   }
-  if (!isLoopbackAddress(req.socket.remoteAddress)) {
-    res.status(403).json({ error: 'Local access only (127.0.0.1).' });
+  if (!isTrueLoopback(req)) {
+    res.status(403).json({ error: 'Local Hub access only (127.0.0.1).' });
     return;
   }
   void helperHubService
@@ -206,16 +419,17 @@ if (fs.existsSync(yuehV2Dist)) {
   });
 }
 
-// Yueh Kynes v0 API (loopback-only; Yueh gateway runs on this Mac and calls 127.0.0.1)
-app.use('/v0', requireLoopback, yuehRouter);
+// Yueh Kynes v0 API (true loopback-only; Yueh v1 gateway runs on this Mac and calls 127.0.0.1)
+app.use('/v0', requireTrueLoopback, yuehRouter);
 
-// Relay web UI API: loopback-only except one-time remote Mac connect-code redemption
+// Relay web UI API: owner-only (true loopback or Luke's personal non-agent Tailscale devices),
+// except one-time remote Mac connect-code redemption
 app.use('/api', (req, res, next) => {
   if (req.method === 'POST' && req.path === '/workers/redeem-code') {
     next();
     return;
   }
-  requireLoopback(req, res, next);
+  requireOwnerAccess(req, res, next);
 }, apiRouter);
 
 // External CRM / webhook API (Bearer-authenticated; reachable over LAN/Tailscale)
@@ -224,13 +438,27 @@ app.use('/integrations', integrationsRouter);
 // Zero-dependency remote Mac worker installer & script (public code only, zero secrets)
 app.use('/worker', workerInstallRouter);
 
-// Uploaded files & built web UI (loopback-only)
-app.use('/uploads', requireLoopback, express.static(UPLOADS_DIR));
+// Uploaded files: true loopback or authenticated Tailscale session/Bearer only (never unauthenticated)
+app.use('/uploads', requireUploadsAuth, express.static(UPLOADS_DIR));
 
 const webDist = path.resolve(process.cwd(), 'dist/web');
 if (fs.existsSync(webDist)) {
-  app.use(requireLoopback, express.static(webDist));
-  app.get('/{*splat}', requireLoopback, (req, res, next) => {
+  app.use(
+    requireOwnerAccess,
+    (req, res, next) => {
+      if (
+        req.method === 'GET' &&
+        (req.path === '/' || req.path === '/index.html') &&
+        req.headers['tailscale-user-login'] &&
+        !isAgentMacTailscaleRequest(req)
+      ) {
+        setUiSessionCookie(req, res);
+      }
+      next();
+    },
+    express.static(webDist)
+  );
+  app.get('/{*splat}', requireOwnerAccess, (req, res, next) => {
     if (
       req.path.startsWith('/api') ||
       req.path.startsWith('/v0') ||
@@ -238,9 +466,13 @@ if (fs.existsSync(webDist)) {
       req.path.startsWith('/releases') ||
       req.path.startsWith('/integrations') ||
       req.path.startsWith('/worker') ||
-      req.path.startsWith('/ws')
+      req.path.startsWith('/ws') ||
+      req.path.startsWith('/uploads')
     ) {
       return next();
+    }
+    if (req.headers['tailscale-user-login'] && !isAgentMacTailscaleRequest(req)) {
+      setUiSessionCookie(req, res);
     }
     res.sendFile(path.join(webDist, 'index.html'));
   });

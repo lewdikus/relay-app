@@ -726,9 +726,25 @@ yuehV2Router.post('/routines/:id/run', requireDeviceAuth, (req, res) => {
 
 // ---------- 9. Brain Proxy + Apple Shortcut Inbox (forwards to Lucy's Mac) ----------
 
+function getBrainAuthHeaders(): Record<string, string> {
+  const fromEnv = String(process.env.BRAIN_API_TOKEN || '').trim();
+  if (fromEnv) return { Authorization: `Bearer ${fromEnv}` };
+  try {
+    const dataDir = process.env.RELAY_DATA_DIR || path.resolve(process.cwd(), 'data');
+    const tokPath = path.join(dataDir, 'brain-token');
+    if (fs.existsSync(tokPath)) {
+      const fromFile = fs.readFileSync(tokPath, 'utf8').trim();
+      if (fromFile) return { Authorization: `Bearer ${fromFile}` };
+    }
+  } catch {
+    // non-fatal
+  }
+  return {};
+}
+
 async function proxyBrainGet(targetPathAndQuery: string, req: Request, res: Response): Promise<void> {
   try {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...getBrainAuthHeaders() };
     if (req.headers.range) headers.Range = String(req.headers.range);
     const upstream = await fetch(`${BRAIN_BASE_URL}${targetPathAndQuery}`, { headers });
     res.status(upstream.status);
@@ -756,7 +772,7 @@ yuehV2Router.post('/brain/items/:id', requireDeviceAuth, async (req, res) => {
   try {
     const upstream = await fetch(`${BRAIN_BASE_URL}/api/items/${encodeURIComponent(String(req.params.id))}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Brain': '1' },
+      headers: { 'Content-Type': 'application/json', 'X-Brain': '1', ...getBrainAuthHeaders() },
       body: JSON.stringify(req.body || {}),
     });
     const text = await upstream.text();
@@ -785,7 +801,7 @@ async function forwardBrainInbox(req: Request, res: Response): Promise<void> {
       : new Uint8Array(Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body || '')));
     const upstream = await fetch(`${BRAIN_BASE_URL}/inbox${qs}`, {
       method: 'POST',
-      headers: { 'Content-Type': ct, 'X-Brain': '1' },
+      headers: { 'Content-Type': ct, 'X-Brain': '1', ...getBrainAuthHeaders() },
       body: fetchBody,
     });
     const text = await upstream.text();

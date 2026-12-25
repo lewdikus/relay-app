@@ -5286,7 +5286,11 @@ function buildChatPromptWithHistory(
     parts.push(
       '',
       '## Attached files from Luke',
-      ...turn.files.map((f) => `- ${f.name}${f.url ? ` (${f.url})` : ''}`)
+      ...turn.files.map((f) =>
+        f.id
+          ? `- ${f.name} (authenticated download: GET /worker/files/${f.id} using your Relay worker Bearer token from ~/.relay-worker/config.json)`
+          : `- ${f.name}`
+      )
     );
   }
 

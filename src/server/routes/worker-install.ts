@@ -6,6 +6,7 @@ import {
   getChatTurn,
   getNeedsYouItem,
   getSettings,
+  getUploadedFile,
   listAgents,
   makeId,
   recordUploadedFile,
@@ -5720,6 +5721,32 @@ workerInstallRouter.post(
     });
   }
 );
+
+workerInstallRouter.get('/files/:fileId', (req, res) => {
+  if (!isValidWorkerBearer(req.headers.authorization)) {
+    res.status(401).json({ error: 'Invalid worker token.' });
+    return;
+  }
+  const rec = getUploadedFile(String(req.params.fileId || '').trim());
+  if (!rec || !rec.stored_path) {
+    res.status(404).json({ error: 'File not found.' });
+    return;
+  }
+  const resolved = path.resolve(rec.stored_path);
+  const uploadsRoot = path.resolve(UPLOADS_DIR);
+  if (!resolved.startsWith(uploadsRoot + path.sep) || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'File not found.' });
+    return;
+  }
+  res.setHeader('Content-Type', rec.mime_type || getMimeType(rec.name));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${String(rec.name || 'file.bin').replace(/[^a-zA-Z0-9._-]/g, '_')}"`
+  );
+  fs.createReadStream(resolved).pipe(res);
+});
 
 workerInstallRouter.post('/asks', (req, res) => {
   if (!isValidWorkerBearer(req.headers.authorization)) {
